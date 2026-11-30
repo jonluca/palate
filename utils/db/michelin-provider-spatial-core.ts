@@ -1,3 +1,4 @@
+import { MICHELIN_VISIT_HISTORY_SCOPE_SQL } from "./michelin-history-scope.ts";
 import type { MichelinRestaurantRecord } from "./types";
 
 const EARTH_RADIUS_METERS = 6_371_000;
@@ -167,10 +168,7 @@ SELECT
   m.award
 FROM requested_ids
 JOIN michelin_restaurants m ON m.id = requested_ids.id
-WHERE (
-  NOT EXISTS (SELECT 1 FROM app_metadata WHERE key = ?)
-  OR m.datasetVersion = (SELECT value FROM app_metadata WHERE key = ?)
-)
+WHERE ${MICHELIN_VISIT_HISTORY_SCOPE_SQL}
 ORDER BY m.rowid`;
 
 function parseHealthIssueCount(row: MichelinProviderSpatialHealthRow | null): number {
@@ -363,10 +361,7 @@ export function buildMichelinProviderSpatialCandidateSql(inputCount: number): st
      )
    )
   CROSS JOIN michelin_restaurants m ON m.rowid = spatial.restaurantRowId
-  WHERE (
-    NOT EXISTS (SELECT 1 FROM app_metadata WHERE key = ?)
-    OR m.datasetVersion = (SELECT value FROM app_metadata WHERE key = ?)
-  )
+  WHERE ${MICHELIN_VISIT_HISTORY_SCOPE_SQL}
     AND m.latitude BETWEEN -90.0 AND 90.0
     AND m.longitude BETWEEN -180.0 AND 180.0
     AND NOT (m.latitude = 0.0 AND m.longitude = 0.0)`;

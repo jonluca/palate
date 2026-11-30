@@ -1,9 +1,11 @@
+import { CATALOG_PREFIX, setInstalledCatalogVersion } from "../michelin-catalog-version";
 import { getDatabase } from "./core";
 import * as SQLite from "expo-sqlite";
 import { Platform } from "react-native";
 import { invalidateRestaurantIndex } from "./michelin-index";
 import {
   ATTACHED_MICHELIN_INSERT_SELECT_SQL,
+  PUBLISHED_MICHELIN_INSERT_SELECT_SQL,
   MICHELIN_DATASET_VERSION_KEY,
   MICHELIN_IMPORT_ATTACH_STRATEGY,
   MICHELIN_IMPORT_ATTESTATION_KEY,
@@ -63,7 +65,7 @@ function escapeLikePattern(value: string): string {
 
 // Michelin restaurant operations
 export async function insertMichelinRestaurants(
-  restaurants: MichelinRestaurantRecord[],
+  restaurants: (MichelinRestaurantRecord & { historical?: boolean })[],
   datasetVersion: string,
   resolution: MichelinImportResolution,
   sourceRows: number,
@@ -108,7 +110,7 @@ export async function insertMichelinRestaurants(
           restaurant.cuisine,
           restaurant.latestAwardYear,
           restaurant.award,
-          datasetVersion,
+          restaurant.historical ? "historical-" + datasetVersion : datasetVersion,
         ]);
 
         writeMayHaveOccurred = true;
@@ -145,6 +147,7 @@ export async function insertMichelinRestaurants(
   }
 
   // Invalidate spatial index so it rebuilds with new data
+  setInstalledCatalogVersion(datasetVersion);
   invalidateRestaurantIndex();
   return { importedRows, sourceRows, strategy: MICHELIN_IMPORT_LEGACY_STRATEGY };
 }
@@ -264,7 +267,9 @@ export async function importMichelinRestaurantsFromAttachedSource(
     await database.execAsync("BEGIN IMMEDIATE");
     transactionOpen = true;
     writeMayHaveOccurred = true;
-    const insertResult = await database.runAsync(ATTACHED_MICHELIN_INSERT_SELECT_SQL, [source.datasetVersion]);
+    const insertResult = source.datasetVersion.startsWith(CATALOG_PREFIX)
+      ? await database.runAsync(PUBLISHED_MICHELIN_INSERT_SELECT_SQL, [source.datasetVersion])
+      : await database.runAsync(ATTACHED_MICHELIN_INSERT_SELECT_SQL, [source.datasetVersion]);
     importedRows = insertResult.changes;
     if (!Number.isSafeInteger(importedRows) || importedRows <= 0) {
       throw new Error(NO_VALID_MICHELIN_ROWS_MESSAGE);
@@ -334,6 +339,7 @@ export async function importMichelinRestaurantsFromAttachedSource(
     }
   }
 
+  setInstalledCatalogVersion(source.datasetVersion);
   invalidateRestaurantIndex();
   return { importedRows, sourceRows, strategy: MICHELIN_IMPORT_ATTACH_STRATEGY };
 }
@@ -632,4 +638,43 @@ export async function hydrateUnvisitedMichelinNameSearchIds(
 export async function getMichelinRestaurantById(id: string): Promise<MichelinRestaurantRecord | null> {
   const database = await getDatabase();
   return database.getFirstAsync<MichelinRestaurantRecord>(`SELECT * FROM michelin_restaurants WHERE id = ?`, [id]);
+}
+
+/** The reference file is immutable. Only the user database is written in this transaction. */
+export async function installPublishedMichelinCatalog(
+  path: string,
+  version: string,
+  receipt: string,
+  byteLength: number,
+): Promise<void> {
+  const database = await openDedicatedMichelinImportConnection();
+  let transactionOpen = false;
+  try {
+    await database.execAsync("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON");
+    await database.runAsync("ATTACH DATABASE ? AS michelin_source", [path]);
+    await database.execAsync("BEGIN IMMEDIATE");
+    transactionOpen = true;
+    const imported = await database.runAsync(PUBLISHED_MICHELIN_INSERT_SELECT_SQL, [version]);
+    const active = await database.getFirstAsync<{ id: string }>(
+      "SELECT id FROM michelin_restaurants WHERE datasetVersion=? LIMIT 1",
+      [version],
+    );
+    if (!imported.changes || !active) {
+      throw new Error("Published Michelin catalog contained no mapped restaurants");
+    }
+    await database.runAsync(MICHELIN_IMPORT_METADATA_UPSERT_SQL, [MICHELIN_DATASET_VERSION_KEY, version]);
+    await database.runAsync(MICHELIN_IMPORT_METADATA_UPSERT_SQL, ["michelin_catalog_receipt", receipt]);
+    await database.execAsync("COMMIT");
+    transactionOpen = false;
+    setInstalledCatalogVersion(version, byteLength);
+    invalidateRestaurantIndex();
+  } finally {
+    try {
+      if (transactionOpen) {
+        await database.execAsync("ROLLBACK");
+      }
+    } finally {
+      await database.closeAsync();
+    }
+  }
 }

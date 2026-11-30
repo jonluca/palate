@@ -660,6 +660,23 @@ function MichelinDetailsCard({ details }: { details: MichelinRestaurantDetails }
             </ThemedText>
           </View>
 
+          {details.currentListing && (
+            <View className={"gap-1"}>
+              <ThemedText variant={"footnote"} color={"tertiary"} className={"uppercase tracking-wide"}>
+                Current listing
+              </ThemedText>
+              <ThemedText variant={"body"}>
+                {[
+                  details.currentListing.distinction,
+                  details.currentListing.greenStar && "Green Star",
+                  details.currentListing.price,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "Listed in the Michelin Guide"}
+              </ThemedText>
+            </View>
+          )}
+
           {/* Description */}
           {details.description && (
             <View className={"gap-1"}>

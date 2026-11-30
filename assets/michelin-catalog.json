@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "version": "094a5b7dadc713b198b4740c2176ecdf87b0122813f2095b622a5bbdad4d9cf3",
+  "publishedAt": "2026-11-30T03:34:02.154Z",
+  "snapshotDay": "2026-11-30",
+  "sourceRevision": "cc2c94b7aab77c797d49f9ac220b78a958806a49b6b070032fe615cc6743266f",
+  "archiveRevision": "625d1c1f6e862bd15f494b3adce523c758eef393",
+  "artifact": {
+    "url": "/v1/catalog/releases/094a5b7dadc713b198b4740c2176ecdf87b0122813f2095b622a5bbdad4d9cf3.sqlite",
+    "sha256": "094a5b7dadc713b198b4740c2176ecdf87b0122813f2095b622a5bbdad4d9cf3",
+    "md5": "9ea3bd49fa301a45c63961896a9db750",
+    "byteLength": 40681472
+  }
+}

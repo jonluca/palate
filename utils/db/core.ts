@@ -1,3 +1,4 @@
+import { setInstalledCatalogVersion } from "../michelin-catalog-version";
 import * as SQLite from "expo-sqlite";
 import { calculateDistanceMeters } from "@/data/restaurants";
 import type { IgnoredLocationRecord } from "./types";
@@ -355,6 +356,10 @@ async function initializeDatabase(database: SQLite.SQLiteDatabase): Promise<void
 
   // Ensure built-in food keywords include the current defaults
   await syncDefaultFoodKeywords(database);
+  const catalog = await database.getFirstAsync<{ value: string; bytes: number | null }>(
+    `SELECT d.value, json_extract(r.value,'$.byteLength') AS bytes FROM app_metadata d LEFT JOIN app_metadata r ON r.key='michelin_catalog_receipt' AND json_extract(r.value,'$.version')=d.value WHERE d.key='michelin_dataset_version'`,
+  );
+  setInstalledCatalogVersion(catalog?.value ?? null, catalog?.bytes);
 }
 
 /**

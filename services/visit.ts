@@ -191,14 +191,29 @@ let michelinInitializationPromise: Promise<{ loaded: number; skipped: boolean }>
 let michelinInitializationTerminalError: MichelinImportTerminalError | null = null;
 const michelinInitializationProgressListeners = new Set<(message: string) => void>();
 
+// The bundled importer can also be requested by photo scans and search while a download is in flight.
+let writer: Promise<void> = Promise.resolve();
+export function withMichelinGuideWriter<T>(work: () => Promise<T>): Promise<T> {
+  const next = writer.then(work);
+  writer = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
 async function initializeMichelinDataInternal(
   onProgress: (message: string) => void,
 ): Promise<{ loaded: number; skipped: boolean }> {
+  return withMichelinGuideWriter(() => importGuideIfNeeded(onProgress));
+}
+
+async function importGuideIfNeeded(
+  onProgress: (message: string) => void,
+): Promise<{ loaded: number; skipped: boolean }> {
+  const importedDatasetVersion = await getImportedMichelinDatasetVersion();
   const bundledDatasetVersion = getMichelinDatasetVersion();
-  const [existingCount, importedDatasetVersion] = await Promise.all([
-    getMichelinRestaurantCount(bundledDatasetVersion),
-    getImportedMichelinDatasetVersion(),
-  ]);
+  const existingCount = await getMichelinRestaurantCount(bundledDatasetVersion);
 
   if (existingCount > 100 && importedDatasetVersion === bundledDatasetVersion) {
     return { loaded: 0, skipped: true };
@@ -211,6 +226,11 @@ async function initializeMichelinDataInternal(
   );
 
   const resolution = await getMichelinImportResolution();
+  if (!resolution.runId) {
+    const { installShippedCatalogIfNeeded } = await import("./michelin-catalog");
+    const changed = await installShippedCatalogIfNeeded();
+    return { loaded: changed ? await getMichelinRestaurantCount(getMichelinDatasetVersion()) : 0, skipped: !changed };
+  }
   if (resolution.resolvedStrategy === MICHELIN_IMPORT_ATTACH_STRATEGY) {
     onProgress("Importing Michelin guide directly in SQLite...");
     let source;

@@ -45,10 +45,47 @@ export const queryClient = new QueryClient({
   },
 });
 
+async function checkGuide() {
+  const { refreshMichelinCatalog } = await import("@/services/michelin-catalog");
+  if (await refreshMichelinCatalog()) {
+    await Promise.all(
+      [
+        ["michelinMapViewport"],
+        ["michelinRestaurantSearch"],
+        ["static", "michelinRestaurants"],
+        ["static", "nearbyMichelin"],
+        ["review", "pendingVisits"],
+        ["visits"],
+        ["restaurants"],
+        ["confirmedRestaurants"],
+        ["importableCalendarEvents"],
+        ["wrapped"],
+        ["stats"],
+      ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+    );
+  }
+}
+function backgroundCheck() {
+  void checkGuide().catch((error) => console.warn("[MichelinDB] Guide update deferred:", error));
+}
+
 function RootLayout() {
   useDrizzleStudioInspector();
   useAnalyticsScreenTracking();
   const fastAnimations = useFastAnimations();
+
+  useEffect(() => {
+    if (Platform.OS === "web") {
+      return;
+    }
+    backgroundCheck();
+    const resume = AppState.addEventListener("change", (status) => {
+      if (status === "active") {
+        backgroundCheck();
+      }
+    });
+    return () => resume.remove();
+  }, []);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", onAppStateChange);

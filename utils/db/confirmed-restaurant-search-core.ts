@@ -1,3 +1,4 @@
+import { CURRENT_MICHELIN_AWARD_SQL } from "./michelin-history-scope.ts";
 export interface ConfirmedRestaurantSearchRow {
   readonly id: string;
   readonly name: string;
@@ -32,7 +33,7 @@ SELECT
   r.cuisine,
   rs.visitCount,
   rs.lastVisit,
-  m.award AS currentAward
+  ${CURRENT_MICHELIN_AWARD_SQL} AS currentAward
 FROM restaurants r
 INNER JOIN restaurant_stats rs ON rs.restaurantId = r.id
 LEFT JOIN michelin_restaurants m ON m.id = r.id

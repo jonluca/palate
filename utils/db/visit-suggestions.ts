@@ -6,7 +6,7 @@ import {
   MICHELIN_SUGGESTION_RADIUS_METERS,
 } from "./michelin-index";
 import type { MichelinRestaurantRecord, VisitSuggestedRestaurant } from "./types";
-import { getImportedMichelinDatasetVersion } from "./michelin";
+import { Platform } from "react-native";
 
 const MICHELIN_SUGGESTION_VERSION_KEY = "michelin_suggestion_version";
 const MICHELIN_MATCHING_ALGORITHM_VERSION = `geodesic-v1-r${MICHELIN_PRIMARY_MATCH_RADIUS_METERS}-r${MICHELIN_SUGGESTION_RADIUS_METERS}-l${MICHELIN_SUGGESTION_LIMIT}`;
@@ -124,12 +124,12 @@ async function recomputeSuggestedRestaurantsInternal(
   }
 
   // Clear existing suggestions for pending visits first
-  const visitIds = pendingVisits.map((v) => v.id);
-  const placeholders = visitIds.map(() => "?").join(", ");
-  await database.runAsync(`DELETE FROM visit_suggested_restaurants WHERE visitId IN (${placeholders})`, visitIds);
+  await database.runAsync(
+    "DELETE FROM visit_suggested_restaurants WHERE visitId IN (SELECT id FROM visits WHERE status = 'pending')",
+  );
 
-  // Also clear primary suggestions that will be recomputed
-  await database.runAsync(`UPDATE visits SET suggestedRestaurantId = NULL WHERE id IN (${placeholders})`, visitIds);
+  // Also clear primary suggestions that will be recomputed.
+  await database.runAsync("UPDATE visits SET suggestedRestaurantId = NULL WHERE status = 'pending'");
 
   // Process all visits using spatial index - no per-visit DB queries!
   const allSuggestions: VisitSuggestedRestaurant[] = [];
@@ -229,37 +229,33 @@ export async function recomputeSuggestedRestaurantsIfNeeded(
 
   const promise = (async () => {
     const database = await getDatabase();
-
-    // Never compute or stamp suggestions for a guide version that failed to
-    // import. Otherwise an older active index could be mislabeled as current,
-    // preventing a later successful import from refreshing pending visits.
-    const activeDatasetVersion = await getImportedMichelinDatasetVersion();
-    if (activeDatasetVersion !== datasetVersion) {
-      return { refreshed: false, visitsUpdated: 0 };
+    let result = { refreshed: false, visitsUpdated: 0 };
+    const recompute = async (tx: typeof database) => {
+      const active = await tx.getFirstAsync<{ value: string }>(
+        "SELECT value FROM app_metadata WHERE key = 'michelin_dataset_version'",
+      );
+      if (active?.value !== datasetVersion) {
+        return;
+      }
+      const previous = await tx.getFirstAsync<{ value: string }>("SELECT value FROM app_metadata WHERE key = ?", [
+        MICHELIN_SUGGESTION_VERSION_KEY,
+      ]);
+      if (previous?.value === targetVersion || !(await ensureRestaurantLocationIndex(tx, DEBUG_TIMING))) {
+        return;
+      }
+      const visitsUpdated = await recomputeSuggestedRestaurantsInternal(tx);
+      await tx.runAsync(
+        "INSERT INTO app_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [MICHELIN_SUGGESTION_VERSION_KEY, targetVersion],
+      );
+      result = { refreshed: true, visitsUpdated };
+    };
+    if (Platform.OS === "web") {
+      await database.withTransactionAsync(() => recompute(database));
+    } else {
+      await database.withExclusiveTransactionAsync(recompute);
     }
-
-    const importedVersion = await database.getFirstAsync<{ value: string }>(
-      `SELECT value FROM app_metadata WHERE key = ?`,
-      [MICHELIN_SUGGESTION_VERSION_KEY],
-    );
-    if (importedVersion?.value === targetVersion) {
-      return { refreshed: false, visitsUpdated: 0 };
-    }
-
-    // Do not mark a refresh complete when reference data is unavailable; a later
-    // scan should retry after Michelin initialization succeeds.
-    const restaurantIndex = await ensureRestaurantLocationIndex(database, DEBUG_TIMING);
-    if (!restaurantIndex) {
-      return { refreshed: false, visitsUpdated: 0 };
-    }
-
-    const visitsUpdated = await recomputeSuggestedRestaurantsInternal(database);
-    await database.runAsync(
-      `INSERT INTO app_metadata (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      [MICHELIN_SUGGESTION_VERSION_KEY, targetVersion],
-    );
-    return { refreshed: true, visitsUpdated };
+    return result;
   })();
 
   activeConditionalRefresh = { version: targetVersion, promise };

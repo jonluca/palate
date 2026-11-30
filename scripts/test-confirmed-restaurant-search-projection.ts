@@ -121,8 +121,10 @@ function createSchema(database: DatabaseSync): void {
       foodDetected INTEGER,
       creationTime REAL NOT NULL
     );
+    CREATE TABLE app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE michelin_restaurants (
       id TEXT PRIMARY KEY,
+      datasetVersion TEXT,
       award TEXT NOT NULL
     );
     CREATE INDEX idx_visits_restaurant_status_time

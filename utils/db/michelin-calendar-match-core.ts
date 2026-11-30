@@ -1,3 +1,4 @@
+import { MICHELIN_VISIT_HISTORY_SCOPE_SQL } from "./michelin-history-scope.ts";
 import type { MichelinRestaurantRecord } from "./types";
 
 export interface MichelinCalendarNameRow {
@@ -11,11 +12,7 @@ export type MichelinCalendarHydrationRow = MichelinRestaurantRecord & {
 
 export const ACTIVE_MICHELIN_CALENDAR_NAME_ROWS_SQL = `SELECT m.id, m.name
 FROM michelin_restaurants m
-WHERE NOT EXISTS (
-  SELECT 1 FROM app_metadata WHERE key = ?
-) OR m.datasetVersion = (
-  SELECT value FROM app_metadata WHERE key = ?
-)
+WHERE ${MICHELIN_VISIT_HISTORY_SCOPE_SQL}
 ORDER BY m.rowid`;
 
 export const ACTIVE_MICHELIN_CALENDAR_HYDRATION_SQL = `WITH requested_ids AS (
@@ -35,15 +32,11 @@ SELECT
   m.award
 FROM requested_ids
 JOIN michelin_restaurants m ON m.id = requested_ids.id
-WHERE NOT EXISTS (
-  SELECT 1 FROM app_metadata WHERE key = ?
-) OR m.datasetVersion = (
-  SELECT value FROM app_metadata WHERE key = ?
-)
+WHERE ${MICHELIN_VISIT_HISTORY_SCOPE_SQL}
 ORDER BY requested_ids.requestedOrdinal`;
 
 /**
- * Selects active guide IDs whose caller-defined normalized name is requested.
+ * Selects visit-history guide IDs whose caller-defined normalized name is requested.
  * Input encounter order is retained so equal-relevance Calendar matches keep
  * the same stable ordering as the former full-guide query.
  */

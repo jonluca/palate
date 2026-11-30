@@ -99,40 +99,28 @@ const referenceMaterializationSource = section(
   "/**\n * Prepare the source descriptor used by the set-based importer.",
   "Michelin reference materialization",
 );
-assert.match(
-  referenceMaterializationSource,
-  /const expectedMd5 = \(asset\.hash \?\? source\.md5\)\?\.toLowerCase\(\);/,
-);
-assert.match(referenceMaterializationSource, /\/\^\[0-9a-f\]\{32\}\$\/\.test\(expectedMd5\)/);
-assert.match(
-  referenceMaterializationSource,
-  /const staging = new File\(Paths\.document, `\$\{destination\.name\}\.partial`\);/,
-);
-assert.match(
-  referenceMaterializationSource,
-  /destination\.exists && destination\.md5\?\.toLowerCase\(\) !== expectedMd5/,
-);
-assert.match(referenceMaterializationSource, /await source\.copy\(staging\);/);
-assert.match(referenceMaterializationSource, /staging\.md5\?\.toLowerCase\(\) !== expectedMd5/);
-assert.match(referenceMaterializationSource, /await staging\.move\(destination\);/);
-assert.match(referenceMaterializationSource, /if \(!published && staging\.exists\) \{\s*staging\.delete\(\);\s*\}/);
+const shippedManifest = parseJsonValue(readRepositoryFile("assets/michelin-catalog.json"));
+assert.ok(isJsonObject(shippedManifest) && isJsonString(shippedManifest.version));
+assert.match(shippedManifest.version, /^[0-9a-f]{64}$/, "the bundled manifest must identify a SHA-256 release");
 assertOrdered(
   referenceMaterializationSource,
   [
-    "const expectedMd5 = (asset.hash ?? source.md5)?.toLowerCase();",
-    "const destination = new File(",
-    "const staging = new File(",
-    "destination.exists && destination.md5?.toLowerCase() !== expectedMd5",
-    "destination.delete();",
-    "if (staging.exists) {",
+    'const destination = new File(dir, shippedVersion + ".sqlite");',
+    "destination.size === shippedManifest.artifact.byteLength",
+    '(await destination.digest("SHA-256")) === shippedManifest.version',
+    "return destination;",
+    'const staging = new File(dir, destination.name + ".bundled-partial");',
+    "if (staging.exists)",
     "staging.delete();",
-    "if (!destination.exists) {",
-    "let published = false;",
     "await source.copy(staging);",
-    "staging.md5?.toLowerCase() !== expectedMd5",
+    "staging.size !== shippedManifest.artifact.byteLength",
+    '(await staging.digest("SHA-256")) !== shippedManifest.version',
+    "throw new Error(",
+    "if (destination.exists)",
+    "destination.delete();",
     "await staging.move(destination);",
-    "published = true;",
-    "if (!published && staging.exists) {",
+    "finally",
+    "if (staging.uri !== destination.uri && staging.exists)",
     "staging.delete();",
   ],
   "verified atomic Michelin reference publication",
@@ -189,6 +177,8 @@ assertOrdered(
     'await database.execAsync("BEGIN IMMEDIATE");',
     "transactionOpen = true;",
     "writeMayHaveOccurred = true;",
+    "source.datasetVersion.startsWith(CATALOG_PREFIX)",
+    "database.runAsync(PUBLISHED_MICHELIN_INSERT_SELECT_SQL, [source.datasetVersion])",
     "database.runAsync(ATTACHED_MICHELIN_INSERT_SELECT_SQL, [source.datasetVersion])",
     "const attestation = serializeMichelinImportAttestation({",
     "[MICHELIN_DATASET_VERSION_KEY, source.datasetVersion]",

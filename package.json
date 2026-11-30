@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "scripts": {
     "start": "expo start",
+    "michelin:refresh-bundle": "node scripts/prepare-michelin-assets.mjs --refresh",
+    "eas-build-post-install": "pnpm michelin:refresh-bundle",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf android ios .expo node_modules",
     "ios": "expo run:ios",

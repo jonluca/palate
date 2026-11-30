@@ -1,3 +1,4 @@
+import { CURRENT_MICHELIN_AWARD_SQL } from "./michelin-history-scope.ts";
 import { DEBUG_TIMING, getDatabase } from "./core";
 import { isJsonString, parseJsonValue } from "../runtime-json.ts";
 import { CONFIRMED_RESTAURANT_SEARCH_SQL, type ConfirmedRestaurantSearchRow } from "./confirmed-restaurant-search-core";
@@ -169,7 +170,7 @@ export async function getConfirmedRestaurantsWithVisits(): Promise<RestaurantWit
           LIMIT 3
         ) preview
       ), '[]') as previewPhotosJson,
-      m.award as currentAward,
+      ${CURRENT_MICHELIN_AWARD_SQL} AS currentAward,
       fva.visitedAward
     FROM restaurants r
     INNER JOIN restaurant_stats rs ON rs.restaurantId = r.id

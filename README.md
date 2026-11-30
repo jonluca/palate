@@ -25,6 +25,14 @@ A mobile app that automatically discovers your restaurant visits by analyzing yo
 - **Review Workflow** — Confirm, reject, or reassign restaurant matches
 - **Visit History** — Track all confirmed restaurants with visit counts and photo galleries
 
+## Bundled Michelin guide
+
+Each app build includes an offline copy of the tracker’s worldwide catalog. EAS, direct Xcode and Android release builds, and `expo export` check the public release manifest before bundling. A newer catalog replaces the local seed after its SHA-256, size and SQLite integrity have been verified. If the tracker is unreachable, the build packages the verified local copy. [Tracker manifest](https://michelin-guide-tracker.jonlucadecaro96.workers.dev/v1/catalog/manifest)
+
+Development Metro sessions and builds run with `EXPO_OFFLINE=1` use the local seed. To refresh it explicitly, run `pnpm michelin:refresh-bundle`. Keep `assets/michelin-catalog.json` and `assets/michelin-catalog.sqlite` together. Metro also prepares a smaller SQLite file containing the original app’s restaurant descriptions from `assets/michelin.db`. This generated file stays local to the build.
+
+At launch, Palate reads the SQLite guide already on the device, starting with the bundled copy on a fresh install. It checks the tracker in the background and sends the last manifest’s ETag when available. A `304 Not Modified` response requires no download. For a newer release, Palate applies verified deltas to a separate file and checks the finished catalog’s SHA-256 before switching. If a delta is unavailable or fails verification, it can recover from the full snapshot.
+
 ## Prerequisites
 
 - Node.js 26.12.1 (set in `.nvmrc` and the EAS production profile)

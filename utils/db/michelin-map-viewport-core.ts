@@ -1,3 +1,4 @@
+import { CATALOG_PREFIX } from "../michelin-catalog-version.ts";
 import {
   DEFAULT_MAX_RESTAURANTS_IN_VIEW,
   RestaurantViewportIndex,
@@ -296,7 +297,7 @@ export function buildMichelinMapViewportQuery(
         AND m.longitude BETWEEN -180.0 AND 180.0
         AND m.latitude BETWEEN config.minimumLatitude AND config.maximumLatitude
         AND ${longitudePredicate("m", bounds.wrapsDateLine)}
-        AND m.latestAwardYear >= config.minimumAwardYear
+        AND (m.latestAwardYear >= config.minimumAwardYear OR m.datasetVersion GLOB '${CATALOG_PREFIX}*')
         AND (
           NOT EXISTS (SELECT 1 FROM app_metadata WHERE key = '${ACTIVE_DATASET_KEY}')
           OR m.datasetVersion = (SELECT value FROM app_metadata WHERE key = '${ACTIVE_DATASET_KEY}')

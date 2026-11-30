@@ -222,7 +222,8 @@ const JAVASCRIPT_TRUTHY_GREEN_STAR_SQL = `CASE typeof(has_green_star)
   ELSE 0
 END`;
 
-export const ATTACHED_MICHELIN_INSERT_SELECT_SQL = `
+function guideProjectionSql(currentListings: boolean) {
+  return `
 WITH latest_years AS (
   SELECT restaurant_id, MAX(year) AS max_year
   FROM michelin_source.restaurant_awards
@@ -240,13 +241,15 @@ WITH latest_years AS (
     r.address,
     r.location,
     r.cuisine,
-    a.distinction AS latest_distinction,
+    ${currentListings ? "CASE WHEN current.restaurant_id IS NOT NULL THEN current.distinction ELSE a.distinction END" : "a.distinction"} AS latest_distinction,
     a.year AS latest_year,
-    a.green_star AS has_green_star,
+    ${currentListings ? "CASE WHEN current.restaurant_id IS NOT NULL THEN current.green_star ELSE a.green_star END" : "a.green_star"} AS has_green_star,
+    ${currentListings ? "current.restaurant_id IS NOT NULL" : "1"} AS is_active,
     ltrim(CAST(r.latitude AS TEXT), ${ECMASCRIPT_LEFT_TRIM_SQL}) AS latitude_text,
     ltrim(CAST(r.longitude AS TEXT), ${ECMASCRIPT_LEFT_TRIM_SQL}) AS longitude_text
   FROM michelin_source.restaurants r
   LEFT JOIN latest_awards a ON r.id = a.restaurant_id
+  ${currentListings ? "LEFT JOIN michelin_source.current_listings current ON current.restaurant_id = r.id AND r.active = 1" : ""}
   WHERE r.latitude IS NOT NULL
     AND r.longitude IS NOT NULL
     AND r.latitude != ''
@@ -285,10 +288,14 @@ SELECT
       END
     ELSE COALESCE(latest_distinction, '')
   END,
-  ?
+  ${currentListings ? "CASE WHEN is_active THEN ?1 ELSE 'historical-' || ?1 END" : "?"}
 FROM importable
 WHERE TRUE
 ON CONFLICT(id) DO UPDATE SET${UPSERT_ASSIGNMENTS_SQL}`;
+}
+
+export const ATTACHED_MICHELIN_INSERT_SELECT_SQL = guideProjectionSql(false);
+export const PUBLISHED_MICHELIN_INSERT_SELECT_SQL = guideProjectionSql(true);
 
 export const MICHELIN_IMPORT_METADATA_UPSERT_SQL = `INSERT INTO app_metadata (key, value) VALUES (?, ?)
   ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
