@@ -2,7 +2,6 @@ import SwiftUI
 
 struct PhotoRefreshIndicator: View {
   @Environment(PhotoScanCoordinator.self) private var scan
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var spokenProgress: String {
     guard let fraction = scan.fraction else { return scan.detail }
@@ -15,13 +14,8 @@ struct PhotoRefreshIndicator: View {
       if scan.activity == .automatic {
         VStack(spacing: 8) {
           HStack(spacing: 12) {
-            Group {
-              if reduceMotion {
-                Image(systemName: "arrow.triangle.2.circlepath")
-              } else {
-                ProgressView().controlSize(.small).tint(PalateStyle.blue)
-              }
-            }.foregroundStyle(PalateStyle.blue).frame(width: 32, height: 32)
+            Image(systemName: "arrow.triangle.2.circlepath")
+              .foregroundStyle(PalateStyle.blue).frame(width: 32, height: 32)
               .background(PalateStyle.blue.opacity(0.15), in: .circle)
             VStack(alignment: .leading, spacing: 2) {
               Text("Updating photos").font(.footnote.weight(.semibold))

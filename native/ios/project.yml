@@ -17,7 +17,7 @@ settings:
     SWIFT_VERSION: 6.0
     DEVELOPMENT_TEAM: F35YQQ5672
     MARKETING_VERSION: 1.5.0
-    CURRENT_PROJECT_VERSION: 93
+    CURRENT_PROJECT_VERSION: 94
 targets:
   Palate:
     type: application

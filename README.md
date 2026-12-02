@@ -28,7 +28,7 @@ For new Resy imports, the native reader uses the name, local start time and part
 
 ## Local storage and performance
 
-The opening window lets UIKit draw while the database actor prepares the journal and reads the first page. SwiftUI receives those rows with its initial state. Subsequent pages use the database’s cached statements. SQLite WAL supports concurrent readers, spatial indexes bound map and matching queries, and exports use their own read snapshot. PhotoKit coalesces thumbnail work and preheats a bounded window ahead of visible cards.
+Palate keeps the static system launch artwork in place while the database actor prepares the journal and reads the first page. Its first journal screen already contains those rows. Subsequent pages use the database’s cached statements. SQLite WAL supports concurrent readers, spatial indexes bound map and matching queries, and exports use their own read snapshot. PhotoKit coalesces thumbnail work and preheats a bounded window ahead of visible cards.
 
 In Instruments, use the `com.jonluca.palate` subsystem and the `Journal` signposts to examine local query and export intervals. The native profilers cover calendar matching, mutations, Vision analysis, thumbnail requests and preheating. [Profiler commands](NativeProfiler/README.md)
 

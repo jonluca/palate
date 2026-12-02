@@ -33,8 +33,6 @@ struct PalateRootView: View {
               Task { await session.prepare() }
             }
           }
-        } else {
-          ProgressView("Opening your journal…")
         }
       } else if !scanned {
         if !onboarded {
