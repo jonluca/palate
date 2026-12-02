@@ -1,12 +1,29 @@
+import CryptoKit
 import Foundation
 
 extension PalateCalendar {
-  func candidates(store: PalateStore) async throws -> [CalendarCandidate] {
-    guard Self.authorized else { return [] }
-    let key = context + ":" + String(await store.revision)
-    if let cache = matchesCache, cache.key == key, Date.now.timeIntervalSince(cache.date) < 300 {
-      return cache.value
+  func candidates(store: PalateStore, refresh: Bool = false) async throws -> [CalendarCandidate] {
+    while Self.authorized {
+      try Task.checkCancellation()
+      let journalRevision = await store.revision
+      let key = context + ":" + String(journalRevision)
+      if !refresh, let cache = matchesCache, cache.key == key,
+        Date.now.timeIntervalSince(cache.date) < 300
+      {
+        return cache.value
+      }
+      let result = try await readCandidates(store: store)
+      try Task.checkCancellation()
+      let currentRevision = await store.revision
+      guard key == context + ":" + String(currentRevision) else { continue }
+      guard Self.authorized else { return [] }
+      matchesCache = (key, .now, result)
+      return result
     }
+    return []
+  }
+
+  private func readCandidates(store: PalateStore) async throws -> [CalendarCandidate] {
     let now = Date.now.timeIntervalSince1970 * 1000
     let recent = records(start: now - 1000 * 86_400_000, end: now + 86_400_000)
     let excluded = try await store.database.read { db in
@@ -23,35 +40,17 @@ extension PalateCalendar {
       let name = CalendarNameNormalizer.normalize(cleaned)
       return name.isEmpty ? nil : (event, name)
     }
-    guard !prepared.isEmpty else {
-      matchesCache = (key, .now, [])
-      return []
-    }
+    guard !prepared.isEmpty else { return [] }
     let names = Set(prepared.map { $0.1 })
     let version = try await store.database.catalogVersion()
-    if nameIndex?.version != version {
-      let rows = try await store.database.read { db in
-        try db.rows(
-          "SELECT id,name FROM michelin_restaurants WHERE datasetVersion IN (?,?) ORDER BY rowid",
-          [.text(version), .text("historical-" + version)])
-      }
-      var index: [String: [String]] = [:]
-      for row in rows {
-        try Task.checkCancellation()
-        guard let id = row.string("id"), let name = row.string("name") else { continue }
-        let key = CalendarNameNormalizer.normalize(
-          CalendarTitleCleaner.stripComparisonAffixes(name))
-        index[key, default: []].append(id)
-      }
-      nameIndex = (version, index)
-    }
-    let requested = names.flatMap { nameIndex?.names[$0] ?? [] }
+    let index = try await guideNames(store: store, version: version)
+    let requested = names.flatMap { index[$0] ?? [] }
     let identifiers = String(decoding: try JSONEncoder().encode(requested), as: UTF8.self)
     let result = try await store.database.read { db -> [CalendarCandidate] in
       var guide: [String: [CalendarCandidate.Restaurant]] = [:]
       try db.forEach(
-        "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value ORDER BY m.rowid",
-        [.text(identifiers)]
+        "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value WHERE m.datasetVersion IN (?,?) ORDER BY m.rowid",
+        [.text(identifiers), .text(version), .text("historical-" + version)]
       ) { row in
         guard let id = row.string("id"), let name = row.string("name") else { return }
         let normalized = CalendarNameNormalizer.normalize(
@@ -93,8 +92,71 @@ extension PalateCalendar {
       }
       return results.sorted { $0.event.startDateMs > $1.event.startDateMs }
     }
-    matchesCache = (key, .now, result)
     return result
+  }
+
+  private struct SavedGuideNames: Codable {
+    let key: Data
+    let checksum: Data
+    let compressedNames: Data
+  }
+
+  private func guideNames(store: PalateStore, version: String) async throws -> [String: [String]] {
+    // Read the exact guide inputs together. A projection repair can change historical
+    // membership without changing the edition. Calendar events and saved places stay out.
+    let source = try await store.database.read { db in
+      let json =
+        try db.rows(
+          """
+          SELECT json_group_array(json_array(id,name)) pairs FROM (
+            SELECT id,name FROM michelin_restaurants WHERE datasetVersion IN (?,?)
+            AND typeof(id)='text' AND typeof(name)='text' ORDER BY rowid)
+          """, [.text(version), .text("historical-" + version)]
+        ).first?.string("pairs") ?? "[]"
+      return Data(json.utf8)
+    }
+    // Bump the format tag if normalization changes between developer builds.
+    let identity = [
+      "normalized-guide-names-v1", version,
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+      ProcessInfo.processInfo.operatingSystemVersionString, Locale.current.identifier,
+    ]
+    var digest = SHA256()
+    digest.update(data: try JSONEncoder().encode(identity))
+    digest.update(data: source)
+    let key = Data(digest.finalize())
+    if let cached = nameIndex, cached.key == key { return cached.names }
+
+    let file = URL.cachesDirectory.appendingPathComponent("palate-calendar-guide-names")
+    if let bytes = try? Data(contentsOf: file),
+      let saved = try? PropertyListDecoder().decode(SavedGuideNames.self, from: bytes),
+      saved.key == key, Data(SHA256.hash(data: saved.compressedNames)) == saved.checksum,
+      let json = try? (saved.compressedNames as NSData).decompressed(using: .lzfse),
+      let index = try? JSONDecoder().decode([String: [String]].self, from: json as Data)
+    {
+      nameIndex = (key, index)
+      return index
+    }
+    var index: [String: [String]] = [:]
+    for pair in try JSONDecoder().decode([[String]].self, from: source) {
+      try Task.checkCancellation()
+      let name = CalendarNameNormalizer.normalize(
+        CalendarTitleCleaner.stripComparisonAffixes(pair[1]))
+      index[name, default: []].append(pair[0])
+    }
+    nameIndex = (key, index)
+    if let json = try? JSONEncoder().encode(index),
+      let compressed = try? (json as NSData).compressed(using: .lzfse)
+    {
+      let bytes = compressed as Data
+      let saved = SavedGuideNames(
+        key: key, checksum: Data(SHA256.hash(data: bytes)), compressedNames: bytes)
+      if let encoded = try? PropertyListEncoder().encode(saved) {
+        try? encoded.write(to: file, options: .atomic)
+      }
+    }
+    return index
   }
 
   private static func overlaps(_ a: CalendarMatchingEvent, _ b: CalendarMatchingEvent) -> Bool {

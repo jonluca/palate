@@ -7,6 +7,7 @@ struct CalendarImportView: View {
   @State private var candidates: [CalendarCandidate] = []
   @State private var selections: [String: String] = [:]
   @State private var loading = true
+  @State private var loadGeneration = 0
   @State private var busy = false
   @State private var confirmAll = false
   @State private var message: String?
@@ -92,11 +93,11 @@ struct CalendarImportView: View {
         await load()
       }
       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
-        Task { await load() }
+        Task { await load(refresh: true) }
       }
       .onReceive(
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
-      ) { _ in Task { await load() } }
+      ) { _ in Task { await load(refresh: true) } }
       .alert("Import All Calendar Events", isPresented: $confirmAll) {
         Button("Cancel", role: .cancel) {}
         Button("Import All") { accept(candidates, useSelections: false) }
@@ -191,9 +192,16 @@ struct CalendarImportView: View {
   private func selected(_ item: CalendarCandidate) -> String {
     selections[item.id] ?? item.restaurants.first?.id ?? ""
   }
-  private func load() async {
-    authorized = PalateCalendar.authorized
-    do { candidates = try await PalateCalendar.shared.candidates(store: store) } catch {
+  private func load(refresh: Bool = false) async {
+    loadGeneration += 1
+    let generation = loadGeneration
+    do {
+      let items = try await PalateCalendar.shared.candidates(store: store, refresh: refresh)
+      guard generation == loadGeneration, !Task.isCancelled else { return }
+      authorized = PalateCalendar.authorized
+      candidates = items
+    } catch {
+      guard generation == loadGeneration, !Task.isCancelled else { return }
       message = error.localizedDescription
     }
     loading = false

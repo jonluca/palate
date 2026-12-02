@@ -88,6 +88,8 @@ Six generic-device arm64 archives used Xcode 27.2 and Swift 6.4.2, the locked pa
 
 ## Next measurements
 
+The [calendar and reservation import profile](import-performance.md) follows up on the enrichment, reservation review and Resy pagination items below.
+
 | Priority | Workload | Experiment and decision criterion |
 |---|---|---|
 | 1 | Physical-device launch, scrolling and photo analysis | Capture cold, warm and resumed launches, time to saved content, p95 frame hitches, peak physical footprint, thermal state and power during a sustained scan. Measure how far an in-flight PhotoKit download or Vision page can exceed the automatic scan’s 30-second soft budget. Include an older supported phone, a large library and iCloud-only assets. Use the saved-content signposts, SwiftUI Instruments, Allocations and Power Profiler. |
