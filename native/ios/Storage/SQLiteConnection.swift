@@ -4,7 +4,27 @@ import SQLite3
 // Used only inside synchronous closures on its owning PalateDatabase actor.
 final class SQLiteConnection {
   private let handle: OpaquePointer
-  private var statements: [String: OpaquePointer] = [:]
+  private final class Statement {
+    let handle: OpaquePointer
+    private var generation: Int32 = -1
+    private var columns: SQLRow.Columns?
+
+    init(_ handle: OpaquePointer) { self.handle = handle }
+
+    // sqlite3_step may reprepare SELECT * against a new schema before its first row.
+    func resultColumns() -> SQLRow.Columns {
+      let current = sqlite3_stmt_status(handle, SQLITE_STMTSTATUS_REPREPARE, 0)
+      if let columns, current == generation { return columns }
+      let layout = SQLRow.Columns(handle)
+      columns = layout
+      generation = current
+      return layout
+    }
+
+    deinit { sqlite3_finalize(handle) }
+  }
+
+  private var statements: [String: Statement] = [:]
   private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
   init(url: URL, readOnly: Bool = false) throws {
@@ -62,7 +82,7 @@ final class SQLiteConnection {
   }
 
   deinit {
-    for statement in statements.values { sqlite3_finalize(statement) }
+    statements.removeAll()
     sqlite3_close_v2(handle)
   }
 
@@ -73,26 +93,27 @@ final class SQLiteConnection {
   }
 
   private func withStatement<T>(
-    _ sql: String, _ args: [SQLValue], _ body: (OpaquePointer) throws -> T
+    _ sql: String, _ args: [SQLValue], _ body: (Statement) throws -> T
   ) throws -> T {
-    let statement: OpaquePointer
+    let preparedStatement: Statement
     if let cached = statements.removeValue(forKey: sql) {
-      statement = cached
+      preparedStatement = cached
     } else {
       var prepared: OpaquePointer?
       guard sqlite3_prepare_v2(handle, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
         throw failure()
       }
-      statement = prepared
+      preparedStatement = Statement(prepared)
     }
+    let statement = preparedStatement.handle
     defer {
       sqlite3_reset(statement)
       sqlite3_clear_bindings(statement)
       // Keep memory bounded even while viewport filters and search generate new SQL shapes.
       if statements.count >= 96, let victim = statements.keys.first {
-        sqlite3_finalize(statements.removeValue(forKey: victim))
+        statements.removeValue(forKey: victim)
       }
-      sqlite3_finalize(statements.updateValue(statement, forKey: sql))
+      statements[sql] = preparedStatement
     }
     guard sqlite3_bind_parameter_count(statement) == args.count else {
       throw StorageError("Incorrect number of SQLite parameters.")
@@ -116,11 +137,12 @@ final class SQLiteConnection {
       }
       guard code == SQLITE_OK else { throw failure() }
     }
-    return try body(statement)
+    return try body(preparedStatement)
   }
 
   func execute(_ sql: String, _ args: [SQLValue] = []) throws {
-    try withStatement(sql, args) { statement in
+    try withStatement(sql, args) { prepared in
+      let statement = prepared.handle
       var code = sqlite3_step(statement)
       while code == SQLITE_ROW { code = sqlite3_step(statement) }
       guard code == SQLITE_DONE else { throw failure() }
@@ -128,14 +150,15 @@ final class SQLiteConnection {
   }
 
   func forEach(_ sql: String, _ args: [SQLValue] = [], _ body: (SQLRow) throws -> Void) throws {
-    try withStatement(sql, args) { statement in
-      let names = (0..<sqlite3_column_count(statement)).map {
-        String(cString: sqlite3_column_name(statement, $0))
-      }
+    try withStatement(sql, args) { prepared in
+      let statement = prepared.handle
       var code = sqlite3_step(statement)
-      while code == SQLITE_ROW {
-        try body(SQLRow(statement, names: names))
-        code = sqlite3_step(statement)
+      if code == SQLITE_ROW {
+        let columns = prepared.resultColumns()
+        repeat {
+          try body(SQLRow(statement, columns: columns))
+          code = sqlite3_step(statement)
+        } while code == SQLITE_ROW
       }
       guard code == SQLITE_DONE else { throw failure() }
     }

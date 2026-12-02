@@ -15,23 +15,17 @@ struct JournalStats: Sendable {
   var count = 0
   var restaurants = [String: Destination]()
   var pinCount = 0
-  var missingRestaurantVisits = [String: Int]()
-  var uniqueRestaurants: Int { restaurants.count + missingRestaurantVisits.count }
-  var newRestaurants: Int {
-    restaurants.values.filter { $0.count == 1 }.count
-      + missingRestaurantVisits.values.filter { $0 == 1 }.count
+  private(set) var uniqueRestaurants = 0
+  private(set) var newRestaurants = 0
+  private(set) var returningVisits = 0
+  private(set) var favorite: Destination?
+
+  struct Year: Sendable {
+    let visits, restaurantCount: Int
+    let topRestaurantID: String?
+    let topVisitCount: Int
   }
-  var returningVisits: Int {
-    restaurants.values.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
-      + missingRestaurantVisits.values.reduce(0) { $0 + ($1 > 1 ? $1 : 0) }
-  }
-  var favorite: Destination? {
-    restaurants.values.filter { $0.count > 1 }.min {
-      $0.count == $1.count ? $1.id.utf8.lexicographicallyPrecedes($0.id.utf8) : $0.count > $1.count
-    }
-  }
-  var yearlyCounts = [Int: Int]()
-  var yearlyPlaces = [Int: [String: Int]]()
+  private(set) var years = [Int: Year]()
   var cities = [String: Int](), countries = Set<String>(), cuisines = [String: Int]()
   var topCities = [Ranked]()
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
@@ -97,6 +91,8 @@ struct JournalStats: Sendable {
     var monthStart: Date?
     var consecutive = 0
     var placeDetails = [String: (city: String?, cuisine: String?)]()
+    var missingRestaurantVisits = [String: Int]()
+    var yearlyPlaces = [Int: [String: Int]]()
     var awardsByRestaurant = [String: [String: Int]]()
     try db.forEach(
       """
@@ -155,8 +151,7 @@ struct JournalStats: Sendable {
       let n = row.int("photoCount") ?? 0
       result.photos += n
       guard let id = row.string("restaurantID") else { return }
-      result.yearlyCounts[yearOfVisit, default: 0] += 1
-      result.yearlyPlaces[yearOfVisit, default: [:]][id, default: 0] += 1
+      yearlyPlaces[yearOfVisit, default: [:]][id, default: 0] += 1
       if let award = row.string("award"), !award.isEmpty {
         awardsByRestaurant[id, default: [:]][award, default: 0] += 1
       }
@@ -166,7 +161,7 @@ struct JournalStats: Sendable {
         placeDetails[id] = (location, row.string("cuisine"))
       }
       guard let name = row.string("name") else {
-        result.missingRestaurantVisits[id, default: 0] += 1
+        missingRestaurantVisits[id, default: 0] += 1
         return
       }
       if n > result.maxPhotos {
@@ -182,9 +177,29 @@ struct JournalStats: Sendable {
       }
       result.restaurants[id]?.count += 1
     }
+    // Keep the small display summary in the period cache. Per-place annual frequencies are only
+    // needed to choose the favorite and count distinct restaurants.
+    result.years = yearlyPlaces.mapValues { places in
+      let favorite = places.lazy.filter { result.restaurants[$0.key] != nil }.min {
+        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+      }
+      return Year(
+        visits: places.values.reduce(0, +), restaurantCount: places.count,
+        topRestaurantID: favorite?.key, topVisitCount: favorite?.value ?? 0)
+    }
+    result.uniqueRestaurants = result.restaurants.count + missingRestaurantVisits.count
+    result.newRestaurants =
+      result.restaurants.values.count { $0.count == 1 }
+      + missingRestaurantVisits.values.count { $0 == 1 }
+    result.returningVisits =
+      result.years.values.reduce(0) { $0 + $1.visits } - result.newRestaurants
+    result.favorite = result.restaurants.values.lazy.filter { $0.count > 1 }.min {
+      $0.count == $1.count
+        ? $1.id.utf8.lexicographicallyPrecedes($0.id.utf8) : $0.count > $1.count
+    }
     var locationTotals = [String: Int]()
     for (id, details) in placeDetails {
-      guard let count = result.restaurants[id]?.count ?? result.missingRestaurantVisits[id] else {
+      guard let count = result.restaurants[id]?.count ?? missingRestaurantVisits[id] else {
         continue
       }
       if let raw = details.city, !raw.isEmpty { locationTotals[raw, default: 0] += count }
@@ -240,6 +255,31 @@ struct JournalStats: Sendable {
     return result
   }
 
+  // A selected year's report only needs the other years' labels. Seek backwards over confirmed
+  // visits, jumping from each local Gregorian year directly to the preceding available year.
+  static func availableYears(_ db: SQLiteConnection) throws -> [Int] {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    var years = Set<Int>()
+    var before: Double?
+    while true {
+      try Task.checkCancellation()
+      let upperBound = before == nil ? "" : "AND startTime < ?"
+      let rows = try db.rows(
+        """
+        SELECT startTime FROM visits
+        WHERE status='confirmed' AND restaurantId IS NOT NULL \(upperBound)
+        ORDER BY startTime DESC LIMIT 1
+        """, before.map { [.real($0)] } ?? [])
+      guard let timestamp = rows.first?.double("startTime") else { break }
+      let date = Date(timeIntervalSince1970: timestamp / 1_000)
+      years.insert(calendar.component(.year, from: date))
+      let start = calendar.dateInterval(of: .year, for: date)?.start
+      before = min(timestamp, start.map { $0.timeIntervalSince1970 * 1_000 } ?? timestamp)
+    }
+    return years.sorted(by: >)
+  }
+
   static func awardRestaurants(_ db: SQLiteConnection, bucket: String, year: Int?) throws
     -> [JournalPlace]
   {
@@ -273,12 +313,21 @@ struct JournalStats: Sendable {
       if let from = utc.date(from: .init(year: year, month: 1, day: 1)),
         let until = utc.date(byAdding: .year, value: 1, to: from)
       {
-        period =
-          "AND v.startTime >= ? AND v.startTime < ? AND strftime('%Y',datetime(v.startTime/1000,'unixepoch','localtime'))=?"
-        params = [
-          .real((from.timeIntervalSince1970 - 172800) * 1000),
-          .real((until.timeIntervalSince1970 + 172800) * 1000), .text(String(year)),
-        ]
+        // Two days cover every civil UTC offset and SQLite's subsecond rounding. Only visits
+        // inside the boundary windows need SQLite's exact local-year conversion.
+        let margin = 172_800.0
+        let first = from.timeIntervalSince1970
+        let last = until.timeIntervalSince1970
+        period = "AND v.startTime >= ? AND v.startTime < ?"
+        params = [.real((first - margin) * 1000), .real((last + margin) * 1000)]
+        let localYear = "strftime('%Y',datetime(v.startTime/1000,'unixepoch','localtime'))=?"
+        if (1583...9998).contains(year) {
+          period += " AND ((v.startTime >= ? AND v.startTime < ?) OR " + localYear + ")"
+          params += [.real((first + margin) * 1000), .real((last - margin) * 1000)]
+        } else {
+          period += " AND " + localYear
+        }
+        params.append(.text(String(year)))
       }
     }
     return (period, params)

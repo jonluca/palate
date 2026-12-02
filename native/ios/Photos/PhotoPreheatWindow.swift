@@ -3,16 +3,16 @@ import SwiftUI
 
 /// Leases a bounded PhotoKit preheat window for the next visible rows of a list.
 struct PhotoPreheatWindow: ViewModifier {
-  let assetIDs: [String]
-  let thumbnailSize: CGSize
+  @Binding var window: JournalPreviewWindow
   let scope: String
   @State private var owner = UUID()
   @State private var hasLease = false
   @Environment(\.displayScale) private var scale
 
   func body(content: Content) -> some View {
-    let keys = assetIDs.prefix(PhotoAssetThumbnailPreheatRequest.maximumPayloadSize).compactMap {
-      PhotoThumbnail.key($0, size: thumbnailSize, scale: scale, fill: true)
+    let preview = window
+    let keys = preview.ids.prefix(PhotoAssetThumbnailPreheatRequest.maximumPayloadSize).compactMap {
+      PhotoThumbnail.key($0, size: preview.size, scale: scale, fill: true)
     }
     content
       .onAppear {

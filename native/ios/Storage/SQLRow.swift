@@ -2,37 +2,59 @@ import Foundation
 import SQLite3
 
 struct SQLRow: Sendable {
-  private let values: [String: SQLValue]
+  struct Columns: Sendable {
+    let sourceColumns: [Int32]
+    let indices: [String: Int]
 
-  init(_ statement: OpaquePointer, names: [String]) {
-    var columns = [String: SQLValue](minimumCapacity: names.count)
-    for (index, name) in names.enumerated() {
-      let column = Int32(index)
-      switch sqlite3_column_type(statement, column) {
-      case SQLITE_INTEGER: columns[name] = .integer(sqlite3_column_int64(statement, column))
-      case SQLITE_FLOAT: columns[name] = .real(sqlite3_column_double(statement, column))
-      case SQLITE_TEXT:
-        let bytes = sqlite3_column_bytes(statement, column)
-        let buffer = UnsafeBufferPointer(
-          start: sqlite3_column_text(statement, column), count: Int(bytes))
-        columns[name] = .text(String(decoding: buffer, as: UTF8.self))
-      case SQLITE_BLOB:
-        if let data = sqlite3_column_blob(statement, column) {
-          columns[name] = .blob(
-            Data(bytes: data, count: Int(sqlite3_column_bytes(statement, column))))
+    init(_ statement: OpaquePointer) {
+      let count = sqlite3_column_count(statement)
+      var sourceColumns: [Int32] = []
+      sourceColumns.reserveCapacity(Int(count))
+      var indices = [String: Int](minimumCapacity: Int(count))
+      for index in 0..<count {
+        let name = String(cString: sqlite3_column_name(statement, index))
+        if let slot = indices[name] {
+          // Only the final column with this name is observable by callers.
+          sourceColumns[slot] = index
         } else {
-          columns[name] = .blob(Data())
+          indices[name] = sourceColumns.count
+          sourceColumns.append(index)
         }
-      default: columns[name] = .null
       }
+      self.sourceColumns = sourceColumns
+      self.indices = indices
     }
-    values = columns
   }
 
-  subscript(_ key: String) -> SQLValue { values[key] ?? .null }
+  private let columns: Columns
+  private let values: [SQLValue]
+
+  init(_ statement: OpaquePointer, columns: Columns) {
+    self.columns = columns
+    values = columns.sourceColumns.map { index in
+      switch sqlite3_column_type(statement, index) {
+      case SQLITE_INTEGER: return .integer(sqlite3_column_int64(statement, index))
+      case SQLITE_FLOAT: return .real(sqlite3_column_double(statement, index))
+      case SQLITE_TEXT:
+        let bytes = sqlite3_column_bytes(statement, index)
+        let buffer = UnsafeBufferPointer(
+          start: sqlite3_column_text(statement, index), count: Int(bytes))
+        return .text(String(decoding: buffer, as: UTF8.self))
+      case SQLITE_BLOB:
+        guard let data = sqlite3_column_blob(statement, index) else { return .blob(Data()) }
+        return .blob(Data(bytes: data, count: Int(sqlite3_column_bytes(statement, index))))
+      default: return .null
+      }
+    }
+  }
+
+  subscript(_ key: String) -> SQLValue {
+    guard let index = columns.indices[key] else { return .null }
+    return values[index]
+  }
 
   func string(_ key: String) -> String? {
-    switch values[key] {
+    switch self[key] {
     case .text(let value): value
     case .integer(let value): String(value)
     case .real(let value): String(value)
@@ -41,7 +63,7 @@ struct SQLRow: Sendable {
   }
 
   func double(_ key: String) -> Double? {
-    switch values[key] {
+    switch self[key] {
     case .real(let value): value
     case .integer(let value): Double(value)
     case .text(let value): Double(value)
@@ -50,7 +72,7 @@ struct SQLRow: Sendable {
   }
 
   func int(_ key: String) -> Int? {
-    switch values[key] {
+    switch self[key] {
     case .integer(let value): Int(exactly: value)
     case .real(let value): Int(exactly: value)
     case .text(let value): Int(value)

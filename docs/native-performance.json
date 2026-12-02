@@ -744,5 +744,284 @@
         "after": 13.48
       }
     }
+  },
+  "decemberSwiftPerformance": {
+    "date": "2026-12-02",
+    "baselineCommit": "716ca634a134edc202699a80fa233f4b8a8bd04f",
+    "launch": {
+      "device": "iPhone 17 Pro simulator, iOS 26.5, arm64 Release",
+      "fixture": "1,505 visits, 3,006 photo records and 12 migrated preference keys. Native installed in place across both versions. Each series contains six terminated-process XCTest measurements and six separate screen recordings. Frame intervals bracket the first visible saved restaurant.",
+      "expo": {
+        "executableSHA256": "2ea06202b98a6d5015b7401e50c261aab6a7a4d1bf064ad64488af0a3d731ee8",
+        "firstFrameSeconds": [
+          0.603065,
+          0.60339,
+          0.604743,
+          0.60479,
+          0.602075,
+          0.62105
+        ],
+        "firstFrameMeanSeconds": 0.6065,
+        "firstRestaurantBoundsSeconds": [
+          [
+            1.4702,
+            1.5144
+          ],
+          [
+            1.2812,
+            1.3309
+          ],
+          [
+            1.2774,
+            1.3239
+          ],
+          [
+            1.2871,
+            1.3417
+          ],
+          [
+            1.4,
+            1.448
+          ],
+          [
+            1.2727,
+            1.3168
+          ]
+        ],
+        "medianFirstRestaurantBoundsSeconds": [
+          1.2841,
+          1.3363
+        ]
+      },
+      "previousNative": {
+        "executableSHA256": "58349a44cb200ad244d3496b3d3d05522a59cac28d57a60ba250cd11715f9891",
+        "firstFrameSeconds": [
+          0.534719,
+          0.528191,
+          0.528932,
+          0.536625,
+          0.52742,
+          0.529056
+        ],
+        "firstFrameMeanSeconds": 0.5308,
+        "firstRestaurantBoundsSeconds": [
+          [
+            0.7184,
+            0.7687
+          ],
+          [
+            0.7239,
+            0.771
+          ],
+          [
+            0.7213,
+            0.7701
+          ],
+          [
+            0.7448,
+            0.7929
+          ],
+          [
+            0.7352,
+            0.7829
+          ],
+          [
+            0.7288,
+            0.7748
+          ]
+        ],
+        "medianFirstRestaurantBoundsSeconds": [
+          0.7264,
+          0.7729
+        ]
+      },
+      "previousNativeRepeat": {
+        "executableSHA256": "58349a44cb200ad244d3496b3d3d05522a59cac28d57a60ba250cd11715f9891",
+        "firstFrameSeconds": [
+          0.532147,
+          0.534345,
+          0.528303,
+          0.536366,
+          0.530408,
+          0.527435
+        ],
+        "firstFrameMeanSeconds": 0.5315,
+        "firstRestaurantBoundsSeconds": [
+          [
+            0.7554,
+            0.8066
+          ],
+          [
+            1.3724,
+            1.4238
+          ],
+          [
+            0.7026,
+            0.7584
+          ],
+          [
+            0.7277,
+            0.8111
+          ],
+          [
+            0.7037,
+            0.7558
+          ],
+          [
+            0.7453,
+            0.7957
+          ]
+        ],
+        "medianFirstRestaurantBoundsSeconds": [
+          0.7365,
+          0.8012
+        ]
+      },
+      "optimizedNative": {
+        "executableSHA256": "da50dccefc8c82bb50db42d1ac0597b477bc61517f76097f3f1934850e1f381c",
+        "firstFrameSeconds": [
+          0.529158,
+          0.528753,
+          0.526055,
+          0.521623,
+          0.530874,
+          0.530095
+        ],
+        "firstFrameMeanSeconds": 0.5278,
+        "firstRestaurantBoundsSeconds": [
+          [
+            0.7215,
+            0.7693
+          ],
+          [
+            0.7264,
+            0.7746
+          ],
+          [
+            0.7255,
+            0.7801
+          ],
+          [
+            0.6985,
+            0.7503
+          ],
+          [
+            0.6918,
+            0.7456
+          ],
+          [
+            0.6913,
+            0.7422
+          ]
+        ],
+        "medianFirstRestaurantBoundsSeconds": [
+          0.71,
+          0.7598
+        ]
+      }
+    },
+    "stats": {
+      "platform": "iOS 26.5 simulator, optimized Swift. Medians of 42 warm samples per version. Both versions use the same SQLite reader in this isolated comparison. Timings cover the query and summary calculation.",
+      "fixture": "6,000 confirmed visits. The repeat-heavy case has 240 restaurants and 2,196 visits in the selected year. The distinct case has 6,000 restaurants and 4,380 visits in the selected year.",
+      "medianMilliseconds": {
+        "selectYearRepeatHeavy": {
+          "before": 31.99,
+          "after": 6.93
+        },
+        "selectYearDistinct": {
+          "before": 71.97,
+          "after": 19.55
+        },
+        "refreshYearRepeatHeavy": {
+          "before": 50.94,
+          "after": 6.97
+        },
+        "refreshYearDistinct": {
+          "before": 96.95,
+          "after": 19.87
+        }
+      }
+    },
+    "reviewAndHistory": {
+      "platform": "Optimized Swift on Apple silicon macOS. Medians of 30 warm reads per version on the same varied synthetic journal with 12,000 visits and 36,000 photos. Filter hydration measures fetching the selected page.",
+      "medianMilliseconds": {
+        "populatedReviewFirst64": {
+          "before": 14.54,
+          "after": 12.3
+        },
+        "quickActions": {
+          "before": 61.38,
+          "after": 46.63
+        },
+        "reviewFilterPageHydration": {
+          "before": 1.36,
+          "after": 0.17
+        },
+        "historyFilterChange": {
+          "before": 0.81,
+          "after": 0.25
+        },
+        "fullHistoryTraversal": {
+          "before": 65.33,
+          "after": 46.34
+        }
+      }
+    },
+    "homeAndMap": {
+      "platform": "Optimized Swift on Apple silicon macOS. Medians of 20 reads per revision, alternating the binaries in four batches on each input. All 240 sorted result snapshots matched across six fixtures, including a journal with no installed catalog version.",
+      "medianMilliseconds": {
+        "firstHomePage240Restaurants": {
+          "before": 2.47,
+          "after": 2.09
+        },
+        "worldMap500Places": {
+          "before": 12.28,
+          "after": 10.5
+        },
+        "lostStars6000Restaurants": {
+          "before": 18.47,
+          "after": 13.41
+        }
+      }
+    },
+    "sqliteReader": {
+      "platform": "Optimized Swift on an M4 Max. Eight alternating pairs, identical SQLite statements and database, 8 MiB page cache. Peak resident memory is for the benchmark process while materializing the guide.",
+      "medianMilliseconds": {
+        "read64WideVisitRows": {
+          "before": 0.476,
+          "after": 0.302
+        },
+        "read30484GuideIDsAndNames": {
+          "before": 34.277,
+          "after": 30.516
+        }
+      },
+      "peakGuideProcessMiB": {
+        "before": 28.83,
+        "after": 24.95
+      }
+    },
+    "photoPreheating": {
+      "platform": "iOS 26.5 simulator, instrumented SwiftUI list screens, twelve matched scroll increments repeated in reverse test order. Both implementations issued identical thumbnail requests at identical pixel sizes.",
+      "parentBodyEvaluations": {
+        "home": {
+          "before": 7,
+          "after": 0
+        },
+        "allVisits": {
+          "before": 6,
+          "after": 0
+        },
+        "review": {
+          "before": 4,
+          "after": 0
+        }
+      }
+    },
+    "references": [
+      "https://developer.apple.com/videos/play/wwdc2024/10217/",
+      "https://developer.apple.com/videos/play/wwdc2023/10160/",
+      "https://www.sqlite.org/queryplanner.html"
+    ]
   }
 }

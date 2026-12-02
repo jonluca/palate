@@ -6,16 +6,21 @@ enum JournalRead {
   // Older, pre-catalog imports can contain multiple version tags. React only
   // invalidates a present-day award when an installed catalog edition supersedes it.
   static let currentAward = """
-    CASE WHEN EXISTS (SELECT 1 FROM app_metadata WHERE key='michelin_dataset_version'
-      AND value GLOB 'catalog-v1-*' AND value IS NOT m.datasetVersion) THEN NULL ELSE m.award END
+    CASE WHEN m.datasetVersion IS COALESCE(
+      (SELECT value FROM app_metadata WHERE key='michelin_dataset_version' AND value GLOB 'catalog-v1-*'),
+      m.datasetVersion) THEN m.award END
     """
   static let photoOrder =
     "CASE WHEN p.foodDetected = 1 THEN 0 WHEN p.foodDetected = 0 THEN 1 ELSE 2 END, p.creationTime, p.id"
   static let visitSelect = visitProjection(previewCount: 3)
+  private static func previewSelection(count: Int) -> String {
+    "(SELECT json_group_array(id) FROM (SELECT p.id FROM photos p WHERE p.visitId=v.id ORDER BY \(photoOrder) LIMIT \(count))) preview"
+  }
+
   static func visitProjection(previewCount: Int) -> String {
     """
     SELECT v.*, r.name restaurantName, m.name suggestedName, COALESCE(v.awardAtVisit, m.award) displayAward,
-      (SELECT json_group_array(id) FROM (SELECT p.id FROM photos p WHERE p.visitId=v.id ORDER BY \(photoOrder) LIMIT \(previewCount))) preview
+      \(previewSelection(count: previewCount))
     """
   }
   static let visitJoins =
@@ -81,6 +86,7 @@ enum JournalRead {
     // The existing restaurant/status/time index groups visits in place. Only one sort
     // needs to fetch updatedAt from each visit; hydrate full cards after paging.
     let confirmed = sort == "Recently Confirmed" ? ", max(updatedAt) confirmed" : ""
+    // Count this snapshot once. SQLite can then limit the sorted page without a window over every match.
     return try db.rows(
       """
       WITH summary AS (
@@ -91,10 +97,13 @@ enum JournalRead {
         SELECT r.id,r.name,s.* \(awardColumn) \(priorColumn)
         FROM summary s JOIN restaurants r ON r.id=s.restaurantId
         \(filterGuide) WHERE \(contains("r.name",query:query))
+      ), filtered AS MATERIALIZED (
+        SELECT * FROM matches WHERE \(filter ?? "1")
       ), page AS MATERIALIZED (
-        SELECT *,count(*) OVER() matchCount FROM matches WHERE \(filter ?? "1") ORDER BY \(order),id LIMIT ? OFFSET ?
+        SELECT * FROM filtered ORDER BY \(order),id LIMIT ? OFFSET ?
       )
-      SELECT \(placeColumns), page.visitCount,page.lastVisit,page.matchCount,\(comparesAwards ? "page.previousAward" : previousAward) previousAward,
+      SELECT \(placeColumns),page.visitCount,page.lastVisit,(SELECT count(*) FROM filtered) matchCount,
+        \(comparesAwards ? "page.previousAward" : previousAward) previousAward,
         (SELECT json_group_array(id) FROM (
           SELECT p.id FROM visits v JOIN photos p ON p.visitId=v.id WHERE v.restaurantId=page.id AND v.status='confirmed'
           ORDER BY \(photoOrder.replacingOccurrences(of:"p.creationTime",with:"p.creationTime DESC")) LIMIT 3)) preview
@@ -136,8 +145,44 @@ enum JournalRead {
   }
 
   static func visits(
-    _ db: SQLiteConnection, filter: String, after: JournalVisit?, restaurantID: String? = nil, limit: Int = 64
+    _ db: SQLiteConnection, filter: String, after: JournalVisit?, restaurantID: String? = nil,
+    limit: Int = 64
   ) throws -> [JournalVisit] {
+    try visitPage(
+      db, filter: filter, cursor: after.map { ($0.startMilliseconds, $0.id) },
+      restaurantID: restaurantID, limit: limit,
+      projection: restaurantID == nil ? visitSelect : visitProjection(previewCount: 4),
+      decode: JournalVisit.init)
+  }
+
+  static func history(
+    _ db: SQLiteConnection, filter: String, after: JournalVisitSummary?, limit: Int
+  ) throws -> [JournalVisitSummary] {
+    let projection = """
+      SELECT v.id,v.status,v.startTime,v.photoCount,v.foodProbable,v.calendarEventTitle,v.calendarEventIsAllDay,
+        COALESCE(r.name,m.name) name,\(previewSelection(count: 3))
+      """
+    return try visitPage(
+      db, filter: filter, cursor: after.map { ($0.startMilliseconds, $0.id) },
+      restaurantID: nil, limit: limit, projection: projection, decode: JournalVisitSummary.init)
+  }
+
+  static func historyCounts(_ db: SQLiteConnection) throws -> [String: Int] {
+    var counts = [String: Int]()
+    try db.forEach("SELECT status,count(*) n,sum(foodProbable) food FROM visits GROUP BY status") {
+      row in
+      counts[row.string("status") ?? ""] = row.int("n") ?? 0
+      counts["all", default: 0] += row.int("n") ?? 0
+      counts["food", default: 0] += row.int("food") ?? 0
+    }
+    return counts
+  }
+
+  private static func visitPage<Row>(
+    _ db: SQLiteConnection, filter: String, cursor: (time: Double, id: String)?,
+    restaurantID: String?,
+    limit: Int, projection: String, decode: (SQLRow) -> Row
+  ) throws -> [Row] {
     var whereSQL = ["1"]
     var args = [SQLValue]()
     if filter == "Food" {
@@ -150,14 +195,38 @@ enum JournalRead {
       whereSQL.append("v.restaurantId=?")
       args.append(.text(restaurantID))
     }
-    if let after {
+    if let cursor {
       whereSQL.append("(v.startTime,v.id)<(?,?)")
-      args += [.real(after.startMilliseconds), .text(after.id)]
+      args += [.real(cursor.time), .text(cursor.id)]
     }
-    let projection = restaurantID == nil ? visitSelect : visitProjection(previewCount: 4)
-    return try db.rows(
+    var page = [Row]()
+    try db.forEach(
       "\(projection) FROM visits v \(visitJoins) WHERE \(whereSQL.joined(separator: " AND ")) ORDER BY v.startTime DESC,v.id DESC LIMIT ?",
       args + [.integer(Int64(limit))]
-    ).map(JournalVisit.init)
+    ) { page.append(decode($0)) }
+    return page
+  }
+}
+
+/// The visit-history list only retains values it presents or needs for pagination.
+struct JournalVisitSummary: Identifiable, Sendable {
+  let id, status: String
+  let name, event: String?
+  let startMilliseconds: Double
+  var start: Date { Date(timeIntervalSince1970: startMilliseconds / 1_000) }
+  let photoCount: Int
+  let food, allDay: Bool
+  let preview: [String]
+
+  init(_ row: SQLRow) {
+    id = row.string("id") ?? ""
+    status = row.string("status") ?? "pending"
+    name = row.string("name")
+    event = row.string("calendarEventTitle")
+    startMilliseconds = row.double("startTime") ?? 0
+    photoCount = row.int("photoCount") ?? 0
+    food = row.int("foodProbable") == 1
+    allDay = row.int("calendarEventIsAllDay") == 1
+    preview = JournalVisit.photoIDs(row)
   }
 }

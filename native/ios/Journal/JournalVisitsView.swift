@@ -5,7 +5,8 @@ struct JournalVisitsView: View {
   @Environment(PalateStore.self) private var store
   @Environment(PhotoScanCoordinator.self) private var scan
   @AppStorage("visitsFilter") private var filter = "all"
-  @State private var visits: [JournalVisit] = []
+  @State private var visits: [JournalVisitSummary] = []
+  @State private var countsRevision: Int?
   @State private var counts: [String: Int] = [:]
   @State private var more = false
   @State private var ahead = JournalPreviewWindow()
@@ -136,10 +137,10 @@ struct JournalVisitsView: View {
     .toolbar(.hidden, for: .navigationBar, .tabBar)
     .navigationDestination(item: $detail) { JournalVisitView(id: $0.id, initialAssetID: $0.asset) }
     .navigationDestination(isPresented: $rescan) { PhotoScanView() }
-    .modifier(
-      PhotoPreheatWindow(assetIDs: ahead.ids, thumbnailSize: ahead.size, scope: "journal.visits")
-    )
-    .task(id: request) { await load(append: false) }.refreshable { await load(append: false) }
+    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.visits"))
+    .task(id: request) { await load(append: false) }.refreshable {
+      await load(append: false, refresh: true)
+    }
     .overlay(alignment: .bottom) {
       if pageFailed && !visits.isEmpty {
         HStack {
@@ -151,24 +152,17 @@ struct JournalVisitsView: View {
     }
   }
 
-  private func load(append: Bool) async {
+  private func load(append: Bool, refresh: Bool = false) async {
     let (key, mode, after) = (request, filter.capitalized, append ? visits.last : nil)
+    let revision = store.revision
+    let needsCounts = !append && (refresh || countsRevision != revision)
     if append && displayed != key { return }
     if !append { readID += 1 }
     let token = readID
     do {
       let (page, stats, hasMore) = try await store.database.read { db in
-        var counts = [String: Int]()
-        if !append {
-          for row in try db.rows(
-            "SELECT status,count(*) n,sum(foodProbable) food FROM visits GROUP BY status")
-          {
-            counts[row.string("status") ?? ""] = row.int("n") ?? 0
-            counts["all", default: 0] += row.int("n") ?? 0
-            counts["food", default: 0] += row.int("food") ?? 0
-          }
-        }
-        let rows = try JournalRead.visits(db, filter: mode, after: after, limit: 65)
+        let counts = needsCounts ? try JournalRead.historyCounts(db) : nil
+        let rows = try JournalRead.history(db, filter: mode, after: after, limit: 65)
         return (Array(rows.prefix(64)), counts, rows.count > 64)
       }
       try Task.checkCancellation()
@@ -177,7 +171,10 @@ struct JournalVisitsView: View {
         visits += page
       } else {
         visits = page
-        counts = stats
+        if let stats {
+          counts = stats
+          countsRevision = revision
+        }
         displayed = key
       }
       loadFailed = false

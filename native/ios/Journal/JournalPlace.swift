@@ -34,8 +34,13 @@ struct JournalPlace: Identifiable, Sendable {
     price = row.int("priceLevel")
     location = row.string("location") ?? ""
     award = row.string("award") ?? ""
-    let historicalBadge = row.string("previousAward").flatMap(Self.awardBadge)
-    visitedAwardBadge = historicalBadge == Self.awardBadge(award) ? nil : historicalBadge
+    if let previous = row.string("previousAward"), previous != award,
+      let badge = Self.awardBadge(previous), badge != Self.awardBadge(award)
+    {
+      visitedAwardBadge = badge
+    } else {
+      visitedAwardBadge = nil
+    }
     visitCount = row.int("visitCount") ?? 0
     lastVisit = row.double("lastVisit").map { Date(timeIntervalSince1970: $0 / 1000) }
     suggestedDistance = row.double("suggestedDistance")

@@ -10,7 +10,7 @@ struct JournalReviewRoute: Hashable {
 }
 
 struct JournalVisitRow: View {
-  let visit: JournalVisit
+  let visit: JournalVisitSummary
   // Intl used the default language's date and hour conventions independently of system clock overrides.
   static var displayLocale: Locale {
     Locale(identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
@@ -24,7 +24,7 @@ struct JournalVisitRow: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .top, spacing: 8) {
         VStack(alignment: .leading, spacing: 4) {
-          Text(visit.name ?? visit.suggestion ?? "Unknown Location").font(.headline).lineLimit(1)
+          Text(visit.name ?? "Unknown Location").font(.headline).lineLimit(1)
           Text(
             "\(visit.start.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: Self.displayLocale))) at \(visit.start.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: Self.displayLocale)))"
           )

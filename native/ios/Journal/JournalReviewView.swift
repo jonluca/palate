@@ -130,9 +130,7 @@ struct JournalReviewView: View {
         update(visit, confirm: true, place: place)
       }
     }
-    .modifier(
-      PhotoPreheatWindow(assetIDs: ahead.ids, thumbnailSize: ahead.size, scope: "journal.review")
-    )
+    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.review"))
     .task(id: request) { await load(append: false) }
     .refreshable { await retry() }
     .alert("Approve All Exact Matches", isPresented: $approve) {
@@ -386,11 +384,11 @@ struct JournalReviewView: View {
       let restoreIndex =
         !append ? feedback.restoredID.flatMap { id in ordered.firstIndex { $0.id == id } } : nil
       let ids = ordered.dropFirst(offset).prefix(max(64, (restoreIndex ?? -1) + 1)).map(\.id)
+      let reuse = !append && !refresh && generation == revision
+      let previous = reuse ? Array(visits.prefix(64)) : []
+      let previousPlaces = reuse ? suggestions : [:]
       let (page, places) = try await store.database.read { db in
-        (
-          try JournalReviewManifest.hydrate(db, ids: ids),
-          try JournalReviewManifest.suggestions(db, ids: ids)
-        )
+        try JournalReviewManifest.page(db, ids: ids, reusing: previous, suggestions: previousPlaces)
       }
       try Task.checkCancellation()
       guard token == readID, key == request, !append || loadedKeys == offset else { return }

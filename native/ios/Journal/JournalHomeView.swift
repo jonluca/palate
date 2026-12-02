@@ -227,9 +227,7 @@ struct JournalHomeView: View {
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: $showMap) { JournalMapView() }
     .navigationDestination(item: $detail) { id in JournalRestaurantView(id: id) }
-    .modifier(
-      PhotoPreheatWindow(assetIDs: ahead.ids, thumbnailSize: ahead.size, scope: "journal.home")
-    )
+    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.home"))
     .task(id: request) {
       let key = request
       if session.consumeInitialPage(), ready, key.filter == Filter(), key.revision == 0 {

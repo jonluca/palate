@@ -36,6 +36,10 @@ struct JournalReviewManifest: Sendable {
   }
 
   static func load(_ db: SQLiteConnection) throws -> Self {
+    try load(db, quickOrder: false)
+  }
+
+  private static func load(_ db: SQLiteConnection, quickOrder: Bool) throws -> Self {
     let sql = """
       SELECT v.id,v.startTime,v.photoCount,v.foodProbable,v.suggestedRestaurantId IS NOT NULL hasPrimary,
            coalesce(v.calendarEventTitle,'')<>'' hasCalendar,
@@ -91,13 +95,10 @@ struct JournalReviewManifest: Sendable {
       if match.exact != nil || match.fuzzy { calendarMatches[id] = match }
     }
     // SQLite streams visits newest first. Retain that order in each review-priority group.
-    struct Rank: Hashable, Comparable {
-      let match: Int, fuzzy: Int, priority: Int
-      static func < (a: Self, b: Self) -> Bool {
-        (a.match, a.fuzzy, a.priority) < (b.match, b.fuzzy, b.priority)
-      }
-    }
-    var groups = [Rank: [Entry]]()
+    // Time and binary ID order already come from SQLite. Within each category
+    // fuzzy matches precede the other entries, followed by the four review priorities.
+    let prioritiesPerCategory = 8
+    var groups = Array(repeating: [Entry](), count: quickOrder ? 8 : 24)
     var total = 0
     try db.forEach(sql) { row in
       if total.isMultiple(of: 256) { try Task.checkCancellation() }
@@ -112,30 +113,20 @@ struct JournalReviewManifest: Sendable {
         calendar: row.int("hasCalendar") == 1,
         suggestionCount: row.int("hasSuggestions") ?? 0, fuzzy: match?.fuzzy ?? false,
         matchedRestaurant: match?.exact)
-      let rank = Rank(
-        match: entry.matchedRestaurant != nil ? 0 : entry.calendar ? 1 : 2,
-        fuzzy: entry.fuzzy ? 0 : 1, priority: entry.priority)
-      groups[rank, default: []].append(entry)
+      let category = quickOrder || entry.matchedRestaurant != nil ? 0 : entry.calendar ? 1 : 2
+      let rank = category * prioritiesPerCategory + (entry.fuzzy ? 0 : 4) + entry.priority
+      groups[rank].append(entry)
     }
     var entries = [Entry]()
     entries.reserveCapacity(total)
-    for rank in groups.keys.sorted() {
-      guard let group = groups.removeValue(forKey: rank) else { continue }
-      entries.append(contentsOf: group)
-    }
+    for group in groups { entries.append(contentsOf: group) }
     return Self(entries: entries)
   }
 
   static func quickActions(_ db: SQLiteConnection) throws -> (
     [Entry], [String: Set<String>], [String]
   ) {
-    let entries = try JournalReviewManifest.load(db).entries.sorted { lhs, rhs in
-      if lhs.fuzzy != rhs.fuzzy { return lhs.fuzzy }
-      if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
-      return lhs.startMilliseconds == rhs.startMilliseconds
-        ? lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
-        : lhs.startMilliseconds > rhs.startMilliseconds
-    }
+    let entries = try load(db, quickOrder: true).entries
     let labelsByVisit = try Self.foodLabels(db)
     var counts = [String: Set<String>]()
     var order = [String]()
@@ -158,28 +149,75 @@ struct JournalReviewManifest: Sendable {
     }
     let decoder = JSONDecoder()
     var result = [String: [String]]()
-    try db.forEach(
-      """
-      SELECT p.visitId,json_group_array(p.foodLabels) labels FROM photos p
-      WHERE p.visitId IN (SELECT id FROM visits WHERE status='pending' AND foodProbable=1)
-        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL GROUP BY p.visitId
-      """
-    ) { row in
-      guard let id = row.string("visitId"), let json = row.string("labels"),
-        let photos = try? decoder.decode([String].self, from: Data(json.utf8))
-      else { return }
-      var scores: [String: Double] = [:]
-      var order: [String] = []
-      for photo in photos {
-        guard let labels = try? decoder.decode([Label].self, from: Data(photo.utf8)) else { return }
-        for label in labels {
-          if scores[label.label] == nil { order.append(label.label) }
-          scores[label.label] = max(scores[label.label] ?? -.infinity, label.confidence)
-        }
-      }
+    var id: String?
+    var scores = [String: Double]()
+    var order = [String]()
+    var valid = true
+    var previousJSON: String?
+    var previousLabels: [Label]?
+    func finishVisit() {
+      guard valid, let id else { return }
       result[id] = Array(order.sorted(by: { scores[$0]! > scores[$1]! }).prefix(5))
     }
+    try db.forEach(
+      """
+      SELECT p.visitId,p.foodLabels FROM photos p
+      WHERE p.visitId IN (SELECT id FROM visits WHERE status='pending' AND foodProbable=1)
+        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL ORDER BY p.visitId
+      """
+    ) { row in
+      guard let visit = row.string("visitId") else { return }
+      if id?.utf8.elementsEqual(visit.utf8) != true {
+        finishVisit()
+        id = visit
+        order.removeAll(keepingCapacity: true)
+        scores.removeAll(keepingCapacity: true)
+        valid = true
+      }
+      guard valid, let json = row.string("foodLabels") else { return }
+      if previousJSON?.utf8.elementsEqual(json.utf8) != true {
+        previousLabels = try? decoder.decode([Label].self, from: Data(json.utf8))
+        previousJSON = json
+      }
+      guard let labels = previousLabels else {
+        valid = false
+        return
+      }
+      for label in labels {
+        if scores[label.label] == nil { order.append(label.label) }
+        scores[label.label] = max(scores[label.label] ?? -.infinity, label.confidence)
+      }
+    }
+    finishVisit()
     return result
+  }
+
+  /// A filter change can keep many of the same cards, especially the pinned calendar matches.
+  /// Reuse only the preceding first page and only when the caller has checked the journal revision.
+  static func page(
+    _ db: SQLiteConnection, ids: [String], reusing previous: [JournalVisit] = [],
+    suggestions previousSuggestions: [String: [JournalPlace]] = [:]
+  ) throws -> (visits: [JournalVisit], suggestions: [String: [JournalPlace]]) {
+    func fresh() throws -> ([JournalVisit], [String: [JournalPlace]]) {
+      (try hydrate(db, ids: ids), try suggestions(db, ids: ids))
+    }
+    guard !previous.isEmpty else { return try fresh() }
+    // SQLite identifies visits by their bytes. Swift treats some different byte sequences
+    // as equal strings; reread such a page to preserve the database's original ordering.
+    var byID = [String: JournalVisit]()
+    for visit in previous {
+      guard byID.updateValue(visit, forKey: visit.id) == nil else { return try fresh() }
+    }
+    guard Set(ids).count == ids.count,
+      ids.allSatisfy({ id in byID[id]?.id.utf8.elementsEqual(id.utf8) ?? true })
+    else { return try fresh() }
+    let missing = ids.filter { byID[$0] == nil }
+    var places = try suggestions(db, ids: missing)
+    for id in ids where byID[id] != nil {
+      places[id] = previousSuggestions[id]
+    }
+    for visit in try hydrate(db, ids: missing) { byID[visit.id] = visit }
+    return (ids.compactMap { byID[$0] }, places)
   }
 
   static func hydrate(_ db: SQLiteConnection, ids: [String]) throws -> [JournalVisit] {

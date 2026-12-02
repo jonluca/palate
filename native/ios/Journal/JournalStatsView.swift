@@ -96,7 +96,7 @@ struct JournalStatsView: View {
           panels.weekdays
           if s.photos > 0 { panels.photography }
           if !s.months.isEmpty { panels.seasonal }
-          if year == 0 && !s.yearlyCounts.isEmpty { yearly(s) }
+          if year == 0 && !s.years.isEmpty { yearly(s) }
           diningStyle(s)
           facts(s)
           panels.deepDive
@@ -164,24 +164,22 @@ struct JournalStatsView: View {
   private func yearly(_ s: JournalStats) -> some View {
     JournalStatsPanels.panel("Yearly Highlights", "calendar", .blue) {
       ForEach(years, id: \.self) { year in
-        let places = s.yearlyPlaces[year] ?? [:]
-        let top = places.filter { s.restaurants[$0.key] != nil }.sorted {
-          $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
-        }
-        .first
+        let summary = s.years[year]
+        let placeCount = summary?.restaurantCount ?? 0
         HStack {
           VStack(alignment: .leading) {
             Text(String(year)).font(.headline)
-            if let top, let name = s.restaurants[top.key]?.name {
-              Text("Top spot: \(name) · \(top.value) \(top.value == 1 ? "visit" : "visits")").font(
+            if let summary, let id = summary.topRestaurantID, let name = s.restaurants[id]?.name {
+              let visits = summary.topVisitCount
+              Text("Top spot: \(name) · \(visits) \(visits == 1 ? "visit" : "visits")").font(
                 .caption
               ).foregroundStyle(.secondary)
             }
           }
           Spacer()
           VStack(alignment: .trailing) {
-            Text((s.yearlyCounts[year] ?? 0).formatted()).foregroundStyle(JournalStatsPanels.amber)
-            Text("\(places.count) \(places.count == 1 ? "restaurant" : "restaurants")").font(
+            Text((summary?.visits ?? 0).formatted()).foregroundStyle(JournalStatsPanels.amber)
+            Text("\(placeCount) \(placeCount == 1 ? "restaurant" : "restaurants")").font(
               .caption
             ).foregroundStyle(.secondary)
           }
@@ -295,22 +293,19 @@ struct JournalStatsView: View {
       let state = store.signposter.beginInterval(
         "Dining statistics", id: store.signposter.makeSignpostID())
       defer { store.signposter.endInterval("Dining statistics", state) }
-      let needsAllTime = y != 0 && cache[0] == nil
-      let (result, allTime) = try await store.database.read { db in
+      let needsYears = y != 0 && cache.isEmpty
+      let (result, availableYears) = try await store.database.read { db in
         let result = try JournalStats.load(db, year: y == 0 ? nil : y)
-        let allTime = needsAllTime ? try JournalStats.load(db, year: nil) : nil
-        return (result, allTime)
+        let availableYears = needsYears ? try JournalStats.availableYears(db) : nil
+        return (result, availableYears)
       }
       try Task.checkCancellation()
       guard y == year && r == store.revision else { return }
       if cache.count > 5 { cache = cache[0].map { [0: $0] } ?? [:] }
-      if let allTime {
-        cache[0] = allTime
-        years = allTime.yearlyCounts.keys.sorted(by: >)
-      }
+      if let availableYears { years = availableYears }
       cache[y] = result
       stats = result
-      if y == 0 { years = result.yearlyCounts.keys.sorted(by: >) }
+      if y == 0 { years = result.years.keys.sorted(by: >) }
     } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
   }
 }

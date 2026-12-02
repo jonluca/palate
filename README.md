@@ -80,6 +80,8 @@ The following medians compare the initial native implementation with the optimiz
 
 These are data-layer measurements on macOS. Photo grouping uses the spatial index before looking up each nearby restaurant. The large speedup occurred on databases without SQLite planner statistics. With statistics already collected by `ANALYZE`, grouping took 83 ms before and 87 ms after. Photo assignments and ranked suggestions matched in both cases. The map returned the same ordered pins, visit counts and totals across 2,940 comparisons.
 
+A later comparison with native commit `716ca63` measured a selected-year Stats refresh at 50.94 ms before and 6.97 ms after on an iOS 26.5 simulator with 6,000 confirmed visits. On the varied 12,000-visit journal, Quick Actions took 61.38 ms before and 46.63 ms after in optimized Swift on macOS. The December measurements include the Expo launch comparison and the photo preheating checks. [Benchmark data](docs/native-performance.json)
+
 ## Offline guide
 
 The app bundles a verified catalog and 29,639 historical restaurant descriptions in compressed, individually addressable blocks. Xcode verifies the packaged catalog against its release manifest. At runtime the app opens its last good local version immediately and checks the tracker in the background. An unchanged manifest needs no catalog download. A changed release is applied to a staging file using verified deltas, with a full snapshot available for recovery. [Tracker manifest](https://michelin-guide-tracker.jonlucadecaro96.workers.dev/v1/catalog/manifest)
