@@ -1,12 +1,12 @@
 # Crash reporting
 
-Palate’s production device builds start Sentry Cocoa during app launch. Firebase Analytics starts when the journal opens. Development and simulator builds leave both services disabled.
+Apple receives native crash symbols with the distribution build. When a production DSN is configured, device builds also start Sentry Cocoa during app launch. Firebase Analytics starts when the journal opens. Development and simulator builds leave both services disabled.
 
 ## Archive and symbols
 
-Load the production HTTPS DSN into `PALATE_SENTRY_DSN` and the private symbol-upload credential into `SENTRY_AUTH_TOKEN` before running `./native/ios/Build/submit.sh`. The script requires Xcode signing credentials and the standalone `sentry-cli` executable on PATH. It defaults to the `palate` project in the `jonluca-apps` organization at `https://errors.watchtrader.net/`. Set `SENTRY_URL`, `SENTRY_ORG`, or `SENTRY_PROJECT` to override those destinations.
+Run `./native/ios/Build/submit.sh` with Xcode signing credentials to archive the app and submit it with native symbols. To enable a private collector, set `PALATE_SENTRY_DSN`, `SENTRY_URL` and `SENTRY_AUTH_TOKEN` and install `sentry-cli`. The default organization and project are `jonluca-apps` and `palate`.
 
-The script writes the DSN to a temporary, owner-readable Xcode configuration, builds the archive, and uploads its dSYMs. The private upload token stays in the build environment. Xcode manages the distribution build number. Confirm symbol processing in the collector after distribution.
+For a configured collector the script writes the DSN to a temporary, owner-readable Xcode configuration and uploads the archive’s dSYMs to the collector. The private upload token stays in the build environment. Xcode manages the distribution build number.
 
 ## Data collected
 
