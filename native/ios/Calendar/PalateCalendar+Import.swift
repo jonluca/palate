@@ -50,7 +50,7 @@ extension PalateCalendar {
         ).compactMap { $0.string("id") })
       var guide: [String: [CalendarCandidate.Restaurant]] = [:]
       try db.forEach(
-        "SELECT m.id,m.name,m.location,m.address,m.award FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value ORDER BY m.rowid",
+        "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value ORDER BY m.rowid",
         [.text(identifiers)]
       ) { row in
         guard let id = row.string("id"), let name = row.string("name") else { return }
@@ -60,7 +60,8 @@ extension PalateCalendar {
           guide[normalized, default: []].append(
             .init(
               id: id, name: name, location: row.string("location") ?? "",
-              address: row.string("address") ?? "", award: row.string("award") ?? ""))
+              address: row.string("address") ?? "", award: row.string("award") ?? "",
+              cuisine: row.string("cuisine") ?? ""))
         }
       }
       var lastStart: [String: Double] = [:]

@@ -2,46 +2,71 @@ import SwiftUI
 
 struct JournalHomeCard: View {
   let place: JournalPlace
+  var guideResult = false
   var visible: ((CGSize) -> Void)? = nil
+
+  private func badge(_ award: String) -> String? {
+    let stars = JournalPlace.stars(award)
+    if stars > 0 { return String(repeating: "⭐", count: stars) }
+    if award.localizedCaseInsensitiveContains("bib gourmand") { return "🍽️ Bib" }
+    if award.localizedCaseInsensitiveContains("green star") { return "🌿" }
+    return nil
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      JournalPhotoStrip(ids: place.preview, height: 128, cornerRadius: 0, visible: visible)
-      if !place.preview.isEmpty { Divider() }
-      HStack(alignment: .top, spacing: 10) {
-        VStack(alignment: .leading, spacing: 5) {
-          HStack(alignment: .firstTextBaseline) {
-            Text(place.name).font(.headline)
-            if !place.award.isEmpty {
-              let stars = JournalPlace.stars(place.award)
-              Text(stars > 0 ? String(repeating: "★", count: stars) : place.award)
-                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange).accessibilityLabel(
-                  place.award)
+      if !guideResult && !place.preview.isEmpty {
+        JournalPhotoStrip(
+          ids: place.preview, height: 128, cornerRadius: 0, spacing: 0, visible: visible)
+        Rectangle().fill(PalateStyle.border).frame(height: 1)
+      }
+      HStack(alignment: .top, spacing: 12) {
+        VStack(alignment: .leading, spacing: guideResult ? 4 : 2) {
+          HStack(spacing: 8) {
+            Text(place.name).font(.headline).lineLimit(1)
+            if let award = badge(place.award) {
+              Text(award).font(.subheadline).accessibilityLabel(place.award)
             }
           }
-          if let last = place.lastVisit {
-            Text("Last visit: \(last.formatted(date:.abbreviated,time:.omitted))").font(.footnote)
-              .foregroundStyle(.secondary)
-            if !place.previousAward.isEmpty {
-              Text("Visited at \(place.previousAward)").font(.caption).foregroundStyle(.secondary)
+          if guideResult {
+            if !place.cuisine.isEmpty {
+              Text(place.cuisine).font(.footnote).foregroundStyle(PalateStyle.muted)
             }
-          } else {
-            Text([place.cuisine, place.location].filter { !$0.isEmpty }.joined(separator: " · "))
-              .font(.footnote).foregroundStyle(.secondary)
+            if !place.location.isEmpty {
+              Text(place.location).font(.footnote).lineLimit(1).foregroundStyle(PalateStyle.muted)
+            }
+          } else if let last = place.lastVisit {
+            let previous = badge(place.previousAward).map { " · Visited at " + $0 } ?? ""
+            Text("Last visit: \(last.formatted(date: .abbreviated, time: .omitted))\(previous)")
+              .font(.footnote).foregroundStyle(PalateStyle.muted)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        if guideResult {
+          HStack(spacing: 8) {
+            Text(place.visitCount > 0 ? "Visited" : "Not visited").font(.caption)
+              .foregroundStyle(place.visitCount > 0 ? PalateStyle.blue : PalateStyle.muted)
+            arrow
+          }
+        } else {
+          VStack(alignment: .trailing, spacing: 8) {
+            if place.visitCount > 1 {
+              HStack(spacing: 4) {
+                Text(place.visitCount.formatted()).font(.caption.weight(.semibold))
+                  .monospacedDigit()
+                Text("visits").font(.caption2).foregroundStyle(PalateStyle.muted)
+              }.padding(.horizontal, 8).padding(.vertical, 4).background(
+                PalateStyle.surface.opacity(0.8), in: .capsule)
+            }
+            arrow
           }
         }
-        Spacer(minLength: 2)
-        VStack(alignment: .trailing, spacing: 6) {
-          if place.visitCount > 1 {
-            Text("\(place.visitCount.formatted()) visits").font(.caption.weight(.semibold)).padding(
-              .horizontal, 8
-            ).padding(.vertical, 3).background(.quaternary, in: .capsule)
-          }
-          Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-            .frame(width: 27, height: 27).background(.quaternary, in: .circle)
-        }
-      }.padding(14)
-    }.frame(maxWidth: .infinity, alignment: .leading).background(
-      Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16)
-    ).clipShape(.rect(cornerRadius: 16))
+      }.padding(guideResult || place.preview.isEmpty ? 16 : 14)
+    }.palateCard().contentShape(.rect)
+  }
+
+  private var arrow: some View {
+    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+      .foregroundStyle(PalateStyle.muted).frame(width: 28, height: 28)
+      .background(PalateStyle.surface.opacity(0.7), in: .circle)
   }
 }

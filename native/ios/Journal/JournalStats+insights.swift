@@ -15,11 +15,11 @@ extension JournalStats {
   }
   func fourthHighlight(year: Int) -> (label: String, value: String, icon: String) {
     if countries.count > 1 { return ("Countries", countries.count.formatted(), "globe") }
-    if stars > 0 { return ("Michelin stars", stars.formatted(), "star.fill") }
+    if stars > 0 { return ("Michelin Stars", stars.formatted(), "star.fill") }
     if photos > 0 { return ("Photos", photos.formatted(), "camera.fill") }
     if !cuisines.isEmpty { return ("Cuisines", min(cuisines.count, 5).formatted(), "fork.knife") }
-    if streak > 1 { return ("Day streak", streak.formatted(), "flame.fill") }
-    return ("Per month", averagePerMonth(year: year), "calendar")
+    if streak > 1 { return ("Day Streak", streak.formatted(), "flame.fill") }
+    return ("Per Month", averagePerMonth(year: year), "calendar")
   }
   var topCountries: ArraySlice<Ranked> {
     var totals = [String: Int]()
@@ -39,39 +39,76 @@ extension JournalStats {
     return zip(names, totals).map { Ranked(label: $0.0, count: $0.1) }
   }
 
-  var insights: [String] {
+  struct Insight {
+    let label: String, value: String, detail: String, symbol: String
+    init(_ label: String, _ value: String, _ detail: String, _ symbol: String) {
+      self.label = label
+      self.value = value
+      self.detail = detail
+      self.symbol = symbol
+    }
+  }
+
+  func insightCards(year: Int) -> [Insight] {
     guard count > 0 else { return [] }
-    func ratio(_ a: Int, _ b: Int, _ percent: Bool = false) -> String {
-      let n = Double(a) / Double(max(1, b))
+    func ratio(_ numerator: Int, _ denominator: Int, percent: Bool = false) -> String {
+      let n = Double(numerator) / Double(max(1, denominator))
       return percent
         ? n.formatted(.percent.precision(.fractionLength(0)))
-        : n.formatted(.number.precision(.fractionLength(1)))
+        : n.formatted(.number.precision(.fractionLength(0...1)))
     }
+    let spots = restaurants.count
     let returning = restaurants.values.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
-    let guideVisits = awards.values.reduce(0) { $0 + $1.values.reduce(0, +) }
     let starred = ["1 Star", "2 Stars", "3 Stars"].reduce(0) {
       $0 + (awards[$1]?.values.reduce(0, +) ?? 0)
     }
-    var values = [
-      "Revisit rate · " + ratio(returning, count, true),
-      "Michelin Guide share · " + ratio(guideVisits, count, true),
-      "Photos per visit · " + ratio(photos, count),
-    ]
-    if !restaurants.isEmpty {
-      values.append("Average visits per spot · " + ratio(count, restaurants.count))
-      values.append("Discovery rate · " + ratio(restaurants.count, count, true))
+    var cards = [Insight]()
+    if spots > 0 {
+      cards.append(
+        .init("Avg visits per spot", ratio(count, spots), "\(spots) restaurants", "fork.knife"))
     }
-    if starred > 0 { values.append("Average star rating · " + ratio(stars, starred)) }
-    if let top = restaurants.values.max(by: { $0.count < $1.count }) {
-      values.append("Top spot share · " + ratio(top.count, count, true))
+    cards.append(
+      .init(
+        "Revisit rate", ratio(returning, count, percent: true), "\(returning) visits to favorites",
+        "arrow.triangle.2.circlepath"))
+    if spots > 0 {
+      cards.append(
+        .init(
+          "Discovery rate", ratio(spots, count, percent: true), "\(spots) new spots", "safari.fill")
+      )
     }
+    cards.append(
+      .init(
+        "Michelin Guide share", ratio(guideVisits, count, percent: true),
+        "\(guideVisits) guide visits", "star.fill"))
+    if starred > 0 {
+      cards.append(
+        .init("Avg star rating", ratio(stars, starred), "\(starred) starred visits", "sparkles"))
+    }
+    cards.append(.init("Photos per visit", ratio(photos, count), "\(photos) photos", "camera.fill"))
+    if let top = restaurants.values.sorted(by: {
+      $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count
+    }).first, top.count > 1 {
+      cards.append(
+        .init("Top spot share", ratio(top.count, count, percent: true), top.name, "heart.fill"))
+    }
+    let period = year > 0 ? " in \(year)" : ""
     if !months.isEmpty {
-      values.append("Active months · \(months.count)")
-      values.append("Visits per active month · " + ratio(count, months.count))
+      cards.append(
+        .init("Active months", months.count.formatted(), "months with dining" + period, "calendar"))
     }
-    if !cities.isEmpty {
-      values.append("Restaurants per city · " + ratio(restaurants.count, cities.count))
+    if !cities.isEmpty && spots > 0 {
+      cards.append(
+        .init(
+          "Restaurants per city", ratio(spots, cities.count), "\(cities.count) cities",
+          "building.2.fill"))
     }
-    return values
+    if !cards.count.isMultiple(of: 2) {
+      cards.append(
+        .init(
+          "Visits per active month", ratio(count, months.count),
+          "\(months.count) active months" + period, "calendar"))
+    }
+    return cards
   }
 }

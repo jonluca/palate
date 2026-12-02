@@ -54,33 +54,52 @@ struct PalateRootView: View {
               for: Link.self
             ) { link in
               let route = link.path
-              if route.hasPrefix("visit/") {
-                JournalVisitView(
-                  id: String(route.dropFirst("visit/".count)), initialPhotoIndex: link.photo)
-              } else if route.hasPrefix("restaurant/") {
-                JournalRestaurantView(id: String(route.dropFirst("restaurant/".count)))
-              } else {
-                destination(route)
-              }
+              Group {
+                if route.hasPrefix("visit/") {
+                  JournalVisitView(
+                    id: String(route.dropFirst("visit/".count)), initialPhotoIndex: link.photo)
+                } else if route.hasPrefix("restaurant/") {
+                  JournalRestaurantView(id: String(route.dropFirst("restaurant/".count)))
+                } else {
+                  destination(route)
+                }
+              }.id(link)
             }
           }.tabItem { Label("Restaurants", systemImage: "fork.knife") }.tag(
             PalateNavigation.Tab.restaurants)
           NavigationStack { JournalReviewView() }.tabItem {
-            Label("Review", systemImage: "checkmark.circle")
+            Label {
+              Text("Review")
+            } icon: {
+              Image(
+                systemName: navigation.tab == .review ? "checkmark.circle.fill" : "checkmark.circle"
+              ).environment(\.symbolVariants, .none)
+            }
           }.tag(PalateNavigation.Tab.review)
           NavigationStack { JournalStatsView() }.tabItem {
-            Label("Stats", systemImage: "chart.bar.fill")
+            Label {
+              Text("Stats")
+            } icon: {
+              Image(systemName: navigation.tab == .stats ? "chart.bar.fill" : "chart.bar")
+                .environment(\.symbolVariants, .none)
+            }
           }.tag(PalateNavigation.Tab.stats)
           NavigationStack { PalateSettingsView() }.tabItem {
-            Label("Settings", systemImage: "gearshape")
+            Label {
+              Text("Settings")
+            } icon: {
+              Image(systemName: navigation.tab == .settings ? "gearshape.fill" : "gearshape")
+                .environment(\.symbolVariants, .none)
+            }
           }.tag(PalateNavigation.Tab.settings)
-        }.safeAreaInset(edge: .top, spacing: 0) { PhotoRefreshIndicator() }.onChange(
+        }.modifier(PalateTabBehavior()).tint(PalateStyle.blue).onChange(
           of: navigation.tab
         ) { _, selected in PalateReporting.screen(selected.rawValue) }
         .onAppear { PalateReporting.screen(navigation.tab.rawValue) }
 
       }
     }
+    .modifier(JournalReviewFeedbackOverlay())
     .environment(navigation)
     .transaction {
       if fastAnimations {
@@ -161,5 +180,11 @@ struct PalateRootView: View {
     case "opentable-import": ProviderReviewView(provider: .openTable)
     default: ProviderImportsView()
     }
+  }
+}
+
+private struct PalateTabBehavior: ViewModifier {
+  @ViewBuilder func body(content: Content) -> some View {
+    if #available(iOS 26, *) { content.tabBarMinimizeBehavior(.onScrollDown) } else { content }
   }
 }

@@ -37,10 +37,24 @@ enum ReservationHistory {
     }
   }
 
+  struct Review: Sendable {
+    var rows: [ProviderBooking] = []
+    var confirmed = 0
+    var dismissed = 0
+    var invalid = 0
+    mutating func skip(_ reason: ReservationImport.Exclusion) {
+      switch reason {
+      case .confirmed: confirmed += 1
+      case .dismissed: dismissed += 1
+      }
+    }
+  }
+
   static func review(_ rows: [ProviderBooking], in database: PalateDatabase) async throws
-    -> [ProviderBooking]
+    -> Review
   {
-    let seen = try await database.read { db -> [ProviderBooking] in
+    let first = try await database.read { db -> Review in
+      var first = Review()
       var sourceIDs = Set<String>()
       var distinct: [String: ProviderBooking] = [:]
       for row in rows where sourceIDs.insert(row.sourceEventId).inserted {
@@ -73,7 +87,7 @@ enum ReservationHistory {
             latitude: lat, longitude: lon, address: record.string("address"), zone: nil)
         }
       }
-      return try distinct.values.compactMap { row in
+      first.rows = try distinct.values.compactMap { row in
         var booking = row
         let key = normalized(booking.restaurantName)
         if !booking.located, let place = known[key], !ambiguous.contains(key) {
@@ -81,10 +95,16 @@ enum ReservationHistory {
           booking.longitude = place.longitude
           booking.address = booking.address ?? place.address
         }
-        if booking.localStart == nil, try ReservationImport.excluded(booking, db: db) { return nil }
+        if booking.localStart == nil, let reason = try ReservationImport.exclusion(booking, db: db)
+        {
+          first.skip(reason)
+          return nil
+        }
         return booking
       }
+      return first
     }
+    let seen = first.rows
     func query(_ row: ProviderBooking) -> String {
       [row.restaurantName, row.address].compactMap { $0 }.joined(separator: " ")
     }
@@ -123,7 +143,8 @@ enum ReservationHistory {
           }
         }
       }
-      return try located.compactMap { booking -> ProviderBooking? in
+      var review = Review(confirmed: first.confirmed, dismissed: first.dismissed)
+      review.rows = try located.compactMap { booking -> ProviderBooking? in
         var row = booking
         if row.located {
           row.match = try nearby(row, db: db)
@@ -138,15 +159,25 @@ enum ReservationHistory {
         {
           let zone =
             zones[booking.id] ?? JournalTimeZone.find(latitude: lat, longitude: lon)
-          guard let zone, let date = ReservationFields.instant(local, in: zone) else { return nil }
+          guard let zone, let date = ReservationFields.instant(local, in: zone) else {
+            review.invalid += 1
+            return nil
+          }
           let duration = row.endTime - row.startTime
           row.startTime = date.timeIntervalSince1970 * 1000
           row.endTime = row.startTime + duration
         }
-        if try ReservationImport.excluded(row, db: db) { return nil }
-        if try ReservationImport.bestOverlap(row, db: db, confirmedOnly: true) != nil { return nil }
+        if let reason = try ReservationImport.exclusion(row, db: db) {
+          review.skip(reason)
+          return nil
+        }
+        if try ReservationImport.bestOverlap(row, db: db, confirmedOnly: true) != nil {
+          review.confirmed += 1
+          return nil
+        }
         return row
       }.sorted { $0.startTime > $1.startTime }
+      return review
     }
   }
 

@@ -10,39 +10,115 @@ struct ProviderReviewView: View {
   @State private var error: String?
   @State private var operation: Task<Void, Never>?
 
+  @State private var captured = 0
+  @State private var reviewSummary: (invalid: Int, confirmed: Int, dismissed: Int)?
+  @State private var confirmAll = false
+
   var body: some View {
-    Group {
+    VStack(spacing: 12) {
+      SettingsUI.Card {
+        HStack(spacing: 12) {
+          Image(systemName: "fork.knife.circle.fill").font(.system(size: 26)).foregroundStyle(
+            provider.brandColor
+          )
+          .frame(width: 48, height: 48).background(provider.brandColor.opacity(0.15), in: .circle)
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+              Text(provider.rawValue).font(.headline)
+              let color: Color =
+                bookings != nil || browser?.showsSignedInHistory == true ? .green : .orange
+              Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(color)
+                .padding(.horizontal, 6).padding(.vertical, 3).background(
+                  color.opacity(0.15), in: .capsule)
+            }
+            Text(status).font(.footnote).foregroundStyle(SettingsUI.secondary)
+          }.frame(maxWidth: .infinity, alignment: .leading)
+          Button {
+            reload()
+          } label: {
+            Image(systemName: "arrow.clockwise").frame(width: 36, height: 36)
+          }
+          .accessibilityLabel("Reload provider page").disabled(busy)
+        }
+        if let bookings {
+          HStack {
+            Text("Pending approval")
+            Spacer()
+            Text("\(bookings.count) / \(captured)")
+          }.font(.caption)
+          ProgressView(value: Double(bookings.count), total: Double(max(captured, 1))).tint(
+            provider.brandColor)
+          if let summary = reviewSummary {
+            if summary.invalid > 0 {
+              Text("\(summary.invalid) captured reservations were unreadable.").font(.caption)
+            }
+            if summary.confirmed > 0 {
+              Text("\(summary.confirmed) reservations map to existing confirmed visits.").font(
+                .caption)
+            }
+            if summary.dismissed > 0 {
+              Text("\(summary.dismissed) previously reviewed reservations were hidden.").font(
+                .caption)
+            }
+          }
+          SettingsUI.Action(
+            title: "Approve All (\(bookings.filter(\.located).count))",
+            symbol: "checkmark.circle.fill", prominent: true
+          ) { confirmAll = true }
+          .disabled(busy || !bookings.contains(where: \.located))
+        } else {
+          if busy {
+            if let browser, browser.capturedCount > 0 {
+              ProgressView("Fetching history · \(browser.capturedCount.formatted()) read").font(
+                .footnote)
+            } else {
+              ProgressView("Reading history…").font(.footnote)
+            }
+          }
+          SettingsUI.Action(title: fetchTitle, symbol: "list.bullet.rectangle", prominent: true) {
+            guard let browser else { return }
+            if browser.onProvider { fetch(browser) } else { reload() }
+          }.disabled(
+            busy || browser == nil || (provider == .resy && browser?.showsSignedInHistory != true))
+        }
+      }
       if let bookings {
         review(bookings)
       } else if let browser {
-        VStack(spacing: 0) {
-          ReservationWebView(browser: browser)
-          Divider()
-          HStack {
-            Button {
-              browser.webView.goBack()
-            } label: {
-              Image(systemName: "chevron.backward")
+        ReservationWebView(browser: browser).clipShape(.rect(cornerRadius: 16))
+          .overlay {
+            if let failure = browser.loadError {
+              ContentUnavailableView {
+                Label("Couldn’t open \(provider.rawValue)", systemImage: "wifi.exclamationmark")
+              } description: {
+                Text(failure)
+              } actions: {
+                Button("Reload") { reload() }
+              }
+              .frame(maxWidth: .infinity, maxHeight: .infinity).background(SettingsUI.surface)
+            } else if browser.loading {
+              ProgressView().tint(provider.brandColor).frame(
+                maxWidth: .infinity, maxHeight: .infinity
+              )
+              .background(SettingsUI.surface)
             }
-            .accessibilityLabel("Back in browser")
-            Spacer()
-            if busy { ProgressView().padding(.trailing, 4) }
-            Button(busy ? "Reading history…" : "Read past reservations") { fetch(browser) }
-              .buttonStyle(.borderedProminent).disabled(busy || !browser.onProvider)
-            Spacer()
-            Button {
-              browser.webView.load(URLRequest(url: provider.account))
-            } label: {
-              Image(systemName: "arrow.clockwise")
-            }
-            .accessibilityLabel("Reload account").disabled(busy)
-          }.padding()
-        }
+          }.clipShape(.rect(cornerRadius: 16))
       } else {
-        ProgressView()
+        ProgressView().frame(maxHeight: .infinity)
       }
+    }.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12).background(
+      SettingsUI.background
+    )
+    .navigationTitle("Import from \(provider.rawValue)").navigationBarTitleDisplayMode(.inline)
+    .toolbar(.hidden, for: .tabBar)
+    .alert("Approve All \(provider.rawValue) Reservations", isPresented: $confirmAll) {
+      Button("Cancel", role: .cancel) {}
+      Button("Approve All") { apply(bookings?.filter(\.located) ?? [], dismiss: false) }
+    } message: {
+      Text(
+        "Import these approved reservations as confirmed visits? Existing imports and overlapping visits will be deduped."
+      )
     }
-    .navigationTitle(provider.rawValue).navigationBarTitleDisplayMode(.inline)
     .task {
       guard browser == nil, bookings == nil else { return }
       do {
@@ -50,6 +126,7 @@ struct ProviderReviewView: View {
           provider: provider, database: store.database)
         try Task.checkCancellation()
         if !saved.isEmpty {
+          captured = saved.count
           bookings = saved
           message = "Saved for review on this device."
           return
@@ -71,51 +148,111 @@ struct ProviderReviewView: View {
     }
   }
 
+  private var badge: String {
+    if bookings != nil { return "Ready to review" }
+    if provider == .resy {
+      return browser?.showsSignedInHistory == true ? "Signed in" : "Needs sign-in"
+    }
+    return "Needs history"
+  }
+
+  private var fetchTitle: String {
+    if provider == .resy {
+      return browser?.showsSignedInHistory == true ? "Review Reservation History" : "Sign In First"
+    }
+    return "Open History First"
+  }
+
+  private var status: String {
+    if let rows = bookings {
+      if rows.isEmpty {
+        return "Reviewed \(captured) captured reservation\(captured == 1 ? "" : "s")."
+      }
+      return
+        "Review \(rows.count) captured reservation\(rows.count == 1 ? "" : "s") before importing."
+    }
+    if busy { return "Preparing reservations for review..." }
+    switch provider {
+    case .resy:
+      return browser?.showsSignedInHistory == true
+        ? "Signed in. Fetch your past reservations to review them before importing."
+        : "Sign in to Resy below. Palate will detect the session without saving your password."
+    case .tock:
+      return
+        "Sign in to Tock below. Palate will read your past reservation history from the signed-in page."
+    case .openTable:
+      return
+        "Sign in to OpenTable below. Palate will read your dining dashboard and booking details from the signed-in page."
+    }
+  }
+
+  private func reload() {
+    bookings = nil
+    captured = 0
+    reviewSummary = nil
+    message = nil
+    if let browser {
+      browser.webView.load(URLRequest(url: provider.account))
+    } else {
+      browser = ReservationBrowser(provider: provider)
+    }
+  }
+
   private func review(_ rows: [ProviderBooking]) -> some View {
-    List {
-      if let message { Text(message).foregroundStyle(.secondary) }
-      if !rows.isEmpty {
-        Section {
-          Button("Import all \(rows.filter(\.located).count) located reservations") {
-            apply(rows.filter(\.located), dismiss: false)
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 12) {
+        if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+        if rows.isEmpty {
+          ContentUnavailableView(
+            "Review complete", systemImage: "checkmark.circle.fill",
+            description: Text(
+              "All captured \(provider.rawValue) reservations have been imported or dismissed. Reload the provider page to check for new reservations."
+            ))
+        }
+        let groups = Dictionary(grouping: rows) {
+          Calendar.current.dateInterval(of: .month, for: $0.date)?.start ?? $0.date
+        }
+        ForEach(groups.keys.sorted(by: >), id: \.self) { month in
+          SettingsUI.Section(month.formatted(.dateTime.month(.wide).year())) {
+            ForEach((groups[month] ?? []).sorted { $0.date > $1.date }) { booking in
+              SettingsUI.Card {
+                SettingsUI.Row(
+                  title: booking.restaurantName,
+                  detail: booking.date.formatted(date: .abbreviated, time: .shortened),
+                  symbol: "fork.knife", color: provider.brandColor)
+                if let address = booking.address {
+                  Label(address, systemImage: "mappin").font(.caption)
+                }
+                if let match = booking.match {
+                  Label(
+                    "Michelin: "
+                      + [match.name, match.award].filter { !$0.isEmpty }.joined(separator: " · "),
+                    systemImage: "star.fill"
+                  )
+                  .foregroundStyle(.red).font(.caption)
+                }
+                HStack {
+                  Text(provider.rawValue)
+                  if let partySize = booking.partySize {
+                    Label("Party of \(partySize)", systemImage: "person.2")
+                  }
+                }.font(.caption).foregroundStyle(.secondary)
+                if !booking.located {
+                  Text("Location unavailable").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                  SettingsUI.Action(title: "Dismiss", symbol: "xmark.circle", color: .gray) {
+                    apply([booking], dismiss: true)
+                  }
+                  SettingsUI.Action(title: "Approve", symbol: "plus.circle.fill", prominent: true) {
+                    apply([booking], dismiss: false)
+                  }.disabled(!booking.located)
+                }
+              }
+            }
           }
-          .disabled(!rows.contains(where: \.located))
         }
-        ForEach(rows) { booking in
-          VStack(alignment: .leading, spacing: 6) {
-            Text(booking.restaurantName).font(.headline)
-            Text(booking.date.formatted(date: .abbreviated, time: .shortened))
-            if let address = booking.address {
-              Text(address).font(.footnote).foregroundStyle(.secondary)
-            }
-            if let partySize = booking.partySize {
-              Label("Party of \(partySize)", systemImage: "person.2").font(.caption)
-            }
-            if let match = booking.match {
-              Label(
-                [match.name, match.award].filter { !$0.isEmpty }.joined(separator: " · "),
-                systemImage: "star.fill"
-              )
-              .foregroundStyle(.red).font(.caption)
-            }
-            if !booking.located {
-              Text("Location unavailable").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-              Button("Import") { apply([booking], dismiss: false) }.buttonStyle(.borderedProminent)
-                .disabled(!booking.located)
-              Button("Dismiss") { apply([booking], dismiss: true) }.buttonStyle(.bordered)
-            }.padding(.top, 4)
-          }.padding(.vertical, 4)
-        }
-      } else {
-        ContentUnavailableView("No reservations to review", systemImage: "checkmark.circle")
-      }
-      Button("Return to \(provider.rawValue)") {
-        self.bookings = nil
-        if browser == nil { browser = ReservationBrowser(provider: provider) }
-        message = nil
-      }
+      }.padding(.vertical, 5)
     }.disabled(busy)
   }
 
@@ -126,10 +263,15 @@ struct ProviderReviewView: View {
       defer { busy = false }
       do {
         let rows = try await browser.read()
-        let found = try await ReservationHistory.review(rows, in: store.database)
+        let prepared = try await ReservationHistory.review(rows, in: store.database)
+        let found = prepared.rows
         try Task.checkCancellation()
         try await ReservationImport.saveReview(found, provider: provider, database: store.database)
         try Task.checkCancellation()
+        reviewSummary = (
+          prepared.invalid + browser.unreadableCount, prepared.confirmed, prepared.dismissed
+        )
+        captured = found.count
         bookings = found
         message = "\(found.count) to review from \(rows.count) past reservations."
       } catch { if !Task.isCancelled { self.error = error.localizedDescription } }

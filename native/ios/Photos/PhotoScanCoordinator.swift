@@ -40,6 +40,10 @@ final class PhotoScanCoordinator {
         return PHAsset.fetchAssets(with: options).count
       }.value
     }
+    await updatePendingCount(store: store)
+  }
+
+  func updatePendingCount(store: PalateStore) async {
     do { pendingCount = try await PhotoFoodAnalyzer.pendingCount(store.database) } catch {
       failure = error.localizedDescription
     }

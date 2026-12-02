@@ -142,7 +142,7 @@ enum JournalRead {
     }
     if let after {
       whereSQL.append("(v.startTime,v.id)<(?,?)")
-      args += [.integer(after.timestamp), .text(after.id)]
+      args += [.real(after.startMilliseconds), .text(after.id)]
     }
     return try db.rows(
       "\(visitSQL) WHERE \(whereSQL.joined(separator: " AND ")) ORDER BY v.startTime DESC,v.id DESC LIMIT 64",

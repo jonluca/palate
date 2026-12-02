@@ -85,14 +85,24 @@ struct PhotoGalleryView: View {
             .accessibilityLabel("Close gallery")
           }
           if !labels.isEmpty {
-            Text("Detected in this photo").font(.caption.bold())
-            Text(
-              labels.map { "\($0.label) \(Int(($0.confidence*100).rounded()))%" }.joined(
-                separator: " · ")
-            )
-            .font(.caption).foregroundStyle(.yellow)
+            VStack(alignment: .leading, spacing: 7) {
+              Label("Detected in this photo", systemImage: "fork.knife").font(.footnote)
+                .foregroundStyle(.white.opacity(0.75))
+              LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 115), alignment: .leading)],
+                alignment: .leading
+              ) {
+                ForEach(labels, id: \.label) { label in
+                  Text("\(label.label) \(Int((label.confidence*100).rounded()))%").font(
+                    .caption.weight(.semibold)
+                  ).foregroundStyle(.yellow).padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(.orange.opacity(0.25), in: .capsule)
+                }
+              }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12).background(
+              .ultraThinMaterial, in: .rect(cornerRadius: 12))
           }
-        }.padding().foregroundStyle(.white).background(.black.opacity(0.35))
+        }.padding().foregroundStyle(.white)
       }
       .onChange(of: geometry.size) { _, size in preheat(size: size) }
       .onReceive(

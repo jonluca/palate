@@ -1,26 +1,71 @@
 import SwiftUI
 
+struct JournalReviewRoute: Hashable {
+  let id: String
+  let asset: String?
+  init(_ id: String, asset: String? = nil) {
+    self.id = id
+    self.asset = asset
+  }
+}
+
 struct JournalVisitRow: View {
   let visit: JournalVisit
-  var showsPreview = true
-  var visible: ((CGSize) -> Void)? = nil
+  // Intl used the default language's date and hour conventions independently of system clock overrides.
+  static var displayLocale: Locale {
+    Locale(identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
+  }
+
+  private var statusColor: Color {
+    visit.status == "confirmed" ? .green : visit.status == "rejected" ? .red : .orange
+  }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      if showsPreview { JournalPhotoStrip(ids: visit.preview, visible: visible) }
-      Text(visit.title).font(.headline)
-      Text(JournalTimeZone.date(visit)).font(.subheadline).foregroundStyle(.secondary)
-      HStack {
-        Label(
-          visit.status.capitalized,
-          systemImage: visit.status == "confirmed"
-            ? "checkmark.circle.fill" : visit.status == "rejected" ? "minus.circle" : "clock")
-        Spacer()
-        if visit.food { Image(systemName: "fork.knife").accessibilityLabel("Food detected") }
-        Label("\(visit.photoCount)", systemImage: "photo")
-      }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
-      if let event = visit.event, event != visit.title {
-        Label(event, systemImage: "calendar").font(.footnote)
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .top, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
+          Text(visit.name ?? visit.suggestion ?? "Unknown Location").font(.headline).lineLimit(1)
+          Text(
+            "\(visit.start.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: Self.displayLocale))) at \(visit.start.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: Self.displayLocale)))"
+          )
+          .font(.footnote).foregroundStyle(PalateStyle.muted)
+        }
+        Spacer(minLength: 0)
+        HStack(spacing: 4) {
+          Circle().fill(statusColor).frame(width: 8, height: 8)
+          Text(visit.status.uppercased()).font(.caption2.weight(.medium)).foregroundStyle(
+            statusColor)
+        }
       }
-    }.padding(.vertical, 5)
+      HStack {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 9) { badges }
+          VStack(alignment: .leading, spacing: 4) { badges }
+        }
+        Spacer(minLength: 2)
+        Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(PalateStyle.muted)
+      }
+    }.padding(16).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+  }
+
+  @ViewBuilder private var badges: some View {
+    Label("\(visit.photoCount.formatted()) photos", systemImage: "photo").font(.footnote)
+      .foregroundStyle(PalateStyle.muted)
+    if visit.food {
+      Text("🍽️ Food").font(.caption2).foregroundStyle(.orange).padding(.horizontal, 7).padding(
+        .vertical, 3
+      )
+      .background(.orange.opacity(0.1), in: .capsule)
+    }
+    if let event = visit.event {
+      let title = CalendarTitleCleaner.cleanEventTitle(event)
+      if !title.isEmpty {
+        Label((visit.allDay ? "📅 " : "") + title, systemImage: "calendar").lineLimit(1)
+          .font(.caption2).foregroundStyle(PalateStyle.blue).padding(.horizontal, 7).padding(
+            .vertical, 3
+          )
+          .background(PalateStyle.blue.opacity(0.12), in: .capsule)
+      }
+    }
   }
 }

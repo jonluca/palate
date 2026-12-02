@@ -4,31 +4,44 @@ struct PhotoDeepScanView: View {
   @Environment(PalateStore.self) private var store
   @Environment(PhotoScanCoordinator.self) private var scan
   @State private var confirm = false
+  @State private var started = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Label("Deep Scan Photos", systemImage: "eye.fill").font(.headline)
-      Text("Check remaining photos for food using on-device image analysis.").font(.footnote)
-        .foregroundStyle(
-          .secondary)
-      if scan.isWorking {
-        ProgressView(value: scan.fraction)
-        Text(scan.detail).font(.footnote)
-      } else {
-        if let count = scan.pendingCount {
-          Text("\(count.formatted()) photos remaining").font(.subheadline)
+    Group {
+      if (scan.pendingCount ?? 0) > 0 || scan.activity == .vision
+        || (started && (scan.failure != nil || scan.message != nil))
+      {
+        SettingsUI.Card {
+          SettingsUI.Row(
+            title: "Deep Scan Photos", detail: "Thoroughly check remaining photos for missed food",
+            symbol: "eye.fill", color: .pink)
+          if scan.activity == .vision {
+            ProgressView(value: scan.fraction).tint(.pink)
+              .accessibilityLabel("Deep scan progress")
+            Text(scan.detail.isEmpty ? "Preparing photos…" : scan.detail).font(.footnote)
+            if let pace = scan.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
+          } else {
+            SettingsUI.Action(title: "Deep Scan All Photos", symbol: "eye.fill", color: .pink) {
+              confirm = true
+            }
+            .disabled(scan.isWorking || (scan.pendingCount ?? 0) == 0)
+            if started, let result = scan.failure ?? scan.message {
+              Text(result).font(.footnote).foregroundStyle(.secondary)
+            }
+          }
         }
-        Button("Start Deep Scan") { confirm = true }.disabled(scan.pendingCount == 0)
-        if let message = scan.message { Text(message).font(.footnote) }
       }
-      if let failure = scan.failure { Text(failure).font(.footnote).foregroundStyle(.red) }
     }
-    .padding(.vertical, 4)
-    .task { await scan.updateCounts(store: store) }
-    .confirmationDialog(
-      "Check remaining photos for food?", isPresented: $confirm, titleVisibility: .visible
-    ) {
-      Button("Start Deep Scan") { scan.analyze(store: store) }
+    .alert("Deep Scan Photos", isPresented: $confirm) {
+      Button("Cancel", role: .cancel) {}
+      Button("Start Deep Scan") {
+        started = true
+        scan.analyze(store: store)
+      }
+    } message: {
+      Text(
+        "This will thoroughly check every remaining photo for food. It may take a while, but it can find photos the quick scan missed."
+      )
     }
   }
 }

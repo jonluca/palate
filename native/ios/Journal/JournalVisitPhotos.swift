@@ -10,6 +10,7 @@ struct JournalVisitPhotos: View {
   @State private var gridWidth: CGFloat = 330
   @State private var selection = Set<String>()
   @State private var editing = false
+  @State private var busy = false
   @State private var remove = false
   @State private var picker = false
   @State private var explain = false
@@ -18,52 +19,84 @@ struct JournalVisitPhotos: View {
   @State private var error: String?
 
   var body: some View {
-    Section("Photos (\(ids.count))") {
+    VStack(alignment: .leading, spacing: 9) {
+      Text("Photos (\(ids.count))").textCase(.uppercase).font(.footnote.weight(.semibold))
+        .foregroundStyle(.secondary)
+      PalateWrapLayout(spacing: 8) {
+        if editing {
+          Button("Cancel") {
+            editing = false
+            selection = []
+          }
+          Button("Remove (\(selection.count))", role: .destructive) { remove = true }.disabled(
+            selection.isEmpty)
+        } else {
+          if !ids.isEmpty {
+            Button {
+              editing = true
+            } label: {
+              Label("Select", systemImage: "checkmark.circle")
+            }.accessibilityLabel("Select photos to remove from this visit").tint(.gray)
+            PhotoAlbumButton(assetIDs: ids, name: visit.albumName).tint(.purple)
+          }
+          Button {
+            if seen { picker = true } else { explain = true }
+          } label: {
+            Label("Add Photos", systemImage: "plus")
+          }
+        }
+      }.buttonStyle(.bordered).controlSize(.regular).font(.footnote).disabled(busy)
       if !ids.isEmpty {
         ScrollView {
           LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3
+            columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6
           ) {
-            ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-              Button {
-                if editing {
-                  if !selection.insert(id).inserted { selection.remove(id) }
-                } else {
-                  openPhoto(id)
-                }
-              } label: {
-                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                  PhotoThumbnail(assetID: id)
-                }.clipped()
-                  .overlay(alignment: .bottomTrailing) {
-                    if let seconds = videos[id] {
-                      Label(
-                        Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)),
-                        systemImage: "play.fill"
-                      ).font(.caption2.bold()).foregroundStyle(.white).padding(3).background(
-                        .black.opacity(0.6), in: .capsule)
-                    }
-                  }
-                  .overlay(alignment: .topTrailing) {
-                    if editing {
-                      Image(systemName: selection.contains(id) ? "checkmark.circle.fill" : "circle")
-                        .symbolRenderingMode(.palette).foregroundStyle(.white, .blue).shadow(
-                          radius: 2)
-                    }
-                  }
-                  .contentShape(.rect)
-              }.buttonStyle(.plain).accessibilityLabel(
-                videos[id] == nil ? "Photo \(index+1)" : "Video \(index+1)"
+            ForEach(ids.indices, id: \.self) { index in
+              let id = ids[index]
+              Color.clear.aspectRatio(1, contentMode: .fit).overlay {
+                PhotoThumbnail(assetID: id)
+              }.clipShape(.rect(cornerRadius: 8)).opacity(
+                editing && !selection.contains(id) ? 0.5 : 1
               )
-              .contextMenu {
-                Button("Select") {
-                  editing = true
-                  selection.insert(id)
+              .overlay(alignment: .bottomLeading) {
+                if let seconds = videos[id] {
+                  Label(
+                    Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)),
+                    systemImage: "play.fill"
+                  ).font(.caption2.bold()).foregroundStyle(.white).padding(3).background(
+                    .black.opacity(0.6), in: .capsule)
                 }
+              }
+              .overlay(alignment: .topTrailing) {
+                if editing {
+                  Image(systemName: selection.contains(id) ? "checkmark.circle.fill" : "circle")
+                    .symbolRenderingMode(.palette).foregroundStyle(.white, .blue).shadow(
+                      radius: 2)
+                }
+              }
+              .contentShape(.rect)
+              .gesture(
+                LongPressGesture(minimumDuration: 0.3).exclusively(before: TapGesture()).onEnded {
+                  gesture in
+                  guard !busy else { return }
+                  switch gesture {
+                  case .first:
+                    editing = true
+                    selection.insert(id)
+                  case .second: tapPhoto(id)
+                  }
+                }
+              )
+              .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
+              .accessibilityLabel(videos[id] == nil ? "Photo \(index+1)" : "Video \(index+1)")
+              .accessibilityAction { tapPhoto(id) }
+              .accessibilityAction(named: "Select") {
+                editing = true
+                selection.insert(id)
               }
             }
           }
-        }.frame(height: min(CGFloat((ids.count + 2) / 3), 3.5) * ((gridWidth - 6) / 3 + 3))
+        }.frame(height: min(CGFloat((ids.count + 2) / 3), 3.5) * ((gridWidth - 12) / 3 + 6))
           .background(
             GeometryReader { proxy in
               Color.clear.onChange(of: proxy.size.width, initial: true) { _, w in
@@ -71,26 +104,12 @@ struct JournalVisitPhotos: View {
               }
             }
           )
-          .listRowInsets(.init(top: 4, leading: 4, bottom: 4, trailing: 4))
+          .padding(6).palateCard()
       }
-      HStack {
-        Button {
-          if seen { picker = true } else { explain = true }
-        } label: {
-          Label("Add photos", systemImage: "plus")
-        }
-        Spacer()
-        if !ids.isEmpty {
-          Button(editing ? "Done" : "Select") {
-            editing.toggle()
-            selection.removeAll()
-          }
-        }
-      }.buttonStyle(.borderless)
-      if editing && !selection.isEmpty {
-        Button("Remove \(selection.count) from visit", role: .destructive) { remove = true }
+      if editing {
+        Text("Tap photos to select, then remove them from this visit").font(.caption2)
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity)
       }
-      if !ids.isEmpty { PhotoAlbumButton(assetIDs: ids, name: visit.albumName) }
     }
     .photosPicker(
       isPresented: $picker, selection: $picked, matching: .any(of: [.images, .videos]),
@@ -113,25 +132,36 @@ struct JournalVisitPhotos: View {
       Text("Selected photos already linked to another visit will move here.")
     }
     .confirmationDialog(
-      "Remove selected photos from this visit?", isPresented: $remove, titleVisibility: .visible
+      "Remove Photos", isPresented: $remove, titleVisibility: .visible
     ) {
-      Button("Remove from visit", role: .destructive) { change(ids: Array(selection), add: false) }
+      Button("Remove", role: .destructive) { change(ids: Array(selection), add: false) }
     } message: {
-      Text("The originals stay in your photo library.")
+      Text(
+        "Remove \(selection.count) photo\(selection.count == 1 ? "" : "s") from this visit? The photos will remain in your library."
+      )
     }
     .modifier(JournalErrorModifier(message: $error))
   }
 
+  private func tapPhoto(_ id: String) {
+    if editing { if !selection.insert(id).inserted { selection.remove(id) } } else { openPhoto(id) }
+  }
+
   private func change(ids: [String], add: Bool) {
+    guard !busy else { return }
+    busy = true
     let target = visit.id
     Task {
+      defer { busy = false }
       do {
         let count = try await store.database.write { db in
           let data = SQLValue.text(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
           let matches = try db.rows(
             "SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?))", [data])
+          let changed =
+            add ? matches.count : matches.filter { $0.string("visitId") == target }.count
           var affected = Set(matches.compactMap { $0.string("visitId") })
-          guard !matches.isEmpty else { return 0 }
+          guard changed > 0 else { return 0 }
           if add {
             try db.execute(
               "UPDATE photos SET visitId=? WHERE id IN (SELECT value FROM json_each(?))",
@@ -152,10 +182,13 @@ struct JournalVisitPhotos: View {
               FROM (SELECT count(*) n,max(foodDetected) food,min(creationTime) start,max(creationTime) end FROM photos WHERE visitId=?) p WHERE id=?
               """, [.text(target), .text(target), .text(id), .text(id)])
           }
-          return matches.count
+          return changed
         }
         if count == 0 {
-          error = "Photos must be scanned before they can be linked to a visit."
+          error =
+            add
+            ? "Photos must be scanned before they can be linked to a visit."
+            : "These photos are no longer linked to this visit."
         } else {
           editing = false
           selection.removeAll()

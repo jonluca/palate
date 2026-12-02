@@ -6,7 +6,7 @@ struct CalendarCandidate: Identifiable, Sendable {
     let name: String
     let location: String
     let address: String
-    let award: String
+    let award, cuisine: String
   }
   let event: CalendarMatchingEvent
   let restaurants: [Restaurant]

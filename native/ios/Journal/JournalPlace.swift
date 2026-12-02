@@ -16,6 +16,7 @@ struct JournalPlace: Identifiable, Sendable {
   let award: String
   let previousAward: String
   let visitCount: Int
+  var suggestedDistance: Double? = nil
   var matchCount = 0
   let lastVisit: Date?
   let preview: [String]
@@ -36,6 +37,7 @@ struct JournalPlace: Identifiable, Sendable {
     previousAward = row.string("previousAward") ?? award
     visitCount = row.int("visitCount") ?? 0
     lastVisit = row.double("lastVisit").map { Date(timeIntervalSince1970: $0 / 1000) }
+    suggestedDistance = row.double("suggestedDistance")
     matchCount = row.int("matchCount") ?? 0
     preview = JournalVisit.photoIDs(row)
   }

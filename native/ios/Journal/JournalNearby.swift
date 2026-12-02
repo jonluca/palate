@@ -13,18 +13,20 @@ import MapKit
     if let work = running[key] { return try await work.value }
     let work = Task {
       let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-      let request = MKLocalPointsOfInterestRequest(center: center, radius: 200)
+      let region = MKCoordinateRegion(
+        center: center, latitudinalMeters: 400, longitudinalMeters: 400)
+      let request = MKLocalPointsOfInterestRequest(coordinateRegion: region)
       request.pointOfInterestFilter = .init(including: [
-        .restaurant, .cafe, .bakery, .brewery, .winery, .nightlife,
+        .restaurant, .cafe, .bakery, .foodMarket, .brewery, .winery,
       ])
       let response = try await MKLocalSearch(request: request).start()
       let location = CLLocation(latitude: latitude, longitude: longitude)
       var seen = Set<String>()
       return response.mapItems.compactMap { item -> JournalPlace? in
         guard item.name != nil else { return nil }
-        let place = JournalPlace(mapItem: item)
-        return seen.insert(place.id).inserted && location.distance(from: place.mapLocation) <= 200
-          ? place : nil
+        var place = JournalPlace(mapItem: item)
+        place.suggestedDistance = location.distance(from: place.mapLocation)
+        return seen.insert(place.id).inserted ? place : nil
       }
     }
     running[key] = work
@@ -47,7 +49,11 @@ import MapKit
     let guideNames = Set(guide.map { CalendarNameNormalizer.normalize($0.name) })
     let extra = maps.filter { item in
       !guideNames.contains(CalendarNameNormalizer.normalize(item.name))
-        && !guide.contains { $0.mapLocation.distance(from: item.mapLocation) < 30 }
+        && !guide.contains { place in
+          let dy = (place.latitude - item.latitude) * 111_000
+          let dx = (place.longitude - item.longitude) * 111_000 * cos(place.latitude * .pi / 180)
+          return hypot(dx, dy) < 30
+        }
     }
     let event = visit.event
     let cleaned = event.map(CalendarTitleCleaner.cleanEventTitle) ?? ""
@@ -60,7 +66,7 @@ import MapKit
         !cleaned.isEmpty && CalendarRestaurantNameMatcher.isFuzzyMatch(place.name, cleaned)
       return (
         place: place, exact: exact, fuzzy: fuzzy, guide: place.id.hasPrefix("michelin-"),
-        distance: center.distance(from: place.mapLocation)
+        distance: place.suggestedDistance ?? center.distance(from: place.mapLocation)
       )
     }.sorted { lhs, rhs in
       if lhs.fuzzy != rhs.fuzzy { return lhs.fuzzy }

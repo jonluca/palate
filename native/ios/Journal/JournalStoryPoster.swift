@@ -1,4 +1,3 @@
-import Charts
 import SwiftUI
 
 struct JournalStoryPoster: View {
@@ -6,92 +5,80 @@ struct JournalStoryPoster: View {
   let stats: JournalStats
   let year: Int
   var body: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      HStack {
-        Label("Palate", systemImage: "fork.knife")
-        Spacer()
-        Image(systemName: story.icon)
-      }
-      .font(.headline).foregroundStyle(story.color)
-      Text(story.title).font(.largeTitle.weight(.bold))
-      Divider()
+    let panels = JournalStatsPanels(stats: stats, year: year)
+    VStack(alignment: .leading, spacing: 20) {
       switch story.kind {
       case .overview:
-        Grid(horizontalSpacing: 20, verticalSpacing: 14) {
+        Grid(horizontalSpacing: 10, verticalSpacing: 10) {
           GridRow {
-            metric("Visits", stats.count)
-            metric("Restaurants", stats.restaurants.count)
+            metric("Visits", stats.count.formatted(), "mappin", JournalStatsPanels.amber)
+            metric("Restaurants", stats.restaurants.count.formatted(), "fork.knife", .mint)
           }
           GridRow {
-            metric("Cities", stats.cities.count)
+            metric(
+              "Cities", stats.cities.isEmpty ? "—" : stats.cities.count.formatted(),
+              "building.2.fill", .purple)
             let fourth = stats.fourthHighlight(year: year)
-            metric(fourth.label, fourth.value)
+            metric(fourth.label, fourth.value, fourth.icon, .pink)
           }
         }
         if !stats.months.isEmpty {
-          Text("Dining activity").font(.headline)
-          Chart(stats.months.keys.sorted(), id: \.self) { date in
-            BarMark(
-              x: .value("Month", date, unit: .month), y: .value("Visits", stats.months[date] ?? 0)
-            ).foregroundStyle(story.color.gradient)
-          }.frame(height: 132)
-          Text("Seasonal rhythm").font(.headline)
-          ForEach(stats.seasonTotals) { item in
-            LabeledContent(item.label, value: item.count.formatted())
-          }
+          panels.monthly
+          panels.seasonal
         }
       case .michelin:
-        metric("Accumulated stars", stats.stars)
-        metric("Distinct starred restaurants", stats.starredRestaurants)
-        ForEach(["3 Stars", "2 Stars", "1 Star", "Bib Gourmand", "Selected"], id: \.self) { award in
-          if let visits = stats.awards[award] {
-            LabeledContent(award, value: "\(visits.values.reduce(0,+)) visits")
+        if stats.green > 0 { panels.green }
+        panels.michelin(interactive: false)
+      case .places:
+        if !stats.cities.isEmpty { panels.locations }
+        if !stats.cuisines.isEmpty { panels.cuisines }
+      case .habits:
+        if !stats.meals.isEmpty { panels.diningTimes }
+        panels.weekdays
+        if stats.photos > 0 { panels.photography }
+      case .deepDive:
+        JournalStatsPanels.panel("Deep Dive", "magnifyingglass", JournalStatsPanels.amber) {
+
+          // A non-lazy grid ensures every tile is included when ImageRenderer exports the full poster.
+          Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+            let values = stats.insightCards(year: year)
+            ForEach(Array(stride(from: 0, to: values.count, by: 2)), id: \.self) {
+              start in
+              GridRow {
+                insight(values[start], start)
+                if start + 1 < values.count {
+                  insight(values[start + 1], start + 1)
+                } else {
+                  Color.clear.frame(height: 1)
+                }
+              }
+            }
           }
         }
-        if stats.green > 0 {
-          Label("\(stats.green) Green Star visits", systemImage: "leaf.fill").foregroundStyle(
-            .green)
-        }
-      case .places:
-        rankings("Your dining world", JournalStats.ranking(stats.cities).prefix(5))
-        rankings("Top countries", stats.topCountries)
-        rankings("Favorite cuisines", JournalStats.ranking(stats.cuisines).prefix(5))
-      case .habits:
-        rankings("When you dine", JournalStats.ranking(stats.meals)[...])
-        HStack {
-          metric("Weekend visits", stats.weekends)
-          metric("Weekday visits", stats.count - stats.weekends)
-        }
-        if stats.photos > 0 {
-          metric("Photos", stats.photos)
-          Text("Most photographed · \(stats.mostPhotographed) (\(stats.maxPhotos))")
-        }
-      case .deepDive:
-        ForEach(stats.insights, id: \.self) { Text($0).font(.body.weight(.medium)) }
       }
-    }
-    .padding(26).frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color(uiColor: .secondarySystemGroupedBackground))
-    .backgroundStyle(.background)
-    .overlay(alignment: .top) { story.color.frame(height: 5) }
-    .clipShape(.rect(cornerRadius: 22))
+    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(uiColor: .systemBackground), in: .rect(cornerRadius: 22))
+      .overlay { RoundedRectangle(cornerRadius: 22).stroke(.secondary.opacity(0.18), lineWidth: 1) }
   }
-  @ViewBuilder private func rankings(_ title: String, _ records: ArraySlice<JournalStats.Ranked>)
-    -> some View
+  private func metric(_ label: String, _ value: String, _ icon: String, _ color: Color) -> some View
   {
-    if !records.isEmpty {
-      Text(title).font(.headline)
-      ForEach(records) { LabeledContent($0.label, value: $0.count.formatted()) }
-    }
-  }
-  private func metric(_ label: String, _ n: Int) -> some View {
-    metric(label, n.formatted())
-  }
-  private func metric(_ label: String, _ value: String) -> some View {
-    VStack(alignment: .leading) {
-      Text(label).font(.caption).foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 6) {
+      Image(systemName: icon).foregroundStyle(color)
       Text(value).font(.title.bold().monospacedDigit())
+      Text(label).font(.caption).foregroundStyle(.secondary)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: .leading).padding(13).background(
+      color.opacity(0.10), in: .rect(cornerRadius: 15))
+  }
+  private func insight(_ item: JournalStats.Insight, _ index: Int) -> some View {
+    let colors: [Color] = [.orange, .pink, .purple, .yellow, .cyan, .mint, .blue]
+    let color = colors[index % colors.count]
+    return VStack(alignment: .leading, spacing: 5) {
+      Label(item.label, systemImage: item.symbol).font(.caption.weight(.semibold)).foregroundStyle(
+        .secondary)
+      Text(item.value).font(.title3.bold().monospacedDigit()).foregroundStyle(color)
+      Text(item.detail).font(.caption2).foregroundStyle(.secondary)
+    }.frame(maxWidth: .infinity, alignment: .leading).padding(10).background(
+      color.opacity(0.09), in: .rect(cornerRadius: 12))
   }
 }

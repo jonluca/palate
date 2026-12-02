@@ -39,36 +39,57 @@ struct JournalStoriesView: View {
     return result
   }
   var body: some View {
-    NavigationStack {
-      let stories = slides
+    let stories = slides
+    VStack(spacing: 12) {
+      HStack {
+        Text("Stats Stories").font(.headline)
+        Spacer()
+        Button("Done") { dismiss() }.buttonStyle(.bordered).controlSize(.small)
+      }.padding(.horizontal)
       TabView(selection: $index) {
         ForEach(stories.indices, id: \.self) { i in
-          ScrollView { JournalStoryPoster(story: stories[i], stats: stats, year: year).padding() }
-            .tag(i)
+          VStack {
+            HStack {
+              Text(stories[i].title).font(.title3.weight(.semibold))
+              Spacer()
+              Button {
+                share(stories[i])
+              } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+              }.buttonStyle(.bordered).controlSize(.small)
+            }.padding(.horizontal)
+            ScrollView {
+              JournalStoryPoster(story: stories[i], stats: stats, year: year).padding(.horizontal)
+                .padding(.bottom)
+            }
+          }.tag(i)
         }
-      }
-      .tabViewStyle(.page).indexViewStyle(.page(backgroundDisplayMode: .always))
-      .navigationTitle("Stats stories").navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-        ToolbarItem(placement: .primaryAction) {
+      }.tabViewStyle(.page(indexDisplayMode: .never))
+      HStack(spacing: 8) {
+        ForEach(stories.indices, id: \.self) { i in
           Button {
-            let poster = JournalStoryPoster(story: stories[index], stats: stats, year: year).frame(
-              width: 390
-            )
-            .fixedSize(horizontal: false, vertical: true).environment(\.colorScheme, scheme)
-            let renderer = ImageRenderer(content: poster)
-            renderer.scale = 3
-            sharedImage = renderer.uiImage
-            sharing = sharedImage != nil
-            if !sharing { error = "This story could not be rendered. Try sharing it again." }
+            withAnimation { index = i }
           } label: {
-            Label("Share", systemImage: "square.and.arrow.up")
-          }
+            Capsule().fill(i == index ? .blue : .secondary.opacity(0.35)).frame(
+              width: i == index ? 18 : 6, height: 6
+            ).padding(.vertical, 8)
+          }.accessibilityLabel(stories[i].title)
         }
       }
-    }.modifier(JournalErrorModifier(message: $error)).sheet(isPresented: $sharing) {
+    }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error)).sheet(
+      isPresented: $sharing
+    ) {
       if let sharedImage { JournalShareView(image: sharedImage) }
     }
+  }
+
+  private func share(_ story: Story) {
+    let poster = JournalStoryPoster(story: story, stats: stats, year: year).frame(width: 390)
+      .fixedSize(horizontal: false, vertical: true).environment(\.colorScheme, scheme)
+    let renderer = ImageRenderer(content: poster)
+    renderer.scale = 3
+    sharedImage = renderer.uiImage
+    sharing = sharedImage != nil
+    if !sharing { error = "Could not generate this story image. Please try again." }
   }
 }

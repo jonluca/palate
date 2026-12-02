@@ -1,9 +1,9 @@
-import Charts
 import SwiftUI
 import os
 
 struct JournalStatsView: View {
   @Environment(PalateStore.self) private var store
+  @Environment(PalateNavigation.self) private var navigation
   @State private var year = 0
   @State private var years: [Int] = []
   @State private var stats: JournalStats?
@@ -11,224 +11,257 @@ struct JournalStatsView: View {
   @State private var revision = -1
   @State private var restaurant: String?
   @State private var stories = false
+  @State private var expandedMap = false
   @State private var error: String?
   private var key: [Int] { [year, store.revision] }
 
   var body: some View {
-    List {
-      if !years.isEmpty {
-        Picker("Period", selection: $year) {
-          Text("All time").tag(0)
-          ForEach(years, id: \.self) { Text(String($0)).tag($0) }
-        }
-      }
-      if let stats, stats.count > 0 {
-        Section("Dining highlights") {
-          Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 16) {
-            GridRow {
-              metric("Visits", stats.count, "fork.knife", .orange)
-              metric("Restaurants", stats.restaurants.count, "building.2", .purple)
-            }
-            GridRow {
-              metric("Cities", stats.cities.count, "mappin.and.ellipse", .green)
-              let fourth = stats.fourthHighlight(year: year)
-              metric(fourth.label, fourth.value, fourth.icon, .pink)
-            }
-          }.padding(.vertical, 6)
-        }
-        awardSection(stats)
-        if !stats.months.isEmpty {
-          Section("Dining activity") {
-            JournalStatsGraphic {
-              Chart(stats.months.keys.sorted(), id: \.self) { date in
-                BarMark(
-                  x: .value("Month", date, unit: .month),
-                  y: .value("Visits", stats.months[date] ?? 0)
-                ).foregroundStyle(.orange.gradient)
-              }
-            }.frame(height: 170)
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack {
+            JournalStatsPanels.caption("Palate / Dining Archive", color: JournalStatsPanels.amber)
+            Rectangle().fill(.secondary.opacity(0.22)).frame(height: 1)
+            JournalStatsPanels.caption(year == 0 ? "All Time" : String(year))
           }
-        }
-        if !stats.restaurants.isEmpty {
-          let points = Array(
-            stats.restaurants.values.sorted {
-              $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count
-            })
-          Section("Dining map") {
-            JournalStatsGraphic {
-              JournalStatsMap(points: points) { restaurant = $0 }
-            }.frame(height: 175).clipShape(.rect(cornerRadius: 12))
-            NavigationLink("Expand map") {
-              ExpandedJournalStatsMap(points: points)
+          HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+              Text("Stats").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+              Text(
+                year == 0
+                  ? "A look back at your culinary adventures"
+                  : "Your \(String(year)) culinary journey"
+              ).font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if (stats?.count ?? 0) > 0 {
+              Button {
+                stories = true
+              } label: {
+                Label("Stories", systemImage: "rectangle.stack.badge.plus")
+              }.buttonStyle(.borderedProminent).tint(JournalStatsPanels.amber).controlSize(.small)
             }
           }
-        }
-        breakdown("Your dining world", values: JournalStats.ranking(stats.cities).prefix(10))
-        breakdown("Top countries", values: stats.topCountries)
-        breakdown("Favorite cuisines", values: JournalStats.ranking(stats.cuisines).prefix(5))
-        breakdown("When you dine", values: JournalStats.ranking(stats.meals)[...])
-        Section("Weekend vs weekday") {
-          LabeledContent("Weekend", value: "\(stats.weekends)")
-          LabeledContent("Weekday", value: "\(stats.count-stats.weekends)")
-        }
-        if stats.photos > 0 {
-          Section("Your food photography") {
-            LabeledContent("Photos", value: stats.photos.formatted())
-            LabeledContent(
-              "Average per visit",
-              value: (Double(stats.photos) / Double(stats.count)).formatted(
-                .number.precision(.fractionLength(1))))
-            LabeledContent(stats.mostPhotographed, value: "\(stats.maxPhotos) photos")
-          }
-        }
-        Section("Your dining style") {
-          let single = stats.restaurants.values.filter { $0.count == 1 }.count
-          LabeledContent("New restaurants", value: "\(single)")
-          LabeledContent(
-            "Returning visits",
-            value: "\(stats.restaurants.values.filter { $0.count>1 }.reduce(0){ $0+$1.count })")
-          LabeledContent(
-            "Explorer ratio",
-            value: (Double(stats.restaurants.count) / Double(stats.count)).formatted(
-              .percent.precision(.fractionLength(0))))
-        }
-        if !stats.months.isEmpty {
-          Section("Seasonal rhythm") {
-            ForEach(stats.seasonTotals) { season in
-              LabeledContent(
-                season.label,
-                value: "\(season.count) · "
-                  + (Double(season.count) / Double(stats.count)).formatted(
-                    .percent.precision(.fractionLength(0))))
-            }
-          }
-        }
-        facts(stats)
-        Section("Deep dive") { ForEach(stats.insights, id: \.self) { Text($0) } }
-        if year == 0 {
-          Section("Yearly highlights") {
-            ForEach(years, id: \.self) { year in
-              let places = stats.yearlyPlaces[year] ?? [:]
+        }.padding(.bottom, -4)
+        if !years.isEmpty {
+          if years.count <= 3 {
+            Picker("Archive period", selection: $year) { options }.pickerStyle(.segmented)
+          } else {
+            HStack {
+              Image(systemName: "calendar").foregroundStyle(JournalStatsPanels.amber)
               VStack(alignment: .leading) {
-                Text(String(year)).font(.headline)
-                Text("\(stats.yearlyCounts[year] ?? 0) visits · \(places.count) restaurants")
-                if let id = places.max(by: { $0.value < $1.value })?.key,
-                  let favorite = stats.restaurants[id]
-                {
-                  Text(favorite.name).foregroundStyle(.secondary)
-                }
+                JournalStatsPanels.caption("Archive period", color: JournalStatsPanels.amber)
+                Text("\(years.count) years available").font(.caption2).foregroundStyle(.secondary)
               }
-            }
+              Spacer()
+              Picker("Archive period", selection: $year) { options }.labelsHidden()
+            }.padding(.vertical, 8)
           }
         }
-      } else if stats != nil {
-        ContentUnavailableView(
-          "Your dining story starts here", systemImage: "chart.bar",
-          description: Text("Confirm restaurant visits to see your stats."))
-      } else {
-        ProgressView()
-      }
-    }
-    .coordinateSpace(name: "Stats viewport")
-    .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
-    .navigationTitle("Stats").navigationBarTitleDisplayMode(.large)
-    .toolbar {
-      if let stats, stats.count > 0 {
-        Button {
-          stories = true
-        } label: {
-          Label("Stories", systemImage: "rectangle.stack")
-        }
-      }
-    }
-    .sheet(isPresented: $stories) { if let stats { JournalStoriesView(stats: stats, year: year) } }
-    .onChange(of: stats == nil ? nil : year, initial: true) { _, period in
-      if let period, (stats?.count ?? 0) > 0 {
-        PalateReporting.event(
-          "wrapped_viewed",
-          fields: ["year": period == 0 ? Calendar.current.component(.year, from: .now) : period])
-      }
-    }
-    .task(id: key) { await load() }.refreshable {
-      cache = [:]
-      await load()
-    }.modifier(JournalErrorModifier(message: $error))
-  }
-
-  private func metric(_ name: String, _ value: Int, _ icon: String, _ color: Color) -> some View {
-    metric(name, value.formatted(), icon, color)
-  }
-  private func metric(_ name: String, _ value: String, _ icon: String, _ color: Color) -> some View
-  {
-    VStack(alignment: .leading, spacing: 4) {
-      Label(name, systemImage: icon).font(.caption).foregroundStyle(color)
-      Text(value).font(.title.bold().monospacedDigit())
-    }.frame(maxWidth: .infinity, alignment: .leading)
-  }
-
-  @ViewBuilder private func awardSection(_ s: JournalStats) -> some View {
-    if !s.awards.isEmpty || s.green > 0 {
-      Section("Michelin Index") {
-        LabeledContent("Accumulated stars", value: "\(s.stars)")
-        LabeledContent("Distinct stars", value: "\(s.accumulatedDistinctStars)")
-        LabeledContent("Starred restaurants", value: "\(s.starredRestaurants)")
-        ForEach(["3 Stars", "2 Stars", "1 Star", "Bib Gourmand", "Selected"], id: \.self) { award in
-          if let places = s.awards[award] {
-            DisclosureGroup("\(award) · \(places.values.reduce(0,+)) visits") {
-              ForEach(
-                places.keys.sorted {
-                  (s.restaurants[$0]?.name ?? "") < (s.restaurants[$1]?.name ?? "")
-                }, id: \.self
-              ) { id in
-                if let p = s.restaurants[id] {
-                  NavigationLink {
-                    JournalRestaurantView(id: id)
+        if let s = stats, s.count > 0 {
+          let panels = JournalStatsPanels(stats: s, year: year)
+          panels.michelin(interactive: true)
+          if s.green > 0 { panels.green }
+          panels.overview
+          if !s.months.isEmpty { panels.monthly }
+          if !s.restaurants.isEmpty {
+            JournalStatsPanels.panel("Dining Map", "map.fill", .mint) {
+              HStack {
+                Text(
+                  year == 0
+                    ? "Top visited restaurants across your confirmed visits"
+                    : "Top visited restaurants in \(String(year))"
+                ).font(.footnote).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(s.restaurants.count) pins").font(.caption2.bold()).padding(6).background(
+                  .mint.opacity(0.15), in: .capsule)
+              }
+              JournalStatsGraphic { JournalStatsMap(points: mapPoints(s)) { restaurant = $0 } }
+                .frame(height: 220).clipShape(.rect(cornerRadius: 16))
+                .overlay(alignment: .topTrailing) {
+                  Button {
+                    expandedMap = true
                   } label: {
-                    LabeledContent(p.name, value: "\(places[id] ?? 0)")
-                  }
+                    Label("Expand map", systemImage: "arrow.up.left.and.arrow.down.right")
+                      .labelStyle(.iconOnly)
+                  }.buttonStyle(.bordered).background(.regularMaterial, in: .capsule).padding(8)
                 }
-              }
             }
           }
+          if !s.cities.isEmpty { panels.locations }
+          if !s.cuisines.isEmpty { panels.cuisines }
+          if !s.meals.isEmpty { panels.diningTimes }
+          panels.weekdays
+          if s.photos > 0 { panels.photography }
+          if !s.months.isEmpty { panels.seasonal }
+          if year == 0 { yearly(s) }
+          diningStyle(s)
+          facts(s)
+        } else if stats != nil {
+          VStack(spacing: 18) {
+            Image(systemName: "fork.knife").font(.largeTitle).foregroundStyle(
+              JournalStatsPanels.amber
+            ).frame(width: 96, height: 96).background(.secondary.opacity(0.12), in: .circle)
+            Text("No Dining Data Yet").font(.title2.weight(.semibold))
+            Text("Start confirming restaurant visits to see your personalized dining stats!")
+              .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("Go to Restaurants") { navigation.tab = .restaurants }.buttonStyle(
+              .borderedProminent)
+          }.padding(.horizontal, 20).frame(maxWidth: .infinity).padding(.top, 14)
+        } else {
+          ProgressView("Loading your stats...").frame(maxWidth: .infinity)
         }
-        if s.green > 0 {
-          Label("\(s.green) Green Star visits", systemImage: "leaf.fill").foregroundStyle(.green)
+      }.padding(.horizontal, 16).padding(.vertical, 8).padding(.bottom, 22)
+    }.coordinateSpace(name: "Stats viewport")
+      .navigationTitle("Stats").toolbar(.hidden, for: .navigationBar)
+      .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
+      .fullScreenCover(isPresented: $expandedMap) {
+        if let stats { ExpandedJournalStatsMap(points: mapPoints(stats)) }
+      }
+      .fullScreenCover(isPresented: $stories) {
+        if let stats { JournalStoriesView(stats: stats, year: year) }
+      }
+      .sensoryFeedback(.selection, trigger: year)
+      .onChange(of: stats == nil ? nil : year, initial: true) { _, period in
+        if let period, (stats?.count ?? 0) > 0 {
+          PalateReporting.event(
+            "wrapped_viewed",
+            fields: ["year": period == 0 ? Calendar.current.component(.year, from: .now) : period])
         }
       }
-    }
-  }
-  @ViewBuilder private func breakdown(_ title: String, values: ArraySlice<JournalStats.Ranked>)
-    -> some View
-  {
-    if !values.isEmpty {
-      Section(title) { ForEach(values) { LabeledContent($0.label, value: $0.count.formatted()) } }
-    }
+      .task(id: key) { await load() }.refreshable {
+        cache = [:]
+        await load()
+      }.modifier(JournalErrorModifier(message: $error))
   }
 
-  private func facts(_ s: JournalStats) -> some View {
-    Section("Fun facts") {
-      if let start = s.start {
-        LabeledContent(
-          year > 0 ? "First visit this year" : "First visit",
-          value: start.formatted(date: .abbreviated, time: .omitted))
-        LabeledContent("Visits per month", value: s.averagePerMonth(year: year))
-      }
-      LabeledContent("Longest streak", value: "\(s.streak) days")
-      if let month = s.months.max(by: { $0.value < $1.value }) {
-        LabeledContent("Busiest month", value: month.key.formatted(.dateTime.month(.wide).year()))
-      }
-      if let hour = s.hours.max(by: { $0.value < $1.value })?.key,
-        let d = Calendar.current.date(from: .init(hour: hour))
-      {
-        LabeledContent("Peak dining hour", value: d.formatted(.dateTime.hour()))
-      }
-      if let day = s.days.max(by: { $0.value < $1.value })?.key, (1...7).contains(day) {
-        LabeledContent("Favorite day", value: Calendar.current.weekdaySymbols[day - 1])
-      }
-      if let favorite = s.restaurants.values.max(by: { $0.count < $1.count }), favorite.count > 1 {
-        LabeledContent("Favorite spot", value: favorite.name)
+  @ViewBuilder private var options: some View {
+    Text("All Time").tag(0)
+    ForEach(years, id: \.self) { Text(String($0)).tag($0) }
+  }
+  private func mapPoints(_ s: JournalStats) -> [JournalStats.Destination] {
+    s.restaurants.values.sorted {
+      $0.count == $1.count
+        ? ($0.name == $1.name ? $0.id < $1.id : $0.name < $1.name) : $0.count > $1.count
+    }
+  }
+  private func yearly(_ s: JournalStats) -> some View {
+    JournalStatsPanels.panel("Yearly Highlights", "calendar", .blue) {
+      ForEach(years, id: \.self) { year in
+        let places = s.yearlyPlaces[year] ?? [:]
+        let top = places.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+          .first
+        HStack {
+          VStack(alignment: .leading) {
+            Text(String(year)).font(.headline)
+            if let top, let name = s.restaurants[top.key]?.name {
+              Text("Top spot: \(name) · \(top.value) \(top.value == 1 ? "visit" : "visits")").font(
+                .caption
+              ).foregroundStyle(.secondary)
+            }
+          }
+          Spacer()
+          VStack(alignment: .trailing) {
+            Text((s.yearlyCounts[year] ?? 0).formatted()).foregroundStyle(JournalStatsPanels.amber)
+            Text("\(places.count) \(places.count == 1 ? "restaurant" : "restaurants")").font(
+              .caption
+            ).foregroundStyle(.secondary)
+          }
+        }
       }
     }
+  }
+  private func diningStyle(_ s: JournalStats) -> some View {
+    let ratio = Double(s.restaurants.count) / Double(max(1, s.count))
+    let percent = (ratio * 100).rounded()
+    let title =
+      percent >= 60 ? "Adventurous Explorer" : percent <= 40 ? "Loyal Regular" : "Balanced Foodie"
+    return JournalStatsPanels.panel("Your Dining Style", "scope", .purple) {
+      Label(
+        title,
+        systemImage: percent >= 60 ? "safari.fill" : percent <= 40 ? "heart.fill" : "scale.3d"
+      ).font(.headline).foregroundStyle(.purple)
+      Text(
+        percent >= 60
+          ? "You love discovering new restaurants!"
+          : percent <= 40
+            ? "You have your favorite spots and stick with them"
+            : "You enjoy both discovering new places and returning to favorites"
+      ).font(.subheadline).foregroundStyle(.secondary)
+      HStack {
+        Text("New Places")
+        Spacer()
+        Text("Return Visits")
+      }.font(.caption)
+      ProgressView(value: ratio).tint(.purple)
+      HStack {
+        Text("\(s.restaurants.values.filter{$0.count==1}.count) unique")
+        Spacer()
+        Text("\(s.restaurants.values.filter{$0.count>1}.reduce(0){$0+$1.count}) revisits")
+      }.font(.caption).foregroundStyle(.secondary)
+    }
+  }
+  private func facts(_ s: JournalStats) -> some View {
+    JournalStatsPanels.panel("Fun Facts", "sparkles", JournalStatsPanels.amber) {
+      if let hour = s.hours.sorted(by: {
+        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+      }).first, let date = Calendar.current.date(from: .init(hour: hour.key)) {
+        fact(
+          "Peak Dining Hour", date.formatted(.dateTime.hour()), "\(hour.value) visits at this time",
+          "clock.fill", .cyan)
+      }
+      if let month = s.months.sorted(by: {
+        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+      }).first {
+        fact(
+          "Busiest Month", month.key.formatted(.dateTime.month(.wide).year()),
+          "\(month.value) visits", "calendar", .pink)
+      }
+      if let day = s.days.sorted(by: {
+        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+      }).first, (1...7).contains(day.key) {
+        fact(
+          "Favorite Day", Calendar.current.weekdaySymbols[day.key - 1], "\(day.value) visits",
+          "sun.max.fill", .blue)
+      }
+      if let c = JournalStats.ranking(s.cuisines).first {
+        fact("Signature Cuisine", c.label, "\(c.count) visits", "fork.knife", .pink)
+      }
+      if let c = JournalStats.ranking(s.cities).first {
+        fact(
+          "Top Dining City", c.label.components(separatedBy: ", ").first ?? c.label,
+          "\(c.count) visits", "building.2.fill", .mint)
+      }
+      if let top = mapPoints(s).first, top.count > 1 {
+        fact("Your Favorite Spot", top.name, "\(top.count) visits", "heart.fill", .purple)
+      }
+      if s.streak > 1, let first = s.streakStart, let last = s.streakEnd {
+        fact(
+          "Longest Streak", "\(s.streak) days",
+          "\(first.formatted(date:.abbreviated,time:.omitted)) – \(last.formatted(date:.abbreviated,time:.omitted))",
+          "flame.fill", .green)
+      }
+      if let start = s.start {
+        fact(
+          year > 0 ? "First Visit This Year" : "Foodie Journey Started",
+          start.formatted(date: .long, time: .omitted),
+          "\(s.averagePerMonth(year:year)) visits per month", "calendar", JournalStatsPanels.amber)
+      }
+    }
+  }
+  private func fact(
+    _ name: String, _ value: String, _ detail: String, _ icon: String, _ tint: Color
+  ) -> some View {
+    HStack(spacing: 12) {
+      Image(systemName: icon).foregroundStyle(tint).frame(width: 36, height: 36).background(
+        tint.opacity(0.14), in: .circle)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(name).font(.caption).foregroundStyle(.secondary)
+        Text(value).font(.headline)
+        Text(detail).font(.caption).foregroundStyle(.secondary)
+      }
+      Spacer()
+    }.padding(.vertical, 3)
   }
   private func load() async {
     let (y, r) = (year, store.revision)
@@ -244,12 +277,19 @@ struct JournalStatsView: View {
       let state = store.signposter.beginInterval(
         "Dining statistics", id: store.signposter.makeSignpostID())
       defer { store.signposter.endInterval("Dining statistics", state) }
-      let result = try await store.database.read {
-        try JournalStats.load($0, year: y == 0 ? nil : y)
+      let needsAllTime = y != 0 && cache[0] == nil
+      let (result, allTime) = try await store.database.read { db in
+        let result = try JournalStats.load(db, year: y == 0 ? nil : y)
+        let allTime = needsAllTime ? try JournalStats.load(db, year: nil) : nil
+        return (result, allTime)
       }
       try Task.checkCancellation()
       guard y == year && r == store.revision else { return }
       if cache.count > 5 { cache = cache[0].map { [0: $0] } ?? [:] }
+      if let allTime {
+        cache[0] = allTime
+        years = allTime.yearlyCounts.keys.sorted(by: >)
+      }
       cache[y] = result
       stats = result
       if y == 0 { years = result.yearlyCounts.keys.sorted(by: >) }

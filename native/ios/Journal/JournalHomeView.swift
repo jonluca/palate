@@ -27,7 +27,7 @@ struct JournalHomeView: View {
   @State private var readGeneration = 0
   @State private var ahead = JournalPreviewWindow()
   @State private var ready = false
-  @State private var error: String?
+  @State private var guideUnavailable = false
   @State private var detail: String?
   @State private var showMap = false
   private var request: PageRequest {
@@ -44,152 +44,229 @@ struct JournalHomeView: View {
   }
 
   var body: some View {
-    List {
-      VStack(alignment: .leading, spacing: 14) {
-        HStack {
-          Text("Restaurant Visits").font(.largeTitle.bold()).layoutPriority(1)
-            .accessibilityAddTraits(.isHeader)
-          Spacer(minLength: 4)
+    VStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack(alignment: .top) {
+          Text("Restaurant Visits").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+          Spacer()
           Button {
             showMap = true
           } label: {
-            Image(systemName: "map").frame(width: 44, height: 44).background(
-              .quaternary, in: .rect(cornerRadius: 13))
-          }.buttonStyle(.plain).fixedSize().frame(width: 44).accessibilityLabel(
-            "Open restaurant map")
+            controlIcon("map", active: false, tint: PalateStyle.blue)
+          }
+          .accessibilityLabel("Open restaurant map")
         }
-        HStack(spacing: 7) {
+        PhotoRefreshIndicator()
+        HStack(spacing: 8) {
           HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search restaurants…", text: $query).textInputAutocapitalization(.never)
-              .autocorrectionDisabled().submitLabel(.search).focused($focused).onSubmit {
-                focused = false
-              }
+            Image(systemName: "magnifyingglass").foregroundStyle(PalateStyle.muted)
+            TextField("Search restaurants...", text: $query).accessibilityLabel(
+              "Search restaurants"
+            )
+            .textInputAutocapitalization(.never).autocorrectionDisabled().focused($focused)
+            .submitLabel(.search).onSubmit { focused = false }
             if !query.isEmpty {
               Button {
                 query = ""
               } label: {
                 Image(systemName: "xmark.circle.fill")
-              }.foregroundStyle(.secondary).accessibilityLabel("Clear restaurant search")
+              }
+              .foregroundStyle(PalateStyle.muted).accessibilityLabel("Clear restaurant search")
             }
-          }.padding(.horizontal, 12).frame(minHeight: 44).background(
-            Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 13))
+          }.font(.callout).padding(.horizontal, 12).frame(minHeight: 44)
+            .background(PalateStyle.surface.opacity(0.7), in: .rect(cornerRadius: 16))
           Button {
             focused = false
             filters.toggle()
           } label: {
-            Image(systemName: filters ? "chevron.up" : "chevron.down").foregroundStyle(
-              sort != "Recent" || stars != "All" ? Color.accentColor : Color.secondary
-            )
-            .frame(width: 44, height: 44).background(
-              Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 13))
-          }.accessibilityLabel("Restaurant filters")
+            controlIcon(
+              filters ? "chevron.up" : "chevron.down", active: filters || activeFilters,
+              tint: filters || activeFilters ? PalateStyle.blue : PalateStyle.muted)
+          }.accessibilityLabel("Sort and filter restaurants")
+        }
+        if activeFilters {
+          HStack {
+            Text(
+              [
+                stars == "All" ? nil : stars,
+                sort == "Recent" ? nil : sort.replacingOccurrences(of: "–", with: "-"),
+              ].compactMap { $0 }.joined(separator: " · ")
+            ).font(.footnote).foregroundStyle(PalateStyle.secondaryText)
+            Spacer()
+            Button("Reset") {
+              sort = "Recent"
+              stars = "All"
+            }.font(.subheadline.weight(.medium))
+              .foregroundStyle(PalateStyle.blue).frame(minHeight: 44).accessibilityLabel(
+                "Reset restaurant sort and filters")
+          }
         }
         if filters {
-          VStack(alignment: .leading) {
-            Picker("Sort by", selection: $sort) {
-              ForEach(["Recent", "Recently Confirmed", "A–Z", "Most Visits"], id: \.self) {
-                Text($0)
+          PalateFilterPills(
+            options: ["Recent", "Recently Confirmed", "A–Z", "Most Visits"], selection: $sort
+          ) {
+            $0 == "A–Z" ? "A-Z" : $0
+          }
+          PalateFilterPills(
+            options: ["All", "1 star", "2 stars", "3 stars", "Lost Stars", "Gained Stars"],
+            selection: $stars)
+        }
+        if failedPage == request || guideUnavailable {
+          VStack(alignment: .leading, spacing: 8) {
+            Text(
+              guideUnavailable
+                ? "Couldn't search the Michelin Guide." : "Couldn't load your saved restaurants.")
+            Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(
+              .bordered)
+          }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            .background(PalateStyle.surface.opacity(0.7), in: .rect(cornerRadius: 16))
+        } else if searching {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Searching the Michelin Guide…").font(.footnote).foregroundStyle(
+              PalateStyle.secondaryText)
+          }
+        }
+        if !visited.isEmpty {
+          heading("My Restaurants (\(visited.first?.matchCount ?? visited.count))").padding(.top, 4)
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 16)
+        .padding(.bottom, 12)
+        .buttonStyle(.plain)
+      ScrollViewReader { scroller in
+        List {
+          if !visited.isEmpty {
+            ForEach(JournalIndexedRows(values: visited)) { item in
+              card(item.value) { size in
+                ahead = JournalPreviewWindow(
+                  rows: visited, after: item.index, count: item.value.preview.count, size: size,
+                  preview: \.preview)
+              }
+              .onAppear { requestNextPage(near: item.index) }
+            }
+            if more {
+              if failedPage == request {
+                Button("Retry loading restaurants") {
+                  Task { await load(request, refresh: loaded == request) }
+                }.frame(maxWidth: .infinity)
+              } else {
+                ProgressView().frame(maxWidth: .infinity)
+                  .onAppear { requestNextPage(near: visited.count) }
               }
             }
-            Picker("Michelin stars", selection: $stars) {
-              ForEach(
-                ["All", "1 star", "2 stars", "3 stars", "Lost Stars", "Gained Stars"], id: \.self
-              ) { Text($0) }
-            }
-            if stars != "All" || sort != "Recent" {
-              Button("Reset filters") {
-                stars = "All"
-                sort = "Recent"
+          }
+          if !guide.isEmpty {
+            heading("All Restaurants (\(guide.count))").listRowInsets(
+              .init(top: 0, leading: 16, bottom: 8, trailing: 16)
+            ).listRowSeparator(.hidden).listRowBackground(Color.clear)
+            ForEach(guide) { place in card(place, guideResult: true) }
+          }
+          if ready && guide.isEmpty && visited.isEmpty && !searching && !guideUnavailable
+            && failedPage != request
+          {
+            VStack(spacing: filteringResults ? 12 : 20) {
+              if filteringResults {
+                Image(systemName: "magnifyingglass").font(.system(size: 40)).foregroundStyle(
+                  PalateStyle.muted)
+                Text(emptyResults).foregroundStyle(PalateStyle.secondaryText)
+                Button(
+                  stars == "All"
+                    ? "Clear search"
+                    : trimmedQuery.isEmpty ? "Clear filter" : "Clear search and filter"
+                ) {
+                  query = ""
+                  stars = "All"
+                }.buttonStyle(.bordered).controlSize(.large)
+              } else {
+                Image(systemName: "fork.knife").font(.system(size: 36)).foregroundStyle(.orange)
+                  .frame(width: 80, height: 80).background(PalateStyle.surface, in: .circle)
+                VStack(spacing: 8) {
+                  Text("No Restaurants Yet").font(.title2.weight(.semibold))
+                  Text(
+                    "Scan your camera roll to discover photos from restaurant visits, then confirm them to build your dining history."
+                  )
+                  .foregroundStyle(PalateStyle.secondaryText).frame(maxWidth: 320)
+                }
+                if let onReview {
+                  Button("Start Review", action: onReview).buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
               }
-            }
-          }.pickerStyle(.menu)
-        }
-      }
-      .padding(.top, 10).buttonStyle(.borderless).listRowInsets(
-        .init(top: 8, leading: 16, bottom: 4, trailing: 16)
-      )
-      .listRowSeparator(.hidden).listRowBackground(Color.clear)
-
-      if !visited.isEmpty {
-        heading("My restaurants (\(visited.first?.matchCount ?? visited.count))")
-        ForEach(JournalIndexedRows(values: visited)) { item in
-          card(item.value) { size in
-            ahead = JournalPreviewWindow(
-              rows: visited, after: item.index, count: item.value.preview.count, size: size,
-              preview: \.preview)
-          }
-          .onAppear { requestNextPage(near: item.index) }
-        }
-        if more {
-          if failedPage == request {
-            Button("Retry loading restaurants") {
-              Task { await load(request, refresh: loaded == request) }
-            }.frame(maxWidth: .infinity)
-          } else {
-            ProgressView().frame(maxWidth: .infinity)
-              .onAppear { requestNextPage(near: visited.count) }
+            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 32)
+              .listRowSeparator(.hidden).listRowBackground(Color.clear)
+          } else if !ready {
+            ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
           }
         }
-      }
-      if !guide.isEmpty {
-        heading("Michelin Guide (\(guide.count))")
-        ForEach(guide) { place in card(place) }
-      }
-      if ready && guide.isEmpty && visited.isEmpty {
-        if query.isEmpty && stars == "All" {
-          ContentUnavailableView(
-            "No restaurants yet", systemImage: "fork.knife",
-            description: Text("Confirm a visit or search the Michelin Guide to log a restaurant.")
-          )
-          .listRowSeparator(.hidden)
-          if let onReview {
-            Button("Review visits", action: onReview)
-          } else {
-            NavigationLink("Review visits") { JournalReviewView() }
+        .listStyle(.plain).scrollContentBackground(.hidden).environment(
+          \.defaultMinListRowHeight, 0
+        )
+        .refreshable { await load(request, refresh: true) }
+        .onChange(of: loaded?.filter) { before, after in
+          if before != nil, before != after, let first = visited.first ?? guide.first {
+            scroller.scrollTo(first.id, anchor: .top)
           }
-        } else {
-          ContentUnavailableView.search(text: query.isEmpty ? stars : query)
         }
-      } else if !ready {
-        ProgressView().frame(maxWidth: .infinity)
       }
     }
-    .listStyle(.plain).scrollContentBackground(.hidden).background(
-      Color(uiColor: .systemGroupedBackground)
-    )
-    .scrollDismissesKeyboard(.immediately)
+    .background(Color.black)
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: $showMap) { JournalMapView() }
     .navigationDestination(item: $detail) { id in JournalRestaurantView(id: id) }
     .modifier(
       PhotoPreheatWindow(assetIDs: ahead.ids, thumbnailSize: ahead.size, scope: "journal.home")
     )
-    .onChange(of: focused) { _, focused in if focused { filters = false } }
     .task(id: request) {
       let key = request
       if session.consumeInitialPage(), ready, key.filter == Filter(), key.revision == 0 {
         loaded = PageRequest(filter: key.filter, revision: 0)
       }
       await load(key)
-    }.refreshable { await load(request, refresh: true) }
-    .modifier(JournalErrorModifier(message: $error))
+    }
+    .onChange(of: focused) { _, active in if active { filters = false } }
   }
 
-  private func heading(_ title: String) -> some View {
-    Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-      .accessibilityAddTraits(.isHeader)
-      .listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(
-        .init(top: 10, leading: 20, bottom: 2, trailing: 16))
+  private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var filteringResults: Bool { !trimmedQuery.isEmpty || stars != "All" }
+  private var activeFilters: Bool { sort != "Recent" || stars != "All" }
+  private var searching: Bool {
+    !trimmedQuery.isEmpty && stars == "All" && loaded?.filter != request.filter
+      && failedPage != request
   }
-  private func card(_ place: JournalPlace, visible: ((CGSize) -> Void)? = nil) -> some View {
+  private var emptyResults: String {
+    if stars == "All" { return "No restaurants match \"\(trimmedQuery)\"." }
+    return trimmedQuery.isEmpty
+      ? "No saved restaurants match this filter."
+      : "No saved restaurants match \"\(trimmedQuery)\" with this filter."
+  }
+  private func controlIcon(_ name: String, active: Bool, tint: Color) -> some View {
+    Image(systemName: name).font(.system(size: name == "map" ? 18 : 16))
+      .foregroundStyle(tint).frame(width: 44, height: 44)
+      .background(
+        active ? PalateStyle.blue.opacity(0.15) : PalateStyle.surface.opacity(0.7),
+        in: .rect(cornerRadius: 16)
+      )
+      .overlay {
+        RoundedRectangle(cornerRadius: 16).strokeBorder(
+          active ? PalateStyle.blue.opacity(0.25) : PalateStyle.border)
+      }
+  }
+  private func heading(_ title: String) -> some View {
+    Text(title.uppercased()).font(.footnote.weight(.semibold)).tracking(0.4).foregroundStyle(
+      PalateStyle.muted
+    )
+    .accessibilityAddTraits(.isHeader).padding(.leading, 4)
+  }
+  private func card(
+    _ place: JournalPlace, guideResult: Bool = false, visible: ((CGSize) -> Void)? = nil
+  ) -> some View {
     Button {
       detail = place.id
     } label: {
-      JournalHomeCard(place: place, visible: visible)
-    }.buttonStyle(.plain).accessibilityAddTraits(.isLink)
-      .listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(
-        .init(top: 5, leading: 16, bottom: 8, trailing: 16))
+      JournalHomeCard(place: place, guideResult: guideResult, visible: visible)
+    }.buttonStyle(.plain).accessibilityAddTraits(.isLink).id(place.id)
+      .listRowBackground(Color.clear).listRowSeparator(.hidden)
+      .listRowInsets(.init(top: 0, leading: 16, bottom: 16, trailing: 16))
   }
   private func requestNextPage(near index: Int) {
     guard more, index >= visited.count - 8, request.count <= visited.count,
@@ -220,14 +297,18 @@ struct JournalHomeView: View {
       let state = store.signposter.beginInterval(
         "Restaurant page", id: store.signposter.makeSignpostID())
       defer { store.signposter.endInterval("Restaurant page", state) }
-      let (page, matches) = try await store.database.read { db in
+      let (page, matches, unavailable) = try await store.database.read { db in
         try Task.checkCancellation()
         let rows = try JournalRead.home(
           db, query: search, sort: order, stars: award, offset: offset, limit: key.count - offset)
         try Task.checkCancellation()
-        let matches =
-          !append && award == "All" ? try JournalRead.search(db, search, unvisited: true) : []
-        return (rows, matches)
+        if !append && award == "All" && !search.isEmpty {
+          do { return (rows, try JournalRead.search(db, search, unvisited: true), false) } catch {
+            try Task.checkCancellation()
+            return (rows, [], true)
+          }
+        }
+        return (rows, [], false)
       }
       try Task.checkCancellation()
       guard key == request, generation == readGeneration else { return }
@@ -236,13 +317,15 @@ struct JournalHomeView: View {
       } else {
         visited = page
         guide = matches
+        guideUnavailable = unavailable
       }
       loaded = key
       ready = true
     } catch {
       guard !Task.isCancelled, key == request, generation == readGeneration else { return }
       failedPage = key
-      self.error = error.localizedDescription
+      guideUnavailable = false
+      ready = true
     }
   }
 }

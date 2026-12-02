@@ -4,11 +4,16 @@ struct ExpandedJournalStatsMap: View {
   let points: [JournalStats.Destination]
   @State private var restaurant: String?
 
+  @Environment(\.dismiss) private var dismiss
   var body: some View {
-    JournalStatsMap(points: points) { restaurant = $0 }
-      .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
-      .navigationTitle("Dining map")
-      .navigationBarTitleDisplayMode(.inline)
+    NavigationStack {
+      JournalStatsMap(points: points) { restaurant = $0 }.ignoresSafeArea()
+        .overlay(alignment: .topTrailing) {
+          Button("Done") { dismiss() }.buttonStyle(.borderedProminent).padding()
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
+    }
   }
 }
 

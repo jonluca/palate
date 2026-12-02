@@ -31,7 +31,8 @@ struct JournalStatsPins: UIViewRepresentable {
         as? MKMarkerAnnotationView
       view?.clusteringIdentifier = "restaurants"
       view?.markerTintColor = pin.place.count > 2 ? .systemGreen : .systemOrange
-      view?.glyphImage = UIImage(systemName: "fork.knife")
+      view?.glyphImage = UIImage(
+        systemName: pin.place.count > 2 ? "fork.knife.circle.fill" : "fork.knife")
       return view
     }
     func mapView(_ map: MKMapView, didSelect view: MKAnnotationView) {

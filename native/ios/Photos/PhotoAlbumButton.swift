@@ -12,7 +12,7 @@ struct PhotoAlbumButton: View {
     Button {
       confirm = true
     } label: {
-      Label("Create Photo Album", systemImage: "rectangle.stack.badge.plus")
+      Label(working ? "Creating..." : "Create Album", systemImage: "rectangle.stack.badge.plus")
     }
     .disabled(working || assetIDs.isEmpty)
     .confirmationDialog("Create Album", isPresented: $confirm, titleVisibility: .visible) {

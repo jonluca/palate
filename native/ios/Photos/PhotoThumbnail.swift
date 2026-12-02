@@ -42,8 +42,6 @@ struct PhotoThumbnail: UIViewRepresentable {
 
 // Visible requests and preheating use the same pixel-size key.
 final class ThumbnailImageView: UIImageView {
-  private static let placeholderImage = UIImage(systemName: "photo")
-  private static let failureImage = UIImage(systemName: "photo.badge.exclamationmark")
   private var id = ""
   private var scale: CGFloat = 1
   private var fill = true
@@ -55,7 +53,7 @@ final class ThumbnailImageView: UIImageView {
     super.init(frame: .zero)
     clipsToBounds = true
     tintColor = .secondaryLabel
-    backgroundColor = UIColor.secondaryLabel.withAlphaComponent(0.055)
+    backgroundColor = .clear
     isAccessibilityElement = false
     placeholder()
     NotificationCenter.default.addObserver(
@@ -90,7 +88,7 @@ final class ThumbnailImageView: UIImageView {
     request?.cancel()
     request = nil
     key = nil
-    if image !== Self.placeholderImage { placeholder() }
+    if image != nil { placeholder() }
   }
 
   @objc private func invalidate() {
@@ -98,10 +96,10 @@ final class ThumbnailImageView: UIImageView {
     load()
   }
 
-  private func placeholder(failed: Bool = false) {
+  private func placeholder() {
     hasImage = false
     contentMode = .center
-    image = failed ? Self.failureImage : Self.placeholderImage
+    image = nil
   }
 
   private func load() {
@@ -120,7 +118,7 @@ final class ThumbnailImageView: UIImageView {
         contentMode = fill ? .scaleAspectFill : .scaleAspectFit
         image = result
       case .failure:
-        if !hasImage { placeholder(failed: true) }
+        if !hasImage { placeholder() }
       }
     }
   }

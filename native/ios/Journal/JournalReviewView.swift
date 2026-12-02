@@ -1,134 +1,286 @@
 import SwiftUI
 
+private struct ReviewNotice: Identifiable {
+  let id = UUID()
+  let text: String
+  let confirm: Bool?
+  let visit: JournalVisit?
+  let stamp: Int?
+}
+
 struct JournalReviewView: View {
   @Environment(PalateStore.self) private var store
+  @Environment(ReviewFeedback.self) private var feedback
+  @Environment(PhotoScanCoordinator.self) private var scanner
   @AppStorage("reviewFoodFilter") private var food = "on"
   @AppStorage("reviewRestaurantMatchesFilter") private var match = "on"
   @AppStorage("reviewFiltersCollapsed") private var collapsed = true
   @AppStorage("hideUndoBar") private var hideUndo = false
+  @State private var loadFailed = false
+  @State private var pageFailed = false
   @State private var manifest: JournalReviewManifest?
   @State private var visits: [JournalVisit] = []
   @State private var keys: [JournalReviewManifest.Entry] = []
   @State private var exact: [String: JournalPlace] = [:]
   @State private var ahead = JournalPreviewWindow()
   @State private var eligibleMaps = Set<String>()
+  @State private var videos = [String: Double]()
   private var exactCount: Int { exact.count }
   @State private var generation = -1
   @State private var approve = false
   @State private var pending = false
-  @State private var undo: JournalVisit?
+  @State private var rowActions = [String: Bool]()
   @State private var suggestions = [String: [JournalPlace]]()
   @State private var displayedRequest = [String]()
-  @State private var undoTimestamp: Int?
   @State private var error: String?
+  @State private var visitDetail: JournalReviewRoute?
+  @State private var restaurantDetail: String?
+  @State private var searchVisit: JournalVisit?
+  @State private var scrollTarget: String?
   private var request: [String] { [String(store.revision), food, match] }
 
+  private var placeholder: Bool {
+    displayedRequest.count == 3 && (displayedRequest[1] != food || displayedRequest[2] != match)
+  }
+  private var activeFilters: Int {
+    let values =
+      displayedRequest.count == 3 ? [displayedRequest[1], displayedRequest[2]] : [food, match]
+    return values.filter { $0 == "on" }.count
+  }
+  private var summary: String {
+    if manifest == nil {
+      return loadFailed ? "Your review queue could not be loaded" : "Loading visits…"
+    }
+    if manifest?.entries.isEmpty == true { return "No visits pending review" }
+    let count = max(0, keys.count - exactCount)
+    let manual = "\(count.formatted()) \(count == 1 ? "visit needs" : "visits need") manual review"
+    guard exactCount > 0 else { return manual }
+    return "\(exactCount.formatted()) exact \(exactCount == 1 ? "match" : "matches") shown first"
+      + (count > 0 ? ", " + manual : "")
+  }
+
   var body: some View {
-    List {
-      if let manifest {
-        Section {
-          if manifest.entries.isEmpty {
-            Text("No visits pending review").foregroundStyle(.secondary)
-          } else {
-            Text(
-              exactCount > 0
-                ? "\(exactCount) exact matches · \(keys.count-exactCount) manual reviews"
-                : "\(keys.count) visits need manual review"
-            )
-            .font(.subheadline).foregroundStyle(.secondary)
-            DisclosureGroup(
-              "Filters", isExpanded: Binding(get: { !collapsed }, set: { collapsed = !$0 })
-            ) {
-              Toggle(
-                "Food", isOn: Binding(get: { food == "on" }, set: { food = $0 ? "on" : "off" }))
-              Toggle(
-                "Restaurant match",
-                isOn: Binding(get: { match == "on" }, set: { match = $0 ? "on" : "off" }))
-            }
-          }
-          if exactCount > 1 {
-            Button("Approve all exact matches (\(exactCount))") { approve = true }.disabled(pending)
-          }
-        }
-      }
-      Section {
+    ScrollViewReader { proxy in
+      List {
+        header { proxy.scrollTo("review.header", anchor: .top) }
+          .id("review.header").listRowInsets(.init(top: 0, leading: 16, bottom: 12, trailing: 16))
+          .listRowSeparator(.hidden).listRowBackground(Color.clear)
         ForEach(JournalIndexedRows(values: visits)) { item in
           let visit = item.value
           JournalReviewCard(
             visit: visit, guide: suggestions[visit.id] ?? [], exact: exact[visit.id],
-            searchMaps: eligibleMaps.contains(visit.id), busy: pending,
+            videos: videos,
+            searchMaps: eligibleMaps.contains(visit.id),
+            loadingAction: rowActions[visit.id],
             visible: { size in
               ahead = JournalPreviewWindow(
                 rows: visits, after: item.index, count: visit.preview.count, size: size,
                 preview: \.preview)
-            }
-          ) { confirm, place in
-            update(visit, confirm: confirm, place: place)
-          }.modifier(JournalCardSurface())
+            }, openVisit: { visitDetail = JournalReviewRoute(visit.id) },
+            openPhoto: { visitDetail = JournalReviewRoute(visit.id, asset: $0) },
+            openRestaurant: { restaurantDetail = $0 },
+            find: { searchVisit = visit },
+            apply: { confirm, place in update(visit, confirm: confirm, place: place) }
+          ).id(visit.id)
+            .listRowInsets(.init(top: 0, leading: 16, bottom: 16, trailing: 16))
+            .listRowSeparator(.hidden).listRowBackground(Color.clear)
         }
-        if visits.count < keys.count {
-          ProgressView().task(id: visits.last?.id) { await load(append: true) }
-        } else if let manifest, visits.isEmpty {
-          if manifest.entries.isEmpty {
-            ContentUnavailableView(
-              "Review complete", systemImage: "checkmark.circle",
-              description: Text("No more visits to review right now."))
-            NavigationLink("Scan for new photos") { PhotoScanView() }
-          } else {
-            ContentUnavailableView(
-              "No visits match these filters", systemImage: "line.3.horizontal.decrease.circle")
-            Button("Clear filters") {
-              food = "off"
-              match = "off"
-            }
+        if pageFailed {
+          Button("Try again") { Task { await load(append: true) } }
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+        } else if visits.count < keys.count {
+          ProgressView().frame(maxWidth: .infinity)
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            .task(id: visits.last?.id) { await load(append: true) }
+        } else if visits.isEmpty {
+          empty.listRowInsets(.init(top: 0, leading: 16, bottom: 12, trailing: 16))
+            .listRowSeparator(.hidden).listRowBackground(Color.clear)
+        }
+      }.listStyle(.plain).scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 0)
+        .onChange(of: exactCount) { previous, current in
+          if previous > 0 && current == 0 {
+            withAnimation { proxy.scrollTo("review.header", anchor: .top) }
           }
-        } else if manifest == nil {
-          ProgressView()
         }
+        .onChange(of: scrollTarget) { _, id in
+          if let id {
+            withAnimation { proxy.scrollTo(id, anchor: .init(x: 0.5, y: 0.3)) }
+            scrollTarget = nil
+          }
+        }
+    }
+    .safeAreaInset(edge: .top, spacing: 0) { PhotoRefreshIndicator() }
+    .toolbar(.hidden, for: .navigationBar)
+    .navigationDestination(item: $visitDetail) {
+      JournalVisitView(id: $0.id, initialAssetID: $0.asset).toolbar(.hidden, for: .tabBar)
+    }
+    .navigationDestination(item: $restaurantDetail) {
+      JournalRestaurantView(id: $0).toolbar(.hidden, for: .tabBar)
+    }
+    .sheet(item: $searchVisit) { visit in
+      JournalPlacePicker(latitude: visit.latitude, longitude: visit.longitude) { place in
+        searchVisit = nil
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        update(visit, confirm: true, place: place)
       }
-      Section { NavigationLink("Review calendar events") { CalendarImportView() } }
     }
     .modifier(
       PhotoPreheatWindow(assetIDs: ahead.ids, thumbnailSize: ahead.size, scope: "journal.review")
     )
-    .navigationTitle("Review Visits").navigationBarTitleDisplayMode(.large)
-    .toolbar {
-      NavigationLink {
-        JournalQuickActionsView()
-      } label: {
-        Label("Quick actions", systemImage: "bolt")
-      }
-    }
-    .safeAreaInset(edge: .bottom) {
-      if let undo, !hideUndo {
-        HStack {
-          Text("Visit updated")
-          Spacer()
-          Button("Undo") { restore(undo) }
-        }.padding().background(.regularMaterial)
-      }
-    }
     .task(id: request) { await load(append: false) }
     .refreshable {
       generation = -1
       displayedRequest = []
       await load(append: false)
     }
-    .confirmationDialog(
-      "Approve all exact matches?", isPresented: $approve, titleVisibility: .visible
-    ) {
-      Button("Approve \(exactCount) visits") {
+    .alert("Approve All Exact Matches", isPresented: $approve) {
+      Button("Cancel", role: .cancel) {}
+      Button("Approve All") {
         let records = manifest?.exact ?? []
-        run(removing: Set(records.map(\.id))) {
+        run(
+          message:
+            "Confirmed \(records.count.formatted()) \(records.count == 1 ? "visit" : "visits").",
+          removing: Set(records.map(\.id))
+        ) {
           try JournalReviewManifest.approve($0, records: records)
         }
       }
+    } message: {
+      Text(
+        "This will confirm \(exactCount.formatted()) \(exactCount == 1 ? "visit" : "visits") where the calendar event name matches a Michelin restaurant."
+      )
     }
     .modifier(JournalErrorModifier(message: $error))
   }
 
+  private func header(scroll: @escaping () -> Void) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Review Visits").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+        Text(summary).font(.footnote).foregroundStyle(PalateStyle.secondaryText)
+      }
+      if exactCount > 1 {
+        Button {
+          approve = true
+        } label: {
+          Label(
+            "Approve All Exact Matches (\(exactCount.formatted()))",
+            systemImage: "checkmark.circle.fill"
+          )
+          .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+          .frame(maxWidth: .infinity, minHeight: 44).background(
+            Color.green, in: .rect(cornerRadius: 12))
+        }.buttonStyle(.plain).disabled(pending || !rowActions.isEmpty || placeholder)
+      }
+      if let manifest, manifest.entries.count > exactCount {
+        VStack(alignment: .leading, spacing: 0) {
+          Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.easeInOut(duration: 0.2)) { collapsed.toggle() }
+          } label: {
+            HStack {
+              Label(
+                activeFilters > 0 ? "Filters (\(activeFilters))" : "Filters",
+                systemImage: "line.3.horizontal.decrease")
+              Spacer()
+              Image(systemName: collapsed ? "chevron.down" : "chevron.up")
+            }.font(.footnote).foregroundStyle(PalateStyle.muted).frame(minHeight: 44).contentShape(
+              .rect)
+          }.buttonStyle(.plain).accessibilityLabel("Review filters").accessibilityValue(
+            collapsed ? "Collapsed" : "Expanded")
+          if !collapsed {
+            HStack(spacing: 8) {
+              chip(
+                "Food", on: displayedRequest.count == 3 ? displayedRequest[1] == "on" : food == "on"
+              ) {
+                scroll()
+                food = food == "on" ? "off" : "on"
+              }
+              chip(
+                "Restaurant Match",
+                on: displayedRequest.count == 3 ? displayedRequest[2] == "on" : match == "on"
+              ) {
+                scroll()
+                match = match == "on" ? "off" : "on"
+              }
+            }.padding(.bottom, 12).disabled(placeholder)
+          }
+        }.padding(.horizontal, 12).palateCard()
+      }
+      if placeholder && !loadFailed {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Updating filters…").font(.footnote).foregroundStyle(PalateStyle.secondaryText)
+        }
+      }
+    }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func chip(_ label: String, on: Bool, toggle: @escaping () -> Void) -> some View {
+    Button {
+      UISelectionFeedbackGenerator().selectionChanged()
+      toggle()
+    } label: {
+      Text(label).font(.footnote.weight(.semibold)).padding(.horizontal, 12).frame(minHeight: 44)
+        .foregroundStyle(on ? PalateStyle.blue : PalateStyle.secondaryText)
+        .background(on ? PalateStyle.blue.opacity(0.15) : PalateStyle.surface, in: .capsule)
+        .overlay {
+          Capsule().strokeBorder(on ? PalateStyle.blue.opacity(0.25) : PalateStyle.border)
+        }
+    }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+  }
+
+  @ViewBuilder private var empty: some View {
+    if loadFailed {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("Couldn’t load visits").font(.title3.weight(.semibold))
+        Text("Try again to load your review queue.").foregroundStyle(PalateStyle.secondaryText)
+        Button("Try again") { Task { await retry() } }.buttonStyle(.borderedProminent)
+      }
+    } else if manifest == nil || placeholder {
+      JournalVisitSkeletonCards()
+    } else if manifest?.entries.isEmpty == true {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(spacing: 12) {
+          Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            .frame(width: 40, height: 40).background(
+              .green.opacity(0.15), in: .rect(cornerRadius: 12))
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Review complete").font(.headline)
+            Text("No more visits to review right now.").font(.footnote).foregroundStyle(
+              PalateStyle.secondaryText)
+          }
+        }
+        NavigationLink {
+          PhotoScanView().toolbar(.hidden, for: .tabBar)
+        } label: {
+          Text("Scan for new photos").font(.headline).foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 48).background(
+              PalateStyle.blue, in: .rect(cornerRadius: 12))
+        }.buttonStyle(.plain).disabled(scanner.isWorking)
+      }.padding(20).palateCard()
+    } else {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("No visits match these filters").font(.title3.weight(.semibold))
+        Text("Clear the filters to see all visits waiting for review.").foregroundStyle(
+          PalateStyle.secondaryText)
+        if activeFilters > 0 {
+          Button("Clear filters") {
+            food = "off"
+            match = "off"
+          }.buttonStyle(.borderedProminent)
+        }
+      }
+    }
+  }
+
   private func update(_ v: JournalVisit, confirm: Bool, place: JournalPlace?) {
-    run(undoVisit: v, removing: [v.id], event: confirm ? "visit_confirmed" : "visit_rejected") {
+    guard !confirm || place != nil else { return }
+    run(
+      undoVisit: v, message: place.map { "Confirmed \($0.name)" } ?? "Visit skipped",
+      confirm: confirm, removing: [v.id], event: confirm ? "visit_confirmed" : "visit_rejected"
+    ) {
       db in
       if confirm, let place {
         try JournalWrite.confirm(db, visitID: v.id, date: v.start, place: place)
@@ -142,44 +294,44 @@ struct JournalReviewView: View {
       }
     }
   }
-  private func restore(_ v: JournalVisit) {
-    guard let stamp = undoTimestamp else { return }
-    run { db in
-      try db.execute(
-        "UPDATE visits SET status=?,restaurantId=?,awardAtVisit=?,updatedAt=? WHERE id=? AND updatedAt=?",
-        [
-          .text(v.status), v.restaurantID.map(SQLValue.text) ?? .null,
-          v.originalAward.map(SQLValue.text) ?? .null, JournalWrite.now, .text(v.id),
-          .integer(Int64(stamp)),
-        ])
-      guard try db.rows("SELECT changes() n").first?.int("n") == 1 else {
-        throw StorageError("This visit has changed since the review action.")
-      }
-    }
-  }
   private func run(
-    undoVisit: JournalVisit? = nil, removing: Set<String> = [], event: String? = nil,
+    undoVisit: JournalVisit? = nil, message: String = "", confirm: Bool? = nil,
+    removing: Set<String> = [], event: String? = nil,
     _ body: @escaping @Sendable (SQLiteConnection) throws -> Void
   ) {
     guard !pending else { return }
-    pending = true
+    if let id = undoVisit?.id, let confirm {
+      guard rowActions[id] == nil else { return }
+      rowActions[id] = confirm
+    } else {
+      guard rowActions.isEmpty else { return }
+      pending = true
+    }
     let previous = store.revision
     Task {
-      defer { pending = false }
+      defer {
+        if let id = undoVisit?.id { rowActions.removeValue(forKey: id) } else { pending = false }
+      }
       do {
-        undoTimestamp = try await store.database.write { db -> Int? in
+        let stamp = try await store.database.write { db -> Int? in
           try body(db)
           guard let undoVisit else { return nil }
           return try db.rows("SELECT updatedAt FROM visits WHERE id=?", [.text(undoVisit.id)])
             .first?.int("updatedAt")
         }
-        undo = undoVisit
+        if undoVisit == nil || !hideUndo {
+          feedback.notice = ReviewNotice(
+            text: message, confirm: confirm ?? true, visit: undoVisit, stamp: stamp)
+        }
         let canPatch =
           !removing.isEmpty && generation == previous && store.revision == previous
           && displayedRequest == request
         store.changed()
         if canPatch, let manifest {
           self.manifest = manifest.removing(removing)
+          for visit in visits where removing.contains(visit.id) {
+            for id in visit.preview { videos.removeValue(forKey: id) }
+          }
           visits.removeAll { removing.contains($0.id) }
           keys.removeAll { removing.contains($0.id) }
           for id in removing {
@@ -194,11 +346,18 @@ struct JournalReviewView: View {
       } catch { self.error = error.localizedDescription }
     }
   }
+  private func retry() async {
+    generation = -1
+    displayedRequest = []
+    await load(append: false)
+  }
+
   private func load(append: Bool) async {
     let (key, revision, wantFood, wantMatch) = (
       request, store.revision, food == "on", match == "on"
     )
     if !append && displayedRequest == key { return }
+    if append && displayedRequest != key { return }
     do {
       let list: JournalReviewManifest
       if let manifest, generation == revision {
@@ -211,20 +370,26 @@ struct JournalReviewView: View {
         ? keys
         : list.matching(food: wantFood, restaurant: wantMatch)
       let offset = append ? visits.count : 0
-      let ids = ordered.dropFirst(offset).prefix(64).map(\.id)
-      let (page, places) = try await store.database.read { db in
-        (
-          try JournalReviewManifest.hydrate(db, ids: ids),
-          try JournalReviewManifest.suggestions(db, ids: ids)
+      let restoreIndex =
+        !append ? feedback.restoredID.flatMap { id in ordered.firstIndex { $0.id == id } } : nil
+      let ids = ordered.dropFirst(offset).prefix(max(64, (restoreIndex ?? -1) + 1)).map(\.id)
+      let (page, places, media) = try await store.database.read { db in
+        let page = try JournalReviewManifest.hydrate(db, ids: ids)
+        return (
+          page, try JournalReviewManifest.suggestions(db, ids: ids),
+          try JournalReviewManifest.previewVideos(db, visits: page)
         )
       }
       try Task.checkCancellation()
       guard key == request, !append || visits.count == offset else { return }
+      loadFailed = false
+      pageFailed = false
       if !append {
         manifest = list
         keys = ordered
         visits = page
         suggestions = places
+        videos = media
         displayedRequest = key
         if generation != revision {
           exact = Dictionary(
@@ -236,8 +401,127 @@ struct JournalReviewView: View {
         eligibleMaps = Set(ordered.lazy.filter { $0.matchedRestaurant == nil }.prefix(8).map(\.id))
       } else {
         visits += page
+        videos.merge(media) { _, new in new }
         suggestions.merge(places) { _, new in new }
       }
-    } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+      if let restoredVisit = feedback.restoredID, !append {
+        feedback.restoredID = nil
+        if page.contains(where: { $0.id == restoredVisit }) { scrollTarget = restoredVisit }
+      }
+    } catch {
+      guard !Task.isCancelled, request == key else { return }
+      if append { pageFailed = true } else { loadFailed = true }
+    }
+  }
+}
+
+@MainActor @Observable private final class ReviewFeedback {
+  var notice: ReviewNotice?
+  var restoredID: String?
+}
+
+/// The scene owns the action so switching tabs or pushing a detail preserves the five-second undo.
+struct JournalReviewFeedbackOverlay: ViewModifier {
+  @Environment(PalateStore.self) private var store
+  @State private var feedback = ReviewFeedback()
+  @State private var error: String?
+  @AppStorage("hideUndoBar") private var hidden = false
+
+  func body(content: Content) -> some View {
+    content.environment(feedback)
+      .overlay(alignment: .bottom) {
+        if let notice = feedback.notice {
+          ReviewNoticeBanner(notice: notice, dismiss: { feedback.notice = nil }) {
+            restore(notice)
+          }.padding(.bottom, 54).id(notice.id)
+        }
+      }
+      .task(id: feedback.notice?.id) {
+        guard feedback.notice != nil else { return }
+        do {
+          try await Task.sleep(for: .seconds(5))
+          feedback.notice = nil
+        } catch {}
+      }
+      .onChange(of: hidden) { _, value in
+        if value && feedback.notice?.visit != nil { feedback.notice = nil }
+      }
+      .modifier(JournalErrorModifier(message: $error))
+  }
+
+  private func restore(_ notice: ReviewNotice) {
+    guard feedback.notice?.id == notice.id, let visit = notice.visit, let stamp = notice.stamp
+    else { return }
+    feedback.notice = nil
+    Task {
+      do {
+        try await store.database.write { db in
+          try db.execute(
+            "UPDATE visits SET status=?,restaurantId=?,awardAtVisit=?,updatedAt=? WHERE id=? AND updatedAt=?",
+            [
+              .text(visit.status), visit.restaurantID.map(SQLValue.text) ?? .null,
+              visit.originalAward.map(SQLValue.text) ?? .null, JournalWrite.now, .text(visit.id),
+              .integer(Int64(stamp)),
+            ])
+          guard try db.rows("SELECT changes() n").first?.int("n") == 1 else {
+            throw StorageError("This visit has changed since the review action.")
+          }
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        feedback.restoredID = visit.id
+        store.changed()
+      } catch { self.error = error.localizedDescription }
+    }
+  }
+}
+
+private struct ReviewNoticeBanner: View {
+  let notice: ReviewNotice
+  let dismiss: () -> Void
+  let undo: () -> Void
+  @State private var progress: CGFloat = 1
+  var body: some View {
+    VStack(spacing: 0) {
+      GeometryReader { bounds in
+        Rectangle().fill(PalateStyle.blue.opacity(0.4)).frame(width: bounds.size.width * progress)
+      }
+      .frame(height: 3)
+      HStack(spacing: 10) {
+        let confirm = notice.confirm == true
+        Image(systemName: confirm ? "checkmark.circle.fill" : "xmark.circle.fill")
+          .foregroundStyle(confirm ? Color.green : .red)
+        Text(notice.text).font(.subheadline).lineLimit(2)
+        Spacer(minLength: 0)
+        if notice.visit != nil {
+          Button("Undo", action: undo).font(.subheadline.bold()).buttonStyle(.borderedProminent)
+            .tint(PalateStyle.blue)
+        }
+      }.padding(.horizontal, 16).padding(.vertical, 10)
+    }.palateCard().shadow(radius: 8).padding(12).id(notice.id)
+      .accessibilityAction(named: "Dismiss", dismiss)
+      .gesture(
+        DragGesture(minimumDistance: 12).onEnded { if $0.translation.height > 28 { dismiss() } }
+      )
+      .onChange(of: notice.id, initial: true) { _, _ in
+        progress = 1
+        withAnimation(.linear(duration: 5)) { progress = 0 }
+      }
+  }
+}
+
+struct JournalVisitSkeletonCards: View {
+  var body: some View {
+    VStack(spacing: 16) {
+      ForEach(0..<3, id: \.self) { _ in
+        VStack(alignment: .leading, spacing: 12) {
+          Rectangle().fill(PalateStyle.surface).frame(height: 145)
+          VStack(alignment: .leading, spacing: 10) {
+            Text("Restaurant visit").font(.headline)
+            Text("Photos and nearby restaurants")
+          }
+          .redacted(reason: .placeholder).padding([.horizontal, .bottom], 16)
+        }.palateCard()
+      }
+    }.accessibilityElement(children: .ignore).accessibilityLabel("Loading visits")
   }
 }

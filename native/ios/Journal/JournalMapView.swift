@@ -24,17 +24,18 @@ struct JournalMapView: View {
   @Environment(PalateStore.self) private var store
   @State private var camera = MapCameraPosition.region(
     MKCoordinateRegion(
-      center: .init(latitude: 20, longitude: 0), span: .init(latitudeDelta: 78, longitudeDelta: 100)
+      center: .init(latitude: 20, longitude: 0),
+      span: .init(latitudeDelta: 360 / pow(2, 2.5), longitudeDelta: 360 / pow(2, 2.5))
     ))
+  @State private var lastRegion: MKCoordinateRegion?
   @State private var bounds: Bounds?
   @State private var selected: String?
-  @State private var pin: JournalPlace?
+  @State private var destination: String?
   @State private var results: [JournalPlace] = []
-  @State private var total = 0
   @State private var status = "Visited"
   @State private var award = "All Awards"
   @State private var filters = false
-  @State private var list = false
+  @State private var mode = "Map"
   @State private var positioned = false
   @State private var error: String?
   private var request: Request {
@@ -42,80 +43,83 @@ struct JournalMapView: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      HStack {
-        Picker("View", selection: $list) {
-          Text("Map").tag(false)
-          Text("List").tag(true)
-        }.pickerStyle(.segmented)
-        Button {
-          filters.toggle()
-        } label: {
-          Label("Filters", systemImage: "line.3.horizontal.decrease.circle").labelStyle(.iconOnly)
+    VStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          PalateFilterPills(options: ["Map", "List"], selection: $mode)
+          Button(filters ? "Hide" : "Filters") { filters.toggle() }
+            .font(.caption.weight(.semibold)).padding(.horizontal, 12).frame(height: 32)
+            .background(PalateStyle.surface.opacity(0.7), in: .capsule)
+            .overlay { Capsule().strokeBorder(PalateStyle.border) }
         }
-      }.padding(.horizontal).padding(.bottom, 6)
-      if filters {
-        Picker("Visit status", selection: $status) {
-          ForEach(["Visited", "Not Visited", "All"], id: \.self) { Text($0) }
-        }.pickerStyle(.segmented).padding(.horizontal)
-        Picker("Michelin awards", selection: $award) {
-          ForEach(
-            ["All Awards", "1 Star", "2 Stars", "3 Stars", "Bib", "Selected", "Green"], id: \.self
-          ) { Text($0) }
-        }
-      }
-      if list {
-        List(results) { p in
-          NavigationLink {
-            JournalRestaurantView(id: p.id)
-          } label: {
-            JournalPlaceRow(place: p)
+        if filters {
+          Divider()
+          Text("VISITED").font(.caption.weight(.semibold)).foregroundStyle(PalateStyle.muted)
+          PalateFilterPills(options: ["Visited", "Not Visited", "All"], selection: $status)
+          Text("AWARDS").font(.caption.weight(.semibold)).foregroundStyle(PalateStyle.muted)
+          PalateFilterPills(
+            options: ["All Awards", "1 Star", "2 Stars", "3 Stars", "Bib", "Selected", "Green"],
+            selection: $award
+          ) {
+            ["1 Star": "⭐", "2 Stars": "⭐⭐", "3 Stars": "⭐⭐⭐"][$0] ?? $0
           }
         }
-        .overlay {
-          if results.isEmpty {
-            ContentUnavailableView("No restaurants in view", systemImage: "map")
-          }
+      }.padding(.horizontal, 12).padding(.vertical, 8)
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(PalateStyle.border) }.padding(
+          .horizontal, 12)
+      if mode == "List" {
+        ScrollView {
+          LazyVStack(spacing: 12) {
+            if results.isEmpty {
+              Text("Move the map or change filters to see restaurants here.").font(.subheadline)
+                .foregroundStyle(PalateStyle.muted).padding(.top, 24)
+            }
+            ForEach(results) { place in
+              Button {
+                destination = place.id
+              } label: {
+                JournalHomeCard(place: place, guideResult: true)
+              }
+            }
+          }.padding(12)
         }
       } else {
         Map(position: $camera, selection: $selected) {
-          ForEach(results) { p in
+          ForEach(results) { place in
+            let visited = place.visitCount > 0
+            let color: Color = visited ? .green : .orange
+            MapCircle(center: place.coordinate, radius: 35).foregroundStyle(color.opacity(0.15))
+              .stroke(color.opacity(0.65), lineWidth: 1)
             Marker(
-              p.name, systemImage: p.visitCount > 0 ? "fork.knife" : "star.fill",
-              coordinate: p.coordinate
-            ).tint(p.visitCount > 0 ? .blue : .orange).tag(p.id)
+              place.name, systemImage: visited ? "checkmark.circle.fill" : "fork.knife.circle.fill",
+              coordinate: place.coordinate
+            )
+            .tint(color).tag(place.id)
           }
-        }
-        .mapControls {
+        }.mapControls {
           MapCompass()
           MapScaleView()
         }
-        .onMapCameraChange(frequency: .onEnd) { change in bounds = Bounds(change.region) }
-        .onChange(of: selected) { _, id in pin = results.first { $0.id == id } }
-        .safeAreaInset(edge: .bottom) {
-          if let pin {
-            NavigationLink {
-              JournalRestaurantView(id: pin.id)
-            } label: {
-              HStack {
-                JournalPlaceRow(place: pin)
-                Spacer()
-                Image(systemName: "chevron.right")
-              }.padding().background(.regularMaterial, in: .rect(cornerRadius: 14))
-            }.buttonStyle(.plain).padding(.horizontal)
+        .onMapCameraChange(frequency: .onEnd) { change in
+          lastRegion = change.region
+          bounds = Bounds(change.region)
+        }
+        .onChange(of: selected) { _, id in
+          if let id {
+            destination = id
+            selected = nil
           }
         }
       }
-      Text(
-        total > results.count
-          ? "\(results.count) of \(total) restaurants in view" : "\(total) restaurants in view"
-      ).font(.caption).foregroundStyle(.secondary).padding(5)
-    }
-    .navigationTitle("Restaurant map").navigationBarTitleDisplayMode(.inline).toolbar(
-      .visible, for: .navigationBar
-    )
-    .task { await position() }.task(id: request) { await load() }.modifier(
-      JournalErrorModifier(message: $error))
+    }.buttonStyle(.plain)
+      .onChange(of: mode) { _, value in
+        if value == "Map", let lastRegion { camera = .region(lastRegion) }
+      }
+      .navigationDestination(item: $destination) { JournalRestaurantView(id: $0) }
+      .navigationTitle("Michelin Map").navigationBarTitleDisplayMode(.inline)
+      .toolbar(.visible, for: .navigationBar).toolbar(.hidden, for: .tabBar)
+      .task { await position() }.task(id: request) { await load() }.modifier(
+        JournalErrorModifier(message: $error))
   }
   private func position() async {
     guard !positioned else { return }
@@ -128,7 +132,9 @@ struct JournalMapView: View {
       }
       if let p {
         camera = .region(
-          .init(center: p.coordinate, latitudinalMeters: 90_000, longitudinalMeters: 90_000))
+          .init(
+            center: p.coordinate,
+            span: .init(latitudeDelta: 360.0 / 256.0, longitudeDelta: 360.0 / 256.0)))
       }
     } catch { self.error = error.localizedDescription }
   }
@@ -136,7 +142,7 @@ struct JournalMapView: View {
     let key = request
     guard let b = key.bounds else { return }
     do {
-      let (points, count) = try await store.database.read { db in
+      let (points, _) = try await store.database.read { db in
         try JournalMapQuery.results(
           db, south: b.south, north: b.north, west: b.west, east: b.east, latitude: b.latitude,
           longitude: b.longitude, status: key.status, award: key.award)
@@ -144,8 +150,6 @@ struct JournalMapView: View {
       try Task.checkCancellation()
       guard key == request else { return }
       results = points
-      total = count
-      if let selected { pin = points.first { $0.id == selected } }
     } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
   }
 }

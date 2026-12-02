@@ -7,21 +7,53 @@ struct JournalMergeView: View {
   @State private var choices: [JournalVisit] = []
   @State private var selected: JournalVisit?
   @State private var busy = false
+  @State private var loading = true
   @State private var error: String?
   var body: some View {
     NavigationStack {
       List {
-        if choices.isEmpty { Text("No other visits available").foregroundStyle(.secondary) }
+        Text(
+          "Select a visit to merge into this one. All photos from the selected visit will be moved here."
+        ).font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.blue.opacity(0.10))
+        if loading {
+          ProgressView("Loading visits...")
+        } else if choices.isEmpty {
+          ContentUnavailableView("No other visits found to merge with.", systemImage: "photo.stack")
+        }
         ForEach(choices) { v in
           Button {
             selected = v
           } label: {
-            JournalVisitRow(visit: v)
+            HStack(spacing: 12) {
+              if let asset = v.preview.first {
+                PhotoThumbnail(assetID: asset).frame(width: 64, height: 64).clipShape(
+                  .rect(cornerRadius: 8))
+              }
+              VStack(alignment: .leading, spacing: 4) {
+                Text(v.name ?? v.suggestion ?? "Unknown Location").font(
+                  .subheadline.weight(.medium))
+                Text(v.start.formatted(date: .abbreviated, time: .omitted)).font(.caption)
+                  .foregroundStyle(.secondary)
+                HStack {
+                  Label("\(v.photoCount) photos", systemImage: "photo")
+                  Text(v.status.capitalized).foregroundStyle(
+                    v.status == "confirmed" ? .green : v.status == "pending" ? .orange : .red)
+                  if v.food { Text("🍽️") }
+                }.font(.caption2)
+              }
+              Spacer()
+              Image(systemName: "arrow.right.circle").foregroundStyle(.blue)
+            }
           }.buttonStyle(.plain)
         }
-      }.disabled(busy).navigationTitle("Merge visits").navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+      }.disabled(busy).navigationTitle("Merge Visits").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("Close") { dismiss() }.disabled(busy)
+          }
+        }
         .task(id: store.revision) {
+          defer { loading = false }
           do {
             let (id, ms) = (visit.id, visit.timestamp)
             choices = try await store.database.read { db in
@@ -34,11 +66,12 @@ struct JournalMergeView: View {
         }
     }
     .confirmationDialog(
-      "Merge into this visit?",
+      "Merge Visits",
       isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
       titleVisibility: .visible, presenting: selected
     ) { v in
-      Button("Merge visits", role: .destructive) {
+      Button("Merge", role: .destructive) {
+        guard !busy else { return }
         let target = visit.id
         busy = true
         Task {
@@ -54,9 +87,11 @@ struct JournalMergeView: View {
       }
     } message: { v in
       Text(
-        "Photos from \(v.title) on \(v.start.formatted(date:.abbreviated,time:.shortened)) will move to this visit."
+        "Merge “\(v.name ?? v.suggestion ?? "Unknown")” (\(v.photoCount) photos) into this visit?"
       )
     }
+    .interactiveDismissDisabled(busy)
+    .presentationDetents([.fraction(0.8), .large]).presentationDragIndicator(.visible)
     .modifier(JournalErrorModifier(message: $error))
   }
 }

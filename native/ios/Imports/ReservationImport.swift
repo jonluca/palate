@@ -50,31 +50,37 @@ enum ReservationImport {
   }
 
   static func excluded(_ booking: ProviderBooking, db: SQLiteConnection) throws -> Bool {
+    try exclusion(booking, db: db) != nil
+  }
+
+  enum Exclusion { case confirmed, dismissed }
+
+  static func exclusion(_ booking: ProviderBooking, db: SQLiteConnection) throws -> Exclusion? {
     let id = SQLValue.text(booking.sourceEventId)
-    if try !db.rows(
+    if let action = try db.rows(
       """
-      SELECT 1 FROM reservation_import_sources WHERE sourceEventId=?1
-      UNION ALL SELECT 1 FROM dismissed_reservation_import_sources WHERE sourceEventId=?1
-      UNION ALL SELECT 1 FROM visits WHERE calendarEventId=?1 AND status='confirmed'
-      UNION ALL SELECT 1 FROM reservation_import_review_exclusions WHERE fingerprint=?2 LIMIT 1
+      SELECT 'approved' action FROM reservation_import_sources WHERE sourceEventId=?1
+      UNION ALL SELECT 'dismissed' FROM dismissed_reservation_import_sources WHERE sourceEventId=?1
+      UNION ALL SELECT 'approved' FROM visits WHERE calendarEventId=?1 AND status='confirmed'
+      UNION ALL SELECT action FROM reservation_import_review_exclusions WHERE fingerprint=?2 LIMIT 1
       """, [id, .text(booking.fingerprint)]
-    ).isEmpty {
-      return true
+    ).first?.string("action") {
+      return action == "dismissed" ? .dismissed : .confirmed
     }
     if booking.sourceName == ReservationProvider.resy.source {
       // Older readers received Resy's internal venue and reservation IDs. Its rendered
       // account cards preserve the restaurant name and the exact venue-local booking time.
       let previous = try db.rows(
         """
-        SELECT restaurantName FROM reservation_import_review_exclusions
+        SELECT restaurantName,action FROM reservation_import_review_exclusions
         WHERE source='resy' AND visitDate BETWEEN date(?1/1000.0,'unixepoch','-2 days')
         AND date(?1/1000.0,'unixepoch','+2 days') AND json_valid(fingerprint)
         AND json_extract(fingerprint,'$[2]')=?1
         """, [.real(booking.startTime)])
-      if previous.contains(where: {
+      if let row = previous.first(where: {
         nameMatches(booking.restaurantName, $0.string("restaurantName"))
       }) {
-        return true
+        return row.string("action") == "dismissed" ? .dismissed : .confirmed
       }
     }
     let rows = try db.rows(
@@ -91,7 +97,7 @@ enum ReservationImport {
         || ["name", "suggested", "title"].contains {
           nameMatches(booking.restaurantName, row.string($0))
         }
-    }
+    } ? .confirmed : nil
   }
 
   static func bestOverlap(_ b: ProviderBooking, db: SQLiteConnection, confirmedOnly: Bool = false)

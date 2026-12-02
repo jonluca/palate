@@ -8,29 +8,119 @@ struct JournalAddVisitView: View {
   @State private var notes = ""
   @State private var saving = false
   @State private var error: String?
+  @State private var other = false
+  @State private var input = ""
+  private let days = [0, 1, 2, 7]
+  private let labels = ["Today", "Yesterday", "2 days ago", "Last week"]
+  private var displayDate: String {
+    if Calendar.current.isDateInToday(date) { return "Today" }
+    if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
+    let format = Date.FormatStyle().weekday(.abbreviated).month(.abbreviated).day()
+    return date.formatted(
+      Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) ? format : format.year())
+  }
   var body: some View {
-    NavigationStack {
-      Form {
-        Section("Restaurant") { Label(place.name, systemImage: "fork.knife") }
-        Section("Visit date") {
-          Menu("Quick dates") {
-            ForEach([0, 1, 2, 7], id: \.self) { days in
-              Button([0: "Today", 1: "Yesterday", 2: "2 days ago", 7: "Last week"][days] ?? "") {
-                date = Calendar.current.date(byAdding: .day, value: -days, to: .now) ?? .now
+    VStack(spacing: 0) {
+      ZStack {
+        Text("Add Visit").font(.subheadline.weight(.semibold))
+        HStack {
+          Button("Cancel") { dismiss() }.foregroundStyle(PalateStyle.blue)
+          Spacer()
+        }
+      }.padding(16)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+          section("Restaurant") {
+            HStack(spacing: 12) {
+              symbol("fork.knife", .blue)
+              Text(place.name).fontWeight(.medium)
+              Spacer()
+            }.padding(16).background(PalateStyle.surface, in: .rect(cornerRadius: 12))
+          }
+          section("When did you visit?") {
+            PalateWrapLayout {
+              ForEach(days.indices, id: \.self) { index in
+                let option =
+                  Calendar.current.date(byAdding: .day, value: -days[index], to: Date()) ?? .now
+                chip(
+                  labels[index],
+                  selected: !other && Calendar.current.isDate(option, inSameDayAs: date)
+                ) {
+                  other = false
+                  date = option
+                }
+              }
+              chip("Other...", selected: other) { other = true }
+            }
+            if other {
+              Text("Enter date (YYYY-MM-DD)").font(.footnote).foregroundStyle(
+                PalateStyle.secondaryText)
+              TextField("2024-01-15", text: $input).keyboardType(.numbersAndPunctuation)
+                .padding(12).background(PalateStyle.surface, in: .rect(cornerRadius: 8))
+                .onChange(of: input) { _, value in if let day = parse(value) { date = day } }
+            }
+            HStack(spacing: 12) {
+              symbol("calendar", .green)
+              VStack(alignment: .leading) {
+                Text("Visit date").font(.footnote).foregroundStyle(PalateStyle.muted)
+                Text(displayDate).foregroundStyle(.green).fontWeight(.medium)
+              }
+              Spacer()
+            }.padding(16).background(.green.opacity(0.10), in: .rect(cornerRadius: 12))
+          }
+          section("Notes (optional)") {
+            TextField("What did you have? How was it?", text: $notes, axis: .vertical).lineLimit(
+              3...8
+            )
+            .padding(12).frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+            .background(PalateStyle.surface, in: .rect(cornerRadius: 8))
+          }
+          Button(action: save) {
+            Group {
+              if saving {
+                ProgressView().tint(.white)
+              } else {
+                Text("Add Visit").fontWeight(.semibold)
               }
             }
-          }
-          DatePicker("Visited on", selection: $date, in: ...Date())
-        }
-        Section("Notes") {
-          TextField("Visit notes", text: $notes, axis: .vertical).lineLimit(3...8)
-        }
-      }.navigationTitle("Add visit").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-          ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(saving) }
-        }
-    }.modifier(JournalErrorModifier(message: $error))
+            .frame(maxWidth: .infinity, minHeight: 50).background(
+              PalateStyle.blue, in: .rect(cornerRadius: 14))
+          }.disabled(saving || (other && parse(input) == nil)).padding(.top, 8)
+        }.padding(16)
+      }.scrollDismissesKeyboard(.interactively)
+    }.buttonStyle(.plain).background(Color.black).modifier(JournalErrorModifier(message: $error))
+  }
+  private func parse(_ input: String) -> Date? {
+    for format in ["yyyy-MM-dd", "MM/dd/yyyy"] {
+      let f = DateFormatter()
+      f.locale = Locale(identifier: "en_US_POSIX")
+      f.dateFormat = format
+      f.isLenient = false
+      if let d = f.date(from: input), f.string(from: d) == input, d <= Date() { return d }
+    }
+    return nil
+  }
+  private func section<Content: View>(_ label: String, @ViewBuilder _ items: () -> Content)
+    -> some View
+  {
+    VStack(alignment: .leading, spacing: 10) {
+      Text(label.uppercased()).font(.footnote.weight(.semibold)).tracking(0.5).foregroundStyle(
+        PalateStyle.muted)
+      items()
+    }
+  }
+  private func symbol(_ icon: String, _ color: Color) -> some View {
+    Image(systemName: icon).foregroundStyle(color).frame(width: 40, height: 40).background(
+      color.opacity(0.2), in: .circle)
+  }
+  private func chip(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(label).font(.subheadline.weight(selected ? .semibold : .regular)).padding(
+        .horizontal, 16
+      ).padding(.vertical, 10).background(
+        selected ? PalateStyle.blue : PalateStyle.surface, in: .capsule)
+    }.accessibilityAddTraits(selected ? .isSelected : [])
   }
   private func save() {
     guard !saving else { return }

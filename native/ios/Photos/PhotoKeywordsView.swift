@@ -12,96 +12,204 @@ struct PhotoKeywordsView: View {
   @Environment(PhotoScanCoordinator.self) private var scan
   @State private var keywords: [Keyword] = []
   @State private var newKeyword = ""
-  @State private var search = ""
+  @State private var expanded = false
+  @State private var confirmReclassify = false
+  @State private var removing: Keyword?
+  @State private var labeled = 0
+  @State private var classified: Int?
   @State private var working = false
   @State private var notice: String?
   @State private var confirmReset = false
 
   var body: some View {
-    List {
-      Section("Add a keyword") {
-        HStack {
-          TextField("Food label", text: $newKeyword).textInputAutocapitalization(.never)
-            .autocorrectionDisabled().onSubmit(add)
-          Button("Add", action: add).disabled(
-            newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    SettingsUI.Card {
+      Button {
+        expanded.toggle()
+      } label: {
+        let enabled = keywords.filter(\.enabled).count
+        let custom = keywords.filter { !$0.builtIn }.count
+        SettingsUI.Row(
+          title: "Food Detection Keywords",
+          detail: "\(enabled) of \(keywords.count) keywords enabled"
+            + (custom == 0 ? "" : " (\(custom) custom)"),
+          symbol: "fork.knife", color: .orange, disclosure: expanded ? "chevron.up" : "chevron.down"
+        )
+      }.buttonStyle(.plain)
+      if expanded {
+        if let classified {
+          ProgressView(
+            "Reclassifying photos…", value: Double(classified), total: Double(max(labeled, 1))
+          ).tint(.orange)
+          Text("\(classified.formatted()) / \(labeled.formatted())").font(.caption)
         }
-      }
-      Section {
-        Button("Reclassify Photos") {
-          mutate {
-            let count = try await Self.reclassify(database: store.database)
-            notice = "Updated \(count.formatted()) photos using their saved labels."
+        HStack {
+          TextField("Add custom keyword...", text: $newKeyword).textInputAutocapitalization(.never)
+            .autocorrectionDisabled().onSubmit(add).padding(10).background(
+              SettingsUI.background, in: .rect(cornerRadius: 10))
+          Button(action: add) { Image(systemName: "plus").frame(minWidth: 32, minHeight: 32) }
+            .buttonStyle(.borderedProminent).tint(.orange).accessibilityLabel("Add keyword")
+            .disabled(newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        ScrollView {
+          Flow {
+            ForEach(keywords) { keyword in
+              Button {
+                toggle(keyword)
+              } label: {
+                HStack(spacing: 4) {
+                  if keyword.enabled { Image(systemName: "checkmark").font(.caption2) }
+                  Text(keyword.name)
+                  if !keyword.builtIn { Image(systemName: "person.fill").font(.caption2) }
+                }.font(.footnote.weight(.medium)).padding(.horizontal, 9).padding(.vertical, 6)
+                  .foregroundStyle(keyword.enabled ? Color.orange : .secondary)
+                  .background(
+                    keyword.enabled ? Color.orange.opacity(0.17) : SettingsUI.background,
+                    in: .capsule)
+              }.buttonStyle(.plain).accessibilityValue(keyword.enabled ? "Enabled" : "Disabled")
+                .contextMenu {
+                  if !keyword.builtIn {
+                    Button("Remove Keyword", role: .destructive) { removing = keyword }
+                  }
+                }
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(height: min(245, CGFloat(max(1, keywords.count)) * 27)).scrollIndicators(.visible)
+        HStack {
+          SettingsUI.Action(
+            title: "Reclassify", symbol: "arrow.triangle.2.circlepath", color: .orange
+          ) { confirmReclassify = true }
+          .disabled(labeled == 0)
+          SettingsUI.Action(title: "Reset", symbol: "arrow.counterclockwise", color: .gray) {
+            confirmReset = true
           }
         }
-        Button("Reset to Defaults", role: .destructive) { confirmReset = true }
-        if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-      } footer: {
-        Text(
-          "Reclassifying uses saved image labels and updates the food status of existing visits.")
+        Label("Tap to toggle, long-press custom keywords to remove", systemImage: "info.circle")
+          .font(.caption).foregroundStyle(.secondary)
+        if labeled > 0 {
+          Text("\(labeled.formatted()) photos with saved labels available for reclassification")
+            .font(.caption).foregroundStyle(.secondary)
+        }
       }
-      Section("Keywords") {
-        ForEach(
-          keywords.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-        ) {
-          keyword in
-          Toggle(
-            keyword.name,
-            isOn: Binding(
-              get: { keyword.enabled },
-              set: { enabled in
-                mutate {
-                  try await store.database.write { db in
-                    try db.execute(
-                      "UPDATE food_keywords SET enabled=? WHERE id=?",
-                      [.integer(enabled ? 1 : 0), .integer(Int64(keyword.id))])
-                  }
-                }
-              })
-          )
-          .swipeActions {
-            if !keyword.builtIn {
-              Button("Delete", role: .destructive) {
-                mutate {
-                  try await store.database.write { db in
-                    try db.execute(
-                      "DELETE FROM food_keywords WHERE id=? AND isBuiltIn=0",
-                      [.integer(Int64(keyword.id))])
-                  }
-                }
-              }
+      if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+    }.disabled(working || scan.isWorking)
+      .task(id: store.revision) { await reload() }
+      .task(id: expanded ? store.revision : nil) {
+        guard expanded else { return }
+        do {
+          labeled = try await store.database.read { db in
+            try db.rows("SELECT count(*) AS n FROM photos WHERE allLabels IS NOT NULL").first?.int(
+              "n") ?? 0
+          }
+        } catch { notice = error.localizedDescription }
+      }
+      .alert("Reset to Defaults", isPresented: $confirmReset) {
+        Button("Cancel", role: .cancel) {}
+        Button("Reset", role: .destructive) {
+          mutate {
+            try await store.database.write { db in
+              try db.execute("DELETE FROM food_keywords WHERE isBuiltIn=0")
+              try db.execute("UPDATE food_keywords SET enabled=1 WHERE isBuiltIn=1")
             }
           }
         }
+      } message: {
+        Text("This will re-enable all built-in keywords and remove any custom keywords you added.")
       }
-    }
-    .navigationTitle("Food Keywords").searchable(text: $search)
-    .disabled(working || scan.isWorking)
-    .overlay {
-      if working {
-        ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 10))
-      }
-    }
-    .confirmationDialog(
-      "Reset food keywords?", isPresented: $confirmReset, titleVisibility: .visible
-    ) {
-      Button("Reset to Defaults", role: .destructive) {
-        mutate {
-          try await store.database.write { db in
-            try db.execute("DELETE FROM food_keywords WHERE isBuiltIn=0")
-            try db.execute("UPDATE food_keywords SET enabled=1 WHERE isBuiltIn=1")
+      .alert(
+        "Remove Keyword",
+        isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        presenting: removing
+      ) { item in
+        Button("Cancel", role: .cancel) {}
+        Button("Remove", role: .destructive) {
+          mutate {
+            try await store.database.write {
+              try $0.execute(
+                "DELETE FROM food_keywords WHERE id=? AND isBuiltIn=0", [.integer(Int64(item.id))])
+            }
           }
         }
+      } message: { item in
+        Text("Remove “\(item.name)” from food detection?")
       }
-    } message: {
-      Text("This removes custom keywords and enables all built-in keywords.")
+      .alert("Reclassify Photos", isPresented: $confirmReclassify) {
+        Button("Cancel", role: .cancel) {}
+        Button("Reclassify") {
+          mutate {
+            classified = 0
+            defer { classified = nil }
+            let (updates, continuation) = AsyncStream.makeStream(
+              of: Int.self, bufferingPolicy: .bufferingNewest(1))
+            let progress = Task { for await value in updates { classified = value } }
+            defer {
+              continuation.finish()
+              progress.cancel()
+            }
+            let count = try await Self.reclassify(database: store.database, progress: continuation)
+            notice = "Reclassified \(count.formatted()) photos"
+          }
+        }
+      } message: {
+        Text(
+          "This will re-evaluate \(labeled.formatted()) photos with the current keyword settings. This may take a while."
+        )
+      }
+  }
+
+  private func toggle(_ keyword: Keyword) {
+    mutate {
+      try await store.database.write {
+        try $0.execute(
+          "UPDATE food_keywords SET enabled=? WHERE id=?",
+          [.integer(keyword.enabled ? 0 : 1), .integer(Int64(keyword.id))])
+      }
     }
-    .task { await reload() }
+  }
+
+  private struct Flow: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+      let width = proposal.width ?? 320
+      let (_, height) = positions(width, subviews)
+      return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(
+      in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+      let (points, _) = positions(bounds.width, subviews)
+      for (subview, point) in zip(subviews, points) {
+        subview.place(
+          at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+      }
+    }
+
+    private func positions(_ width: CGFloat, _ subviews: Subviews) -> ([CGPoint], CGFloat) {
+      var points: [CGPoint] = []
+      var x: CGFloat = 0
+      var y: CGFloat = 0
+      var line: CGFloat = 0
+      for subview in subviews {
+        let size = subview.sizeThatFits(.unspecified)
+        if x > 0, x + size.width > width {
+          x = 0
+          y += line + 8
+          line = 0
+        }
+        points.append(CGPoint(x: x, y: y))
+        x += size.width + 8
+        line = max(line, size.height)
+      }
+      return (points, y + line)
+    }
   }
 
   private func add() {
     let name = newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !name.isEmpty else { return }
+    guard !keywords.contains(where: { $0.name == name }) else {
+      notice = "Keyword already exists"
+      return
+    }
     mutate {
       try await store.database.write { db in
         try db.execute(
@@ -121,7 +229,7 @@ struct PhotoKeywordsView: View {
       do {
         try await scan.withKeywordChanges(action)
         store.changed()
-        await reload()
+
       } catch { notice = error.localizedDescription }
     }
   }
@@ -129,19 +237,23 @@ struct PhotoKeywordsView: View {
   private func reload() async {
     do {
       keywords = try await store.database.read { db in
-        try db.rows("SELECT id,keyword,enabled,isBuiltIn FROM food_keywords ORDER BY keyword")
-          .compactMap {
-            row in
-            guard let id = row.int("id"), let name = row.string("keyword") else { return nil }
-            return Keyword(
-              id: id, name: name, enabled: row.int("enabled") == 1,
-              builtIn: row.int("isBuiltIn") == 1)
-          }
+        let values = try db.rows(
+          "SELECT id,keyword,enabled,isBuiltIn FROM food_keywords ORDER BY enabled DESC, keyword"
+        )
+        .compactMap { row -> Keyword? in
+          guard let id = row.int("id"), let name = row.string("keyword") else { return nil }
+          return Keyword(
+            id: id, name: name, enabled: row.int("enabled") == 1,
+            builtIn: row.int("isBuiltIn") == 1)
+        }
+        return values
       }
     } catch { notice = error.localizedDescription }
   }
 
-  private static func reclassify(database: PalateDatabase) async throws -> Int {
+  private static func reclassify(database: PalateDatabase, progress: AsyncStream<Int>.Continuation)
+    async throws -> Int
+  {
     try await database.write { db in
       let enabled = Set(
         try db.rows("SELECT keyword FROM food_keywords WHERE enabled=1").compactMap {
@@ -175,6 +287,7 @@ struct PhotoKeywordsView: View {
             ])
           count += 1
         }
+        progress.yield(count)
       }
       try db.execute(
         "UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos WHERE visitId=visits.id AND foodDetected=1)"

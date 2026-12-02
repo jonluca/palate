@@ -24,7 +24,7 @@ enum ResyReservations {
     {
       throw StorageError("Resy’s past reservations are still loading. Please try again.")
     }
-    let rows = try cards.dropFirst(skipping).compactMap { card -> ProviderBooking? in
+    let rows = cards.dropFirst(skipping).compactMap { card -> ProviderBooking? in
       guard
         let name = doc.text(
           doc.nodes(".//*[" + hasClass("ReservationSummary__title") + "]", at: card).first),
@@ -32,10 +32,7 @@ enum ResyReservations {
           doc.nodes(".//*[" + hasClass("ReservationSummary__time-slot") + "]", at: card).first),
         let (date, local) = ReservationFields.wallDate(
           text, patterns: ["EEE, MMM d, yyyy h:mm a", "EEEE, MMMM d, yyyy h:mm a"])
-      else {
-        throw StorageError(
-          "A Resy reservation could not be read. Open your past reservations and try again.")
-      }
+      else { return nil }
       let seats = doc.nodes(".//text()", at: card).lazy.compactMap { node in
         ReservationFields.captures(#"\b(\d+)\s+(?:guests?\b|people\b|x\s)"#, doc.text(node) ?? "")
           .flatMap { Int($0[1]) }
@@ -48,7 +45,9 @@ enum ResyReservations {
     return Page(bookings: rows, count: cards.count, loading: loading)
   }
 
-  @MainActor static func read(_ webView: WKWebView) async throws -> [ProviderBooking] {
+  @MainActor static func read(_ webView: WKWebView, progress: (Int, Int) -> Void) async throws
+    -> [ProviderBooking]
+  {
     func snapshot(skipping: Int) async throws -> Page {
       try Task.checkCancellation()
       guard let url = webView.url, ReservationProvider.resy.accepts(url),
@@ -77,6 +76,7 @@ enum ResyReservations {
     defer { scroll.setContentOffset(originalOffset, animated: false) }
     var result = try await snapshot(skipping: 0)
     var bookings = result.bookings
+    progress(result.count, result.count - bookings.count)
     while result.loading || (result.count > 0 && result.count.isMultiple(of: 10)) {
       try Task.checkCancellation()
       let previous = result.count
@@ -108,10 +108,11 @@ enum ResyReservations {
         }
       } while result.loading
       if result.count == previous { break }
-      bookings.append(contentsOf: result.bookings)
       guard result.count > previous else {
         throw StorageError("Resy’s reservation history changed. Please try again.")
       }
+      bookings.append(contentsOf: result.bookings)
+      progress(result.count, result.count - bookings.count)
     }
     return bookings
   }

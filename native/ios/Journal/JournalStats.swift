@@ -10,6 +10,8 @@ struct JournalStats: Sendable {
     let id, name: String
     let latitude, longitude: Double
     var count: Int
+    var cuisine: String?
+    var location: String?
   }
   var count = 0
   var restaurants = [String: Destination]()
@@ -18,7 +20,8 @@ struct JournalStats: Sendable {
   var cities = [String: Int](), countries = Set<String>(), cuisines = [String: Int]()
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
   var weekends = 0, photos = 0, maxPhotos = 0, streak = 0, stars = 0, green = 0
-  var mostPhotographed = "", start: Date?
+  var mostPhotographed = "", start: Date?, streakStart: Date?, streakEnd: Date?
+  var guideVisits = 0
   var awards = [String: [String: Int]](), distinctAwards = [String: Int]()
   var accumulatedDistinctStars = 0, starredRestaurants = 0
 
@@ -86,6 +89,7 @@ struct JournalStats: Sendable {
     }
     var dayInterval: DateInterval?
     var lastDay: Date?
+    var streakBeginning: Date?
     var yearOfVisit = 0
     var monthOfVisit = 0
     var weekday = 0
@@ -113,7 +117,12 @@ struct JournalStats: Sendable {
             lastDay.flatMap { calendar.dateComponents([.day], from: $0, to: day).day } == 1
             ? consecutive + 1 : 1
           lastDay = day
-          result.streak = max(result.streak, consecutive)
+          if consecutive == 1 { streakBeginning = day }
+          if consecutive > result.streak {
+            result.streak = consecutive
+            result.streakStart = streakBeginning
+            result.streakEnd = day
+          }
         }
         let parts = calendar.dateComponents([.year, .month, .weekday], from: date)
         let y = parts.year ?? 0
@@ -154,7 +163,8 @@ struct JournalStats: Sendable {
       if result.restaurants[id] == nil {
         result.restaurants[id] = Destination(
           id: id, name: name, latitude: row.double("latitude") ?? 0,
-          longitude: row.double("longitude") ?? 0, count: 0)
+          longitude: row.double("longitude") ?? 0, count: 0, cuisine: row.string("cuisine"),
+          location: row.string("location"))
         var city: String?
         if let location = row.string("location"), !location.isEmpty,
           let locality = Locality(location)
@@ -183,6 +193,7 @@ struct JournalStats: Sendable {
     for (id, visits) in awardsByRestaurant {
       var isStarred = false
       for (award, count) in visits {
+        result.guideVisits += count
         let category = awardTypes[award] ?? Award(award)
         awardTypes[award] = category
         if let bucket = category.bucket {

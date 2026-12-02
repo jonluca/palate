@@ -150,13 +150,29 @@ struct JournalReviewManifest: Sendable {
     var result = [String: [JournalPlace]]()
     try db.forEach(
       """
-      SELECT s.visitId,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
+      SELECT s.visitId,s.distance suggestedDistance,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
       JOIN michelin_restaurants m ON m.id=s.restaurantId ORDER BY page.key,s.distance,m.id
       """, [.text(json)]
     ) { row in
       if let id = row.string("visitId") { result[id, default: []].append(JournalPlace(row)) }
     }
     return result
+  }
+
+  static func previewVideos(_ db: SQLiteConnection, visits: [JournalVisit]) throws -> [String:
+    Double]
+  {
+    let ids = visits.flatMap(\.preview)
+    guard !ids.isEmpty else { return [:] }
+    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+    var videos = [String: Double]()
+    try db.forEach(
+      "SELECT p.id,p.duration FROM json_each(?) page CROSS JOIN photos p ON p.id=page.value WHERE p.mediaType='video'",
+      [.text(json)]
+    ) { row in
+      if let id = row.string("id") { videos[id] = row.double("duration") ?? -1 }
+    }
+    return videos
   }
 
   static func approve(_ db: SQLiteConnection, records: [Entry]) throws {

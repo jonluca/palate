@@ -9,6 +9,7 @@ struct JournalVisit: Identifiable, Sendable {
   let suggestion: String?
   let originalAward: String?
   let award: String
+  let startMilliseconds: Double
   let start: Date
   let end: Date
   let timeZone: TimeZone?
@@ -31,7 +32,8 @@ struct JournalVisit: Identifiable, Sendable {
     suggestion = row.string("suggestedName")
     originalAward = row.string("awardAtVisit")
     award = row.string("displayAward") ?? ""
-    start = Date(timeIntervalSince1970: (row.double("startTime") ?? 0) / 1000)
+    startMilliseconds = row.double("startTime") ?? 0
+    start = Date(timeIntervalSince1970: startMilliseconds / 1000)
     end = Date(timeIntervalSince1970: (row.double("endTime") ?? 0) / 1000)
     latitude = row.double("centerLat") ?? 0
     longitude = row.double("centerLon") ?? 0

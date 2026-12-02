@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import UIKit
 
 actor PalateCalendar {
   static let shared = PalateCalendar()
@@ -13,7 +14,8 @@ actor PalateCalendar {
     let id: String
     let title: String
     let source: String
-    let writable: Bool
+    let writable, primary: Bool
+    let red, green, blue: Double
   }
 
   static var authorized: Bool { EKEventStore.authorizationStatus(for: .event) == .fullAccess }
@@ -22,10 +24,19 @@ actor PalateCalendar {
 
   func choices() -> [Choice] {
     guard Self.authorized else { return [] }
-    return available.map {
-      Choice(
-        id: $0.calendarIdentifier, title: $0.title, source: $0.source.title,
-        writable: $0.allowsContentModifications)
+    let primary = events.defaultCalendarForNewEvents?.calendarIdentifier
+    return available.map { calendar in
+      var red: CGFloat = 0
+      var green: CGFloat = 0
+      var blue: CGFloat = 0
+      if let color = calendar.cgColor {
+        UIColor(cgColor: color).getRed(&red, green: &green, blue: &blue, alpha: nil)
+      }
+      return Choice(
+        id: calendar.calendarIdentifier, title: calendar.title, source: calendar.source.title,
+        writable: calendar.allowsContentModifications,
+        primary: calendar.calendarIdentifier == primary,
+        red: red, green: green, blue: blue)
     }.sorted { ($0.source, $0.title, $0.id) < ($1.source, $1.title, $1.id) }
   }
 

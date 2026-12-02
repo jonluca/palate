@@ -42,13 +42,58 @@ import WebKit
   let provider: ReservationProvider
   let webView: WKWebView
   private(set) var onProvider = false
+  private(set) var showsSignedInHistory = false
+  private(set) var loading = true
+  private(set) var loadError: String?
+  private(set) var capturedCount = 0
+  private(set) var unreadableCount = 0
+  private let historyStatus = HistoryStatus()
+
+  // Observe the presence of Resy's rendered account controls. Only the Boolean crosses
+  // the isolated content-world bridge, including after a single-page sign-in.
+  private final class HistoryStatus: NSObject, WKScriptMessageHandler {
+    weak var owner: ReservationBrowser?
+    func userContentController(
+      _ controller: WKUserContentController, didReceive message: WKScriptMessage
+    ) {
+      guard let owner, message.frameInfo.isMainFrame,
+        let url = message.frameInfo.request.url, owner.provider.accepts(url),
+        let ready = message.body as? Bool
+      else { return }
+      owner.showsSignedInHistory = ready
+    }
+  }
 
   init(provider: ReservationProvider) {
     self.provider = provider
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .default()
+    if provider == .resy {
+      let content = configuration.userContentController
+      content.add(historyStatus, contentWorld: .defaultClient, name: "palateHistoryStatus")
+      let script = """
+        (() => {
+          if (location.hostname !== 'resy.com' && !location.hostname.endsWith('.resy.com')) return;
+          let previous;
+          const check = () => {
+            const ready = !!document.querySelector('.AccountReservations__past');
+            if (ready !== previous) {
+              previous = ready;
+              window.webkit.messageHandlers.palateHistoryStatus.postMessage(ready);
+            }
+          };
+          new MutationObserver(check).observe(document.documentElement, {subtree:true, childList:true});
+          check();
+        })();
+        """
+      content.addUserScript(
+        WKUserScript(
+          source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
+      )
+    }
     webView = WKWebView(frame: .zero, configuration: configuration)
     super.init()
+    historyStatus.owner = self
     webView.navigationDelegate = self
     webView.uiDelegate = self
     webView.allowsBackForwardNavigationGestures = true
@@ -70,6 +115,7 @@ import WebKit
         return
       }
       onProvider = provider.accepts(url)
+      if !onProvider { showsSignedInHistory = false }
     }
     decisionHandler(.allow)
   }
@@ -84,12 +130,45 @@ import WebKit
     return nil
   }
 
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    loading = true
+    loadError = nil
+    showsSignedInHistory = false
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    loading = false
+  }
+
+  func webView(
+    _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+    withError error: Error
+  ) {
+    navigationFailed(error)
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    navigationFailed(error)
+  }
+
+  private func navigationFailed(_ error: Error) {
+    if (error as NSError).code == NSURLErrorCancelled { return }
+    loading = false
+    loadError = error.localizedDescription
+  }
+
   func read() async throws -> [ProviderBooking] {
     guard let address = webView.url, provider.accepts(address) else {
       throw ReservationHTTP.signIn(provider)
     }
     switch provider {
-    case .resy: return try await ResyReservations.read(webView)
+    case .resy:
+      capturedCount = 0
+      unreadableCount = 0
+      return try await ResyReservations.read(webView) { captured, unreadable in
+        self.capturedCount = captured
+        self.unreadableCount = unreadable
+      }
     case .tock, .openTable:
       let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
       let http = ReservationHTTP(provider: provider, cookies: cookies)

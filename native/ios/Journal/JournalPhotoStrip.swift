@@ -4,26 +4,40 @@ struct JournalPhotoStrip: View {
   let ids: [String]
   var height: CGFloat = 108
   var cornerRadius: CGFloat = 10
+  var spacing: CGFloat = 2
+  var maximumPhotos = 3
+  /// Duration in seconds. A negative value identifies a video with unknown duration.
+  var videos: [String: Double] = [:]
   var visitID: String?
+  var openPhoto: ((String) -> Void)? = nil
   var visible: ((CGSize) -> Void)? = nil
 
   var body: some View {
-    if !ids.isEmpty {
+    if !ids.isEmpty && maximumPhotos > 0 {
       GeometryReader { proxy in
-        let slots = min(3, ids.count)
+        let slots = min(maximumPhotos, ids.count)
         let size = CGSize(
-          width: (proxy.size.width - CGFloat(slots - 1) * 2) / CGFloat(slots), height: height)
-        HStack(spacing: 2) {
-          ForEach(ids.prefix(3), id: \.self) { id in
-            if let visitID {
+          width: (proxy.size.width - CGFloat(slots - 1) * spacing) / CGFloat(slots), height: height)
+        HStack(spacing: spacing) {
+          ForEach(ids.prefix(slots), id: \.self) { id in
+            if let openPhoto {
+              Button {
+                openPhoto(id)
+              } label: {
+                tile(id, size: size).contentShape(.rect)
+              }
+              .buttonStyle(.plain).accessibilityLabel(
+                videos[id] == nil ? "Open photo" : "Open video")
+            } else if let visitID {
               NavigationLink {
                 JournalVisitView(id: visitID, initialAssetID: id)
               } label: {
-                PhotoThumbnail(assetID: id).frame(width: size.width, height: size.height)
+                tile(id, size: size)
                   .contentShape(.rect)
-              }.buttonStyle(.plain).accessibilityLabel("Open photo")
+              }.buttonStyle(.plain).accessibilityLabel(
+                videos[id] == nil ? "Open photo" : "Open video")
             } else {
-              PhotoThumbnail(assetID: id).frame(width: size.width, height: size.height)
+              tile(id, size: size)
                 .accessibilityHidden(true)
             }
           }
@@ -32,5 +46,24 @@ struct JournalPhotoStrip: View {
         .onChange(of: size) { _, size in visible?(size) }
       }.frame(height: height).clipShape(.rect(cornerRadius: cornerRadius))
     }
+  }
+
+  private func tile(_ id: String, size: CGSize) -> some View {
+    PhotoThumbnail(assetID: id).frame(width: size.width, height: size.height)
+      .overlay(alignment: .bottomLeading) {
+        if let duration = videos[id] {
+          HStack(spacing: 3) {
+            Image(systemName: "play.fill")
+            if duration >= 0 {
+              Text(
+                Duration.seconds(duration.rounded(.down)).formatted(.time(pattern: .minuteSecond)))
+            }
+          }.font(.caption2.bold()).foregroundStyle(.white)
+            .padding(.horizontal, 5).padding(.vertical, 2).background(
+              .black.opacity(0.65), in: .rect(cornerRadius: 4)
+            )
+            .padding(7).allowsHitTesting(false)
+        }
+      }
   }
 }
