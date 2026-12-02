@@ -7,15 +7,8 @@ enum JournalWrite {
 
   static func register(_ db: SQLiteConnection, _ place: JournalPlace) throws {
     try db.execute(
-      """
-      INSERT OR IGNORE INTO restaurants(id,name,latitude,longitude,address,cuisine,phone,website)
-      VALUES(?,?,?,?,?,?,?,?)
-      """,
-      [
-        .text(place.id), .text(place.name), .real(place.latitude), .real(place.longitude),
-        optional(place.address), optional(place.cuisine), optional(place.phone),
-        optional(place.website),
-      ])
+      "INSERT OR IGNORE INTO restaurants(id,name,latitude,longitude) VALUES(?,?,?,?)",
+      [.text(place.id), .text(place.name), .real(place.latitude), .real(place.longitude)])
   }
 
   static func award(_ db: SQLiteConnection, restaurantID: String, date: Date) throws -> SQLValue {
@@ -40,7 +33,10 @@ enum JournalWrite {
     try register(db, place)
     try db.execute(
       "UPDATE visits SET restaurantId=?,status='confirmed',awardAtVisit=?,updatedAt=? WHERE id=? AND status='pending'",
-      [.text(place.id), try award(db, restaurantID: place.id, date: date), now, .text(visitID)])
+      [
+        .text(place.id), (try? award(db, restaurantID: place.id, date: date)) ?? .null, now,
+        .text(visitID),
+      ])
   }
 
   static func manual(_ db: SQLiteConnection, place: JournalPlace, date: Date, notes: String) throws
@@ -55,7 +51,7 @@ enum JournalWrite {
       [
         .text("manual-\(UUID().uuidString)"), .text(place.id), .text(place.id), .integer(ms),
         .integer(ms + 3_600_000), .real(place.latitude), .real(place.longitude), optional(notes),
-        try award(db, restaurantID: place.id, date: date), now,
+        (try? award(db, restaurantID: place.id, date: date)) ?? .null, now,
       ])
   }
 

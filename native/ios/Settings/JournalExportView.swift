@@ -49,8 +49,10 @@ struct JournalExportView: View {
       do {
         PalateReporting.event("export_started", fields: ["format": format])
         share = ExportFile(
-          url: try await store.database.export(
-            format: format, status: "confirmed", includePhotos: format == "json"))
+          url: try await store.withDataOperation {
+            try await store.database.export(
+              format: format, status: "confirmed", includePhotos: format == "json")
+          })
       } catch { self.error = error.localizedDescription }
     }
   }

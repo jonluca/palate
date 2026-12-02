@@ -219,7 +219,7 @@ struct CalendarSettingsView: View {
     Task {
       defer { busy = false }
       do {
-        try await action()
+        try await store.withDataOperation(action)
         await refresh()
       } catch { message = error.localizedDescription }
     }

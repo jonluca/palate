@@ -68,12 +68,14 @@ public enum PhotoAssetThumbnailError: Error, Equatable, LocalizedError, Sendable
   }
 }
 
-struct PhotoAssetThumbnailRetryPolicy: Sendable {
+public struct PhotoAssetThumbnailRetryPolicy: Sendable {
+  public init() {}
+
   static let maximumAutomaticRetries = 1
 
   private(set) var automaticRetriesUsed = 0
 
-  mutating func consumeRetry(for error: PhotoAssetThumbnailError) -> Bool {
+  public mutating func consumeRetry(for error: PhotoAssetThumbnailError) -> Bool {
     guard error.isAutomaticallyRetryable,
       automaticRetriesUsed < Self.maximumAutomaticRetries
     else {
@@ -84,7 +86,7 @@ struct PhotoAssetThumbnailRetryPolicy: Sendable {
     return true
   }
 
-  mutating func reset() {
+  public mutating func reset() {
     automaticRetriesUsed = 0
   }
 }

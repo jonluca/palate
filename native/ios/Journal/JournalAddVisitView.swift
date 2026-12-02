@@ -48,6 +48,7 @@ struct JournalAddVisitView: View {
                   selected: !other && Calendar.current.isDate(option, inSameDayAs: date)
                 ) {
                   other = false
+                  input = ""
                   date = option
                 }
               }
@@ -86,20 +87,27 @@ struct JournalAddVisitView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 50).background(
               PalateStyle.blue, in: .rect(cornerRadius: 14))
-          }.disabled(saving || (other && parse(input) == nil)).padding(.top, 8)
+          }.disabled(saving).padding(.top, 8)
         }.padding(16)
       }.scrollDismissesKeyboard(.interactively)
     }.buttonStyle(.plain).background(Color.black).modifier(JournalErrorModifier(message: $error))
   }
   private func parse(_ input: String) -> Date? {
-    for format in ["yyyy-MM-dd", "MM/dd/yyyy"] {
-      let f = DateFormatter()
-      f.locale = Locale(identifier: "en_US_POSIX")
-      f.dateFormat = format
-      f.isLenient = false
-      if let d = f.date(from: input), f.string(from: d) == input, d <= Date() { return d }
+    let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    let format: String
+    if value.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil {
+      format = "yyyy-MM-dd"
+    } else if value.wholeMatch(of: /[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4}/) != nil {
+      format = "M/d/yyyy"
+    } else {
+      return nil
     }
-    return nil
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = format
+    formatter.isLenient = false
+    guard let day = formatter.date(from: value), day <= .now else { return nil }
+    return day
   }
   private func section<Content: View>(_ label: String, @ViewBuilder _ items: () -> Content)
     -> some View

@@ -12,6 +12,7 @@ struct JournalStatsView: View {
   @State private var restaurant: String?
   @State private var stories = false
   @State private var expandedMap = false
+  @State private var expandedSelection: String?
   @State private var error: String?
   private var key: [Int] { [year, store.revision] }
 
@@ -64,7 +65,7 @@ struct JournalStatsView: View {
           if s.green > 0 { panels.green }
           panels.overview
           if !s.months.isEmpty { panels.monthly }
-          if !s.restaurants.isEmpty {
+          if s.pinCount > 0 {
             JournalStatsPanels.panel("Dining Map", "map.fill", .mint) {
               HStack {
                 Text(
@@ -73,8 +74,9 @@ struct JournalStatsView: View {
                     : "Top visited restaurants in \(String(year))"
                 ).font(.footnote).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(s.restaurants.count) pins").font(.caption2.bold()).padding(6).background(
-                  .mint.opacity(0.15), in: .capsule)
+                Text("\(s.pinCount) \(s.pinCount == 1 ? "pin" : "pins")").font(.caption2.bold())
+                  .padding(6).background(
+                    .mint.opacity(0.15), in: .capsule)
               }
               JournalStatsGraphic { JournalStatsMap(points: mapPoints(s)) { restaurant = $0 } }
                 .frame(height: 220).clipShape(.rect(cornerRadius: 16))
@@ -94,9 +96,10 @@ struct JournalStatsView: View {
           panels.weekdays
           if s.photos > 0 { panels.photography }
           if !s.months.isEmpty { panels.seasonal }
-          if year == 0 { yearly(s) }
+          if year == 0 && !s.yearlyCounts.isEmpty { yearly(s) }
           diningStyle(s)
           facts(s)
+          panels.deepDive
         } else if stats != nil {
           VStack(spacing: 18) {
             Image(systemName: "fork.knife").font(.largeTitle).foregroundStyle(
@@ -115,8 +118,21 @@ struct JournalStatsView: View {
     }.coordinateSpace(name: "Stats viewport")
       .navigationTitle("Stats").toolbar(.hidden, for: .navigationBar)
       .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
-      .fullScreenCover(isPresented: $expandedMap) {
-        if let stats { ExpandedJournalStatsMap(points: mapPoints(stats)) }
+      .fullScreenCover(
+        isPresented: $expandedMap,
+        onDismiss: {
+          if let selected = expandedSelection {
+            expandedSelection = nil
+            restaurant = selected
+          }
+        }
+      ) {
+        if let stats {
+          ExpandedJournalStatsMap(points: mapPoints(stats)) { id in
+            expandedSelection = id
+            expandedMap = false
+          }
+        }
       }
       .fullScreenCover(isPresented: $stories) {
         if let stats { JournalStoriesView(stats: stats, year: year) }
@@ -140,7 +156,7 @@ struct JournalStatsView: View {
     ForEach(years, id: \.self) { Text(String($0)).tag($0) }
   }
   private func mapPoints(_ s: JournalStats) -> [JournalStats.Destination] {
-    s.restaurants.values.sorted {
+    s.restaurants.values.filter(\.isMapPoint).sorted {
       $0.count == $1.count
         ? ($0.name == $1.name ? $0.id < $1.id : $0.name < $1.name) : $0.count > $1.count
     }
@@ -149,8 +165,10 @@ struct JournalStatsView: View {
     JournalStatsPanels.panel("Yearly Highlights", "calendar", .blue) {
       ForEach(years, id: \.self) { year in
         let places = s.yearlyPlaces[year] ?? [:]
-        let top = places.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-          .first
+        let top = places.filter { s.restaurants[$0.key] != nil }.sorted {
+          $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        }
+        .first
         HStack {
           VStack(alignment: .leading) {
             Text(String(year)).font(.headline)
@@ -172,7 +190,7 @@ struct JournalStatsView: View {
     }
   }
   private func diningStyle(_ s: JournalStats) -> some View {
-    let ratio = Double(s.restaurants.count) / Double(max(1, s.count))
+    let ratio = Double(s.uniqueRestaurants) / Double(max(1, s.count))
     let percent = (ratio * 100).rounded()
     let title =
       percent >= 60 ? "Adventurous Explorer" : percent <= 40 ? "Loyal Regular" : "Balanced Foodie"
@@ -195,16 +213,16 @@ struct JournalStatsView: View {
       }.font(.caption)
       ProgressView(value: ratio).tint(.purple)
       HStack {
-        Text("\(s.restaurants.values.filter{$0.count==1}.count) unique")
+        Text("\(s.newRestaurants) unique")
         Spacer()
-        Text("\(s.restaurants.values.filter{$0.count>1}.reduce(0){$0+$1.count}) revisits")
+        Text("\(s.returningVisits) revisits")
       }.font(.caption).foregroundStyle(.secondary)
     }
   }
   private func facts(_ s: JournalStats) -> some View {
     JournalStatsPanels.panel("Fun Facts", "sparkles", JournalStatsPanels.amber) {
       if let hour = s.hours.sorted(by: {
-        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
       }).first, let date = Calendar.current.date(from: .init(hour: hour.key)) {
         fact(
           "Peak Dining Hour", date.formatted(.dateTime.hour()), "\(hour.value) visits at this time",
@@ -218,7 +236,7 @@ struct JournalStatsView: View {
           "\(month.value) visits", "calendar", .pink)
       }
       if let day = s.days.sorted(by: {
-        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
       }).first, (1...7).contains(day.key) {
         fact(
           "Favorite Day", Calendar.current.weekdaySymbols[day.key - 1], "\(day.value) visits",
@@ -227,30 +245,30 @@ struct JournalStatsView: View {
       if let c = JournalStats.ranking(s.cuisines).first {
         fact("Signature Cuisine", c.label, "\(c.count) visits", "fork.knife", .pink)
       }
-      if let c = JournalStats.ranking(s.cities).first {
+      if let c = s.topCities.first {
         fact(
           "Top Dining City", c.label.components(separatedBy: ", ").first ?? c.label,
           "\(c.count) visits", "building.2.fill", .mint)
       }
-      if let top = mapPoints(s).first, top.count > 1 {
+      if let top = s.favorite {
         fact("Your Favorite Spot", top.name, "\(top.count) visits", "heart.fill", .purple)
       }
       if s.streak > 1, let first = s.streakStart, let last = s.streakEnd {
         fact(
-          "Longest Streak", "\(s.streak) days",
+          "Longest Streak", "\(s.streak) consecutive days",
           "\(first.formatted(date:.abbreviated,time:.omitted)) – \(last.formatted(date:.abbreviated,time:.omitted))",
           "flame.fill", .green)
       }
-      if let start = s.start {
+      if let start = s.start, start.timeIntervalSince1970 != 0 {
         fact(
           year > 0 ? "First Visit This Year" : "Foodie Journey Started",
           start.formatted(date: .long, time: .omitted),
-          "\(s.averagePerMonth(year:year)) visits per month", "calendar", JournalStatsPanels.amber)
+          nil, "star.fill", JournalStatsPanels.amber)
       }
     }
   }
   private func fact(
-    _ name: String, _ value: String, _ detail: String, _ icon: String, _ tint: Color
+    _ name: String, _ value: String, _ detail: String?, _ icon: String, _ tint: Color
   ) -> some View {
     HStack(spacing: 12) {
       Image(systemName: icon).foregroundStyle(tint).frame(width: 36, height: 36).background(
@@ -258,7 +276,7 @@ struct JournalStatsView: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(name).font(.caption).foregroundStyle(.secondary)
         Text(value).font(.headline)
-        Text(detail).font(.caption).foregroundStyle(.secondary)
+        if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
       }
       Spacer()
     }.padding(.vertical, 3)

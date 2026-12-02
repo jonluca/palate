@@ -37,7 +37,7 @@ actor PalateCalendar {
         writable: calendar.allowsContentModifications,
         primary: calendar.calendarIdentifier == primary,
         red: red, green: green, blue: blue)
-    }.sorted { ($0.source, $0.title, $0.id) < ($1.source, $1.title, $1.id) }
+    }
   }
 
   func resetJournal(store: PalateStore) async throws {
@@ -98,7 +98,10 @@ actor PalateCalendar {
     AND \(suggestionSnapshotSQL)=?
     """
 
-  func enrich(store: PalateStore) async throws {
+  func enrich(store: PalateStore, requestPermission: Bool) async throws {
+    if requestPermission, EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+      _ = try? await request()
+    }
     guard Self.authorized else { return }
     try await reconcileExportsIfNeeded(store: store)
     let key = context

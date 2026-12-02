@@ -156,7 +156,7 @@ struct JournalHomeView: View {
             }
           }
           if !guide.isEmpty {
-            heading("All Restaurants (\(guide.count))").listRowInsets(
+            heading("Michelin Guide (\(guide.count))").listRowInsets(
               .init(top: 0, leading: 16, bottom: 8, trailing: 16)
             ).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(guide) { place in card(place, guideResult: true) }
@@ -195,7 +195,21 @@ struct JournalHomeView: View {
             }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 32)
               .listRowSeparator(.hidden).listRowBackground(Color.clear)
           } else if !ready {
-            ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            ForEach(0..<5, id: \.self) { _ in
+              VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                  RoundedRectangle(cornerRadius: 4).frame(maxWidth: 200).frame(height: 18)
+                  Spacer()
+                  RoundedRectangle(cornerRadius: 4).frame(width: 40, height: 16)
+                }
+                RoundedRectangle(cornerRadius: 4).frame(maxWidth: 120).frame(height: 14)
+                HStack {
+                  Spacer()
+                  RoundedRectangle(cornerRadius: 4).frame(width: 16, height: 16)
+                }
+              }.foregroundStyle(PalateStyle.surface).padding(16).palateCard()
+                .accessibilityHidden(true).listRowSeparator(.hidden).listRowBackground(Color.clear)
+            }
           }
         }
         .listStyle(.plain).scrollContentBackground(.hidden).environment(

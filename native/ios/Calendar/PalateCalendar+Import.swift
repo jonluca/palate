@@ -8,21 +8,25 @@ extension PalateCalendar {
       return cache.value
     }
     let now = Date.now.timeIntervalSince1970 * 1000
-    let recent = records(start: now - 1000 * 86_400_000, end: now)
-      .filter { $0.startDateMs <= now }
-      .sorted { $0.startDateMs > $1.startDateMs }
-    guard !recent.isEmpty else {
+    let recent = records(start: now - 1000 * 86_400_000, end: now + 86_400_000)
+    let excluded = try await store.database.read { db in
+      Set(
+        try db.rows(
+          "SELECT calendarEventId id FROM dismissed_calendar_events UNION SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL"
+        ).compactMap { $0.string("id") })
+    }
+    let events = Self.deduplicate(recent.filter { !excluded.contains($0.id) })
+    let prepared = events.compactMap { event -> (CalendarMatchingEvent, String)? in
+      let cleaned = CalendarTitleCleaner.stripComparisonAffixes(
+        CalendarTitleCleaner.cleanEventTitle(event.title))
+      guard cleaned.count >= 3 else { return nil }
+      let name = CalendarNameNormalizer.normalize(cleaned)
+      return name.isEmpty ? nil : (event, name)
+    }
+    guard !prepared.isEmpty else {
       matchesCache = (key, .now, [])
       return []
     }
-    let prepared = recent.map { event in
-      (
-        event,
-        CalendarNameNormalizer.normalize(
-          CalendarTitleCleaner.stripComparisonAffixes(
-            CalendarTitleCleaner.cleanEventTitle(event.title)))
-      )
-    }.filter { $0.1.count >= 3 }
     let names = Set(prepared.map { $0.1 })
     let version = try await store.database.catalogVersion()
     if nameIndex?.version != version {
@@ -44,10 +48,6 @@ extension PalateCalendar {
     let requested = names.flatMap { nameIndex?.names[$0] ?? [] }
     let identifiers = String(decoding: try JSONEncoder().encode(requested), as: UTF8.self)
     let result = try await store.database.read { db -> [CalendarCandidate] in
-      let excluded = Set(
-        try db.rows(
-          "SELECT calendarEventId id FROM dismissed_calendar_events UNION SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL"
-        ).compactMap { $0.string("id") })
       var guide: [String: [CalendarCandidate.Restaurant]] = [:]
       try db.forEach(
         "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value ORDER BY m.rowid",
@@ -64,12 +64,10 @@ extension PalateCalendar {
               cuisine: row.string("cuisine") ?? ""))
         }
       }
-      var lastStart: [String: Double] = [:]
+      var lastByRestaurant: [String: CalendarMatchingEvent] = [:]
       var results: [CalendarCandidate] = []
       for (event, name) in prepared {
-        guard !excluded.contains(event.id), var restaurants = guide[name],
-          event.endDateMs <= (lastStart[name] ?? .infinity)
-        else { continue }
+        guard var restaurants = guide[name] else { continue }
         guard
           try !restaurants.contains(where: {
             try Self.hasVisit(db, restaurant: $0.id, time: event.startDateMs)
@@ -85,13 +83,48 @@ extension PalateCalendar {
           return (includes(restaurant.address) ? 2 : 0) + (includes(restaurant.location) ? 1 : 0)
         }
         restaurants.sort { score($0) > score($1) }
-        lastStart[name] = event.startDateMs
-        results.append(.init(event: event, restaurants: restaurants))
+        guard let best = restaurants.first,
+          lastByRestaurant[best.id].map({ !Self.overlaps($0, event) }) ?? true
+        else { continue }
+        lastByRestaurant[best.id] = event
+        if event.startDateMs <= now {
+          results.append(.init(event: event, restaurants: restaurants))
+        }
       }
-      return results
+      return results.sorted { $0.event.startDateMs > $1.event.startDateMs }
     }
     matchesCache = (key, .now, result)
     return result
+  }
+
+  private static func overlaps(_ a: CalendarMatchingEvent, _ b: CalendarMatchingEvent) -> Bool {
+    let buffer = 2 * 60 * 60 * 1000.0
+    return a.startDateMs <= b.endDateMs + buffer && a.endDateMs >= b.startDateMs - buffer
+  }
+
+  private static func deduplicate(_ events: [CalendarMatchingEvent]) -> [CalendarMatchingEvent] {
+    var best: [String: CalendarMatchingEvent] = [:]
+    var distinct: [CalendarMatchingEvent] = []
+    func completeness(_ event: CalendarMatchingEvent) -> Int {
+      (event.location?.isEmpty == false ? 1 : 0) + (event.notes?.isEmpty == false ? 1 : 0)
+    }
+    for event in events.sorted(by: { $0.startDateMs < $1.startDateMs }) {
+      let name = CalendarNameNormalizer.normalize(CalendarTitleCleaner.cleanEventTitle(event.title))
+      guard name.count >= 3 else {
+        distinct.append(event)
+        continue
+      }
+      if let previous = best[name] {
+        if overlaps(previous, event) {
+          if completeness(event) > completeness(previous) { best[name] = event }
+          continue
+        }
+        distinct.append(previous)
+      }
+      best[name] = event
+    }
+    distinct.append(contentsOf: best.values)
+    return distinct.sorted { ($0.startDateMs, $0.id) < ($1.startDateMs, $1.id) }
   }
 
   private static func hasVisit(_ db: SQLiteConnection, restaurant: String, time: Double) throws
@@ -100,9 +133,9 @@ extension PalateCalendar {
     try !db.rows(
       """
       SELECT 1 FROM visits v WHERE v.status='confirmed' AND v.startTime BETWEEN ? AND ?
-      AND (v.restaurantId=? OR EXISTS (SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?)) LIMIT 1
+      AND EXISTS (SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?) LIMIT 1
       """,
-      [.real(time - 86_400_000), .real(time + 86_400_000), .text(restaurant), .text(restaurant)]
+      [.real(time - 86_400_000), .real(time + 86_400_000), .text(restaurant)]
     ).isEmpty
   }
 
@@ -112,9 +145,7 @@ extension PalateCalendar {
       for (candidate, selection) in choices {
         let e = candidate.event
         guard candidate.restaurants.contains(where: { $0.id == selection }),
-          try !candidate.restaurants.contains(where: {
-            try Self.hasVisit(db, restaurant: $0.id, time: e.startDateMs)
-          }),
+          try !Self.hasVisit(db, restaurant: selection, time: e.startDateMs),
           try db.rows(
             "SELECT calendarEventId FROM visits WHERE calendarEventId=? UNION SELECT calendarEventId FROM dismissed_calendar_events WHERE calendarEventId=?",
             [.text(e.id), .text(e.id)]

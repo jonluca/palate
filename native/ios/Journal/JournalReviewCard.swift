@@ -5,7 +5,6 @@ struct JournalReviewCard: View {
   let visit: JournalVisit
   let guide: [JournalPlace]
   let exact: JournalPlace?
-  let videos: [String: Double]
   let searchMaps: Bool
   let loadingAction: Bool?
   let visible: (CGSize) -> Void
@@ -25,10 +24,20 @@ struct JournalReviewCard: View {
       ?? options.places.first
     VStack(alignment: .leading, spacing: 0) {
       JournalPhotoStrip(
-        ids: visit.preview, height: 160, cornerRadius: 0, spacing: 0, videos: videos,
-        openPhoto: { if !swipe.blocksTap { openPhoto($0) } }, visible: visible)
+        ids: visit.preview, height: 160, cornerRadius: 0, spacing: 0,
+        openPhoto: {
+          if !swipe.blocksTap {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            openPhoto($0)
+          }
+        }, visible: visible)
       VStack(alignment: .leading, spacing: 12) {
-        Button(action: { if !swipe.blocksTap { openVisit() } }) {
+        Button(action: {
+          if !swipe.blocksTap {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            openVisit()
+          }
+        }) {
           VStack(alignment: .leading, spacing: 12) {
             HStack {
               VStack(alignment: .leading, spacing: 2) {
@@ -95,8 +104,12 @@ struct JournalReviewCard: View {
           apply(confirm, confirm ? choice : nil)
         }
       )
-      .task(id: searchMaps) {
-        guard searchMaps, exact == nil else { return }
+      .task(
+        id: MapRequest(
+          latitude: visit.latitude, longitude: visit.longitude, enabled: searchMaps && exact == nil)
+      ) {
+        nearby = []
+        guard searchMaps && exact == nil else { return }
         if let places = try? await JournalNearby.shared.places(
           latitude: visit.latitude, longitude: visit.longitude),
           !Task.isCancelled
@@ -104,6 +117,12 @@ struct JournalReviewCard: View {
           nearby = places
         }
       }
+  }
+
+  private struct MapRequest: Equatable {
+    let latitude: Double
+    let longitude: Double
+    let enabled: Bool
   }
 
   private var formattedDate: String {

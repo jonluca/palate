@@ -3,27 +3,31 @@ import MapKit
 /// MapKit work runs only for visible priority cards or an open detail screen.
 @MainActor final class JournalNearby {
   static let shared = JournalNearby()
-  private var cache = [String: (Date, [JournalPlace])]()
-  private var running = [String: Task<[JournalPlace], Error>]()
+  private struct Coordinate: Hashable {
+    let latitude: Double
+    let longitude: Double
+  }
+  private var cache = [Coordinate: (Date, [JournalPlace])]()
+  private var running = [Coordinate: Task<[JournalPlace], Error>]()
 
   func places(latitude: Double, longitude: Double) async throws -> [JournalPlace] {
-    let key = String(
-      format: "%.5f,%.5f", locale: Locale(identifier: "en_US_POSIX"), latitude, longitude)
+    let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    guard CLLocationCoordinate2DIsValid(center) else { return [] }
+    let key = Coordinate(latitude: latitude, longitude: longitude)
     if let value = cache[key], Date().timeIntervalSince(value.0) < 900 { return value.1 }
     if let work = running[key] { return try await work.value }
     let work = Task {
-      let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
       let region = MKCoordinateRegion(
         center: center, latitudinalMeters: 400, longitudinalMeters: 400)
       let request = MKLocalPointsOfInterestRequest(coordinateRegion: region)
       request.pointOfInterestFilter = .init(including: [
         .restaurant, .cafe, .bakery, .foodMarket, .brewery, .winery,
       ])
-      let response = try await MKLocalSearch(request: request).start()
+      let response = try await Self.search(request)
       let location = CLLocation(latitude: latitude, longitude: longitude)
       var seen = Set<String>()
       return response.mapItems.compactMap { item -> JournalPlace? in
-        guard item.name != nil else { return nil }
+        guard let name = item.name, !name.isEmpty else { return nil }
         var place = JournalPlace(mapItem: item)
         place.suggestedDistance = location.distance(from: place.mapLocation)
         return seen.insert(place.id).inserted ? place : nil
@@ -39,6 +43,18 @@ import MapKit
     return places
   }
 
+  private static func search(_ request: MKLocalPointsOfInterestRequest) async throws
+    -> MKLocalSearch.Response
+  {
+    for delay in [500, 1_000] {
+      do { return try await MKLocalSearch(request: request).start() } catch {
+        try Task.checkCancellation()
+        try await Task.sleep(for: .milliseconds(delay))
+      }
+    }
+    return try await MKLocalSearch(request: request).start()
+  }
+
   struct Options {
     let places: [JournalPlace]
     let recommended: JournalPlace?
@@ -46,6 +62,7 @@ import MapKit
 
   static func options(guide: [JournalPlace], maps: [JournalPlace], visit: JournalVisit) -> Options {
     let center = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
+    let guideIDs = Set(guide.map(\.id))
     let guideNames = Set(guide.map { CalendarNameNormalizer.normalize($0.name) })
     let extra = maps.filter { item in
       !guideNames.contains(CalendarNameNormalizer.normalize(item.name))
@@ -65,7 +82,7 @@ import MapKit
       let fuzzy =
         !cleaned.isEmpty && CalendarRestaurantNameMatcher.isFuzzyMatch(place.name, cleaned)
       return (
-        place: place, exact: exact, fuzzy: fuzzy, guide: place.id.hasPrefix("michelin-"),
+        place: place, exact: exact, fuzzy: fuzzy, guide: guideIDs.contains(place.id),
         distance: place.suggestedDistance ?? center.distance(from: place.mapLocation)
       )
     }.sorted { lhs, rhs in

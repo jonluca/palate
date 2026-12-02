@@ -45,7 +45,8 @@ struct JournalRestaurantView: View {
             } label: {
               VStack(spacing: 0) {
                 JournalPhotoStrip(
-                  ids: visit.preview, height: 96, cornerRadius: 0, spacing: 0, videos: videos)
+                  ids: visit.preview, height: 96, cornerRadius: 0, spacing: 0, maximumPhotos: 4,
+                  minimumThumbnailWidth: 110, videos: videos)
                 HStack {
                   VStack(alignment: .leading, spacing: 4) {
                     Text(

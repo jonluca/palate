@@ -103,7 +103,7 @@ struct JournalVisitsView: View {
               .borderedProminent)
           }.listRowBackground(Color.clear).listRowSeparator(.hidden)
         } else if !loaded || (visits.isEmpty && placeholder) {
-          JournalVisitSkeletonCards().listRowBackground(Color.clear)
+          JournalVisitSkeletonCards(count: 4).listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         } else if more && !pageFailed {
           ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear).listRowSeparator(
@@ -157,7 +157,7 @@ struct JournalVisitsView: View {
     if !append { readID += 1 }
     let token = readID
     do {
-      let (page, stats) = try await store.database.read { db in
+      let (page, stats, hasMore) = try await store.database.read { db in
         var counts = [String: Int]()
         if !append {
           for row in try db.rows(
@@ -168,7 +168,8 @@ struct JournalVisitsView: View {
             counts["food", default: 0] += row.int("food") ?? 0
           }
         }
-        return (try JournalRead.visits(db, filter: mode, after: after), counts)
+        let rows = try JournalRead.visits(db, filter: mode, after: after, limit: 65)
+        return (Array(rows.prefix(64)), counts, rows.count > 64)
       }
       try Task.checkCancellation()
       guard token == readID, key == request, !append || visits.last?.id == after?.id else { return }
@@ -182,7 +183,7 @@ struct JournalVisitsView: View {
       loadFailed = false
       pageFailed = false
       loaded = true
-      more = page.count == 64
+      more = hasMore
     } catch {
       guard !Task.isCancelled, token == readID, key == request else { return }
       if append { pageFailed = true } else { loadFailed = true }

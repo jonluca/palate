@@ -19,6 +19,15 @@ struct JournalVisitView: View {
 }
 
 private struct JournalVisitContent: View {
+  private static let locationNames: NSCache<NSString, NSString> = {
+    let cache = NSCache<NSString, NSString>()
+    cache.countLimit = 512
+    return cache
+  }()
+  private struct VisitLabel: Decodable {
+    let label: String
+    let confidence: Double
+  }
   private struct GalleryPhoto: Identifiable {
     let id: String
   }
@@ -31,6 +40,7 @@ private struct JournalVisitContent: View {
   @State private var ids: [String] = []
   @State private var gallery: GalleryPhoto?
   @State private var openedInitialPhoto = false
+  @State private var primary: JournalPlace?
   @State private var guide: [JournalPlace] = []
   @State private var maps: [JournalPlace] = []
   @State private var selected: JournalPlace?
@@ -78,9 +88,13 @@ private struct JournalVisitContent: View {
             } else {
               Text(name).font(.largeTitle.bold())
             }
-            if !v.award.isEmpty {
+            if let primary,
+              let display = awardLabel(
+                v.status == "confirmed" && !(v.originalAward ?? "").isEmpty
+                  ? v.originalAward ?? primary.award : primary.award)
+            {
               Label(
-                award(v.award),
+                display,
                 systemImage: v.award.localizedCaseInsensitiveContains("star")
                   ? "star.fill" : "fork.knife"
               ).font(.subheadline).foregroundStyle(.orange)
@@ -88,10 +102,16 @@ private struct JournalVisitContent: View {
             Text(dateLabel(v)).font(.body).foregroundStyle(.secondary)
           }
           if v.status == "pending" {
-            if !events.isEmpty || v.event != nil { calendarCard(v) }
+            if !events.isEmpty
+              || !(v.event ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+              calendarCard(v)
+            }
             pendingCards(v)
           }
-          JournalVisitPhotos(visit: v, ids: ids, videos: videos) { gallery = GalleryPhoto(id: $0) }
+          JournalVisitPhotos(visit: v, ids: ids, videos: videos, feedback: { feedback = $0 }) {
+            gallery = GalleryPhoto(id: $0)
+          }
           notesCard(v)
           if v.status != "pending" {
             HStack(spacing: 20) {
@@ -178,15 +198,27 @@ private struct JournalVisitContent: View {
       }
       .task(id: visit?.id) {
         guard let v = visit, v.name == nil, v.suggestion == nil, v.event == nil,
+          CLLocationCoordinate2DIsValid(.init(latitude: v.latitude, longitude: v.longitude))
+        else { return }
+        let key = "\(Locale.current.identifier)/\(v.latitude)/\(v.longitude)" as NSString
+        if let cached = Self.locationNames.object(forKey: key) {
+          locality = cached as String
+          return
+        }
+        guard
           let mark = try? await CLGeocoder().reverseGeocodeLocation(
             .init(latitude: v.latitude, longitude: v.longitude)
           ).first, !Task.isCancelled
         else { return }
         let parts = [
-          mark.subLocality ?? mark.subAdministrativeArea ?? mark.thoroughfare,
+          mark.subAdministrativeArea ?? mark.thoroughfare ?? mark.subLocality,
           mark.locality ?? mark.administrativeArea,
-        ].compactMap { $0 }
-        locality = parts.isEmpty ? mark.name : parts.joined(separator: ", ")
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        let name = parts.isEmpty ? mark.country : parts.joined(separator: ", ")
+        if let name {
+          Self.locationNames.setObject(name as NSString, forKey: key)
+          locality = name
+        }
       }
       .task(id: store.revision) { await load() }
       .task(id: id) {
@@ -211,7 +243,10 @@ private struct JournalVisitContent: View {
         }
       }
       .task(id: visit.map { "\($0.id)-\($0.status)" }) {
-        guard let v = visit, v.status == "pending" else { return }
+        guard let v = visit, v.status == "pending", v.name == nil else {
+          maps = []
+          return
+        }
         if let results = try? await JournalNearby.shared.places(
           latitude: v.latitude, longitude: v.longitude), !Task.isCancelled
         {
@@ -276,46 +311,51 @@ private struct JournalVisitContent: View {
   private func load() async {
     let id = id
     do {
-      let (v, photos, places, clips, awaiting, hasDetails, zone) = try await store.database.read {
-        db in
-        let args = [SQLValue.text(id)]
-        let v = try db.rows("\(JournalRead.visitSQL) WHERE v.id=?", args).first.map(
-          JournalVisit.init)
-        let assets = try db.rows(
-          """
-          SELECT p.id,p.mediaType,p.duration,p.foodDetected,p.latitude,p.longitude,
-           (coalesce(p.foodLabels,'[]') NOT IN ('','[]') OR coalesce(p.allLabels,'[]') NOT IN ('','[]')) hasLabels
-          FROM photos p WHERE p.visitId=? ORDER BY \(JournalRead.photoOrder)
-          """, args)
-        let photos = assets.compactMap { $0.string("id") }
-        let clips = Dictionary(
-          uniqueKeysWithValues: assets.compactMap { row -> (String, Double)? in
-            guard row.string("mediaType") == "video", let id = row.string("id") else { return nil }
-            return (id, row.double("duration") ?? 0)
-          })
-        var places = try db.rows(
-          "SELECT m.* FROM visit_suggested_restaurants s JOIN michelin_restaurants m ON m.id=s.restaurantId WHERE s.visitId=? ORDER BY s.distance,m.id",
-          args
-        ).map(JournalPlace.init)
-        if let suggested = v?.suggestedID, !places.contains(where: { $0.id == suggested }),
-          let place = try JournalRead.place(db, id: suggested)
-        {
-          places.insert(place, at: 0)
-        }
-        let point = assets.first { $0.double("latitude") != nil && $0.double("longitude") != nil }
-        let zone = point.flatMap { row -> TimeZone? in
-          guard let lat = row.double("latitude"), let lon = row.double("longitude") else {
-            return nil
+      let (v, suggested, photos, places, clips, awaiting, hasDetails, zone) =
+        try await store.database.read {
+          db in
+          let args = [SQLValue.text(id)]
+          let v = try db.rows("\(JournalRead.visitSQL) WHERE v.id=?", args).first.map(
+            JournalVisit.init)
+          let assets = try db.rows(
+            """
+            SELECT p.id,p.mediaType,p.duration,p.foodDetected,p.latitude,p.longitude,
+             (CASE WHEN json_valid(p.allLabels) THEN json_array_length(p.allLabels)>0 ELSE 0 END
+               OR (?2 IS 1 AND p.foodDetected=1 AND CASE WHEN json_valid(p.foodLabels) THEN json_array_length(p.foodLabels)>0 ELSE 0 END)) hasLabels
+            FROM photos p WHERE p.visitId=?1 ORDER BY \(JournalRead.photoOrder)
+            """, args + [.integer(v?.food == true ? 1 : 0)])
+          let photos = assets.compactMap { $0.string("id") }
+          let clips = Dictionary(
+            uniqueKeysWithValues: assets.compactMap { row -> (String, Double)? in
+              guard row.string("mediaType") == "video", let id = row.string("id") else {
+                return nil
+              }
+              return (id, row.double("duration") ?? 0)
+            })
+          let places = try db.rows(
+            "SELECT m.*,s.distance suggestedDistance FROM visit_suggested_restaurants s JOIN michelin_restaurants m ON m.id=s.restaurantId WHERE s.visitId=? ORDER BY s.distance",
+            args
+          ).map(JournalPlace.init)
+          let suggested = try v?.suggestedID.flatMap { id in
+            try db.rows("SELECT * FROM michelin_restaurants WHERE id=?", [.text(id)]).first.map(
+              JournalPlace.init)
           }
-          return JournalTimeZone.find(latitude: lat, longitude: lon)
+          let point = assets.first { $0.double("latitude") != nil && $0.double("longitude") != nil }
+          let zone = point.flatMap { row -> TimeZone? in
+            guard let lat = row.double("latitude"), let lon = row.double("longitude") else {
+              return nil
+            }
+            return JournalTimeZone.find(latitude: lat, longitude: lon)
+          }
+          return (
+            v, suggested, photos, places, clips,
+            assets.filter { $0.int("foodDetected") == nil }.count,
+            assets.contains { $0.int("hasLabels") == 1 }, zone
+          )
         }
-        return (
-          v, photos, places, clips, assets.filter { $0.int("foodDetected") == nil }.count,
-          assets.contains { $0.int("hasLabels") == 1 }, zone
-        )
-      }
       try Task.checkCancellation()
       if visit == nil || notes == visit?.notes { notes = v?.notes ?? "" }
+      primary = suggested
       visit = v
       ids = photos
       guide = places
@@ -330,28 +370,44 @@ private struct JournalVisitContent: View {
     let visitID = id
     do {
       let (food, all) = try await store.database.read { db in
-        func labels(_ column: String) throws -> [SQLRow] {
-          try db.rows(
-            """
-            SELECT json_extract(j.value,'$.label') label,max(json_extract(j.value,'$.confidence')) confidence,count(*) n
-            FROM photos p,json_each(CASE WHEN json_valid(p.\(column)) THEN p.\(column) END) j WHERE p.visitId=? \(column=="foodLabels" ? "AND p.foodDetected=1" : "")
-            GROUP BY label ORDER BY confidence DESC,n DESC,label
-            """, [.text(visitID)])
+        var food = [String: Double]()
+        var other = [String: Double]()
+        var foodOrder = [String]()
+        var otherOrder = [String]()
+        var foodNames = Set<String>()
+        let decoder = JSONDecoder()
+        func decode(_ row: SQLRow, _ column: String) -> [VisitLabel] {
+          guard let data = row.string(column) else { return [] }
+          return (try? decoder.decode([VisitLabel].self, from: Data(data.utf8))) ?? []
         }
-        func format(_ row: SQLRow) -> String {
-          "\(row.string("label") ?? "") \(Int(((row.double("confidence") ?? 0)*100).rounded()))%"
+        try db.forEach(
+          """
+          SELECT p.foodDetected,p.foodLabels,p.allLabels FROM photos p WHERE p.visitId=?
+          ORDER BY \(JournalRead.photoOrder)
+          """, [.text(visitID)]
+        ) { row in
+          try Task.checkCancellation()
+          for item in decode(row, "foodLabels") {
+            foodNames.insert(item.label.lowercased())
+            if row.int("foodDetected") == 1 {
+              if food[item.label] == nil { foodOrder.append(item.label) }
+              food[item.label] = max(food[item.label] ?? item.confidence, item.confidence)
+            }
+          }
+          for item in decode(row, "allLabels") {
+            if other[item.label] == nil { otherOrder.append(item.label) }
+            other[item.label] = max(other[item.label] ?? item.confidence, item.confidence)
+          }
         }
-        let food = try labels("foodLabels")
-        let names = Set(
-          try db.rows(
-            """
-            SELECT DISTINCT lower(json_extract(j.value,'$.label')) label FROM photos p,json_each(CASE WHEN json_valid(p.foodLabels) THEN p.foodLabels END) j WHERE p.visitId=?
-            """, [.text(visitID)]
-          ).compactMap { $0.string("label") })
+        func formatted(_ order: [String], _ values: [String: Double], limit: Int) -> [String] {
+          order.sorted { (values[$0] ?? 0) > (values[$1] ?? 0) }.prefix(limit).map {
+            "\($0) \(Int(((values[$0] ?? 0)*100).rounded()))%"
+          }
+        }
         return (
-          food.prefix(8).map(format),
-          try labels("allLabels").filter { !names.contains($0.string("label")?.lowercased() ?? "") }
-            .map(format)
+          formatted(foodOrder, food, limit: 8),
+          formatted(
+            otherOrder.filter { !foodNames.contains($0.lowercased()) }, other, limit: other.count)
         )
       }
       try Task.checkCancellation()
@@ -364,9 +420,12 @@ private struct JournalVisitContent: View {
     Text(text).font(.caption.weight(.semibold)).foregroundStyle(color).padding(.horizontal, 9)
       .padding(.vertical, 4).background(color.opacity(0.14), in: .capsule)
   }
-  private func award(_ text: String) -> String {
+  private func awardLabel(_ text: String) -> String? {
     let count = JournalPlace.stars(text)
-    return count > 0 ? "\(count) Michelin \(count==1 ? "Star" : "Stars")" : text
+    if count > 0 { return "\(count) Michelin \(count == 1 ? "Star" : "Stars")" }
+    if text.localizedCaseInsensitiveContains("bib") { return "Bib Gourmand" }
+    if text.localizedCaseInsensitiveContains("selected") { return "Michelin Selected" }
+    return nil
   }
   private func dateLabel(_ v: JournalVisit) -> String {
     var date = Date.FormatStyle(date: .complete, time: .omitted)
@@ -394,10 +453,11 @@ private struct JournalVisitContent: View {
     }
   }
   @ViewBuilder private func pendingCards(_ v: JournalVisit) -> some View {
-    let options = JournalNearby.options(guide: guide, maps: maps, visit: v)
-    let choice = selected ?? options.recommended
+    let options = JournalNearby.options(
+      guide: v.name == nil ? guide : [], maps: v.name == nil ? maps : [], visit: v)
+    let choice = selected ?? options.recommended ?? primary
     let checked = choice ?? options.places.first
-    if options.places.isEmpty && v.restaurantID == nil {
+    if options.places.isEmpty && primary == nil && v.name == nil {
       VStack(alignment: .leading, spacing: 10) {
         Label("No Michelin match found", systemImage: "magnifyingglass").font(.subheadline)
         Text(
@@ -406,12 +466,14 @@ private struct JournalVisitContent: View {
         Button("Search Restaurants") { search = true }.buttonStyle(.bordered)
       }
       .frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
-    } else if options.places.count == 1, let place = guide.first, v.restaurantID == nil {
+    } else if options.places.count <= 1, let place = primary, v.name == nil {
       VStack(alignment: .leading, spacing: 7) {
         Label("Michelin Match Found", systemImage: "star.fill").font(.subheadline).foregroundStyle(
           .green)
         Text(place.name).font(.headline)
-        if !place.award.isEmpty { Text(award(place.award)).font(.caption).foregroundStyle(.orange) }
+        if let label = awardLabel(place.award) {
+          Text(label).font(.caption).foregroundStyle(.orange)
+        }
         if !place.cuisine.isEmpty {
           Text(place.cuisine).font(.footnote).foregroundStyle(.secondary)
         }
@@ -437,6 +499,10 @@ private struct JournalVisitContent: View {
         Button("Not in the list?") { search = true }.font(.footnote).frame(
           maxWidth: .infinity, alignment: .trailing)
       }.padding().palateCard()
+    }
+    if options.places.isEmpty || (options.places.count == 1 && primary != nil && v.name == nil) {
+      Button("Not in the list?") { search = true }.font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
     VStack(spacing: 11) {
       Text(choice == nil ? "Is this a restaurant visit?" : "Confirm this restaurant?").font(

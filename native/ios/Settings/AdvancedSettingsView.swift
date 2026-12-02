@@ -62,7 +62,6 @@ struct AdvancedSettingsView: View {
             title: "Recompute Suggestions", symbol: "arrow.triangle.2.circlepath",
             color: SettingsUI.violet
           ) { recompute = true }
-          .disabled(scan.isWorking)
           Label("Uses current Michelin data to find nearby restaurants", systemImage: "info.circle")
             .font(.caption).foregroundStyle(.secondary)
         }
@@ -109,8 +108,8 @@ struct AdvancedSettingsView: View {
             symbol: "trash", color: .red)
           SettingsUI.Action(title: "Reset Everything", color: .red, prominent: true) {
             reset = true
-          }.disabled(scan.isWorking)
-          if scan.isWorking {
+          }.disabled(scan.isWorking || store.dataOperations > 0)
+          if scan.isWorking || store.dataOperations > 0 {
             Text("Finish the current scan or data operation before resetting.").font(.caption)
           }
         }
@@ -145,7 +144,7 @@ struct AdvancedSettingsView: View {
       Button("Cancel", role: .cancel) {}
       Button("Reset Everything", role: .destructive) {
         guard !scan.isWorking else { return }
-        run {
+        run(isReset: true) {
           try await scan.resetJournal(store: store)
           return "Journal reset."
         }
@@ -213,12 +212,15 @@ struct AdvancedSettingsView: View {
       detail)
   }
 
-  private func run(_ action: @escaping @MainActor () async throws -> String) {
+  private func run(isReset: Bool = false, _ action: @escaping @MainActor () async throws -> String)
+  {
     guard !busy else { return }
     busy = true
     Task {
       defer { busy = false }
-      do { message = try await action() } catch { message = error.localizedDescription }
+      do {
+        message = isReset ? try await action() : try await store.withDataOperation(action)
+      } catch { message = error.localizedDescription }
     }
   }
 }

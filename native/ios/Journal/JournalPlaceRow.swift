@@ -23,7 +23,7 @@ struct JournalPlaceRow: View {
       if let date = place.lastVisit {
         HStack {
           Text("Last visit \(date.formatted(date:.abbreviated,time:.omitted))")
-          if !place.previousAward.isEmpty { Text("· Visited at \(place.previousAward)") }
+          if let badge = place.visitedAwardBadge { Text("· Visited at \(badge)") }
         }.font(.footnote).foregroundStyle(.secondary)
       } else if !place.cuisine.isEmpty || !place.location.isEmpty {
         Text([place.cuisine, place.location].filter { !$0.isEmpty }.joined(separator: " · ")).font(

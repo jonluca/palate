@@ -47,7 +47,7 @@ import SwiftUI
         HStack(spacing: 16) {
           stat("01", "Visits", stats.count.formatted(), Self.amber)
           Rectangle().fill(.white.opacity(0.12)).frame(width: 1)
-          stat("02", "Restaurants", stats.restaurants.count.formatted(), .mint)
+          stat("02", "Restaurants", stats.uniqueRestaurants.formatted(), .mint)
         }
         Divider()
         HStack(spacing: 16) {
@@ -134,7 +134,8 @@ import SwiftUI
           ForEach(Self.awards, id: \.self) { name in
             if let places = stats.awards[name] {
               if interactive {
-                JournalStatsAwardRow(name: name, places: places, stats: stats)
+                JournalStatsAwardRow(
+                  name: name, places: places, unique: stats.distinctAwards[name] ?? 0, year: year)
               } else {
                 JournalStatsAwardRow.label(
                   name, places, stats.distinctAwards[name] ?? places.count, false, nil
@@ -174,7 +175,7 @@ import SwiftUI
           ).background(.mint.opacity(0.12), in: .capsule)
         }
       }
-      let cities = JournalStats.ranking(stats.cities).prefix(10)
+      let cities = stats.topCities
       ForEach(cities) { item in
         VStack(spacing: 5) {
           LabeledContent(
@@ -320,10 +321,44 @@ import SwiftUI
       Divider()
     }
   }
+  var deepDive: some View {
+    JournalStatsPanels.panel("Deep Dive", "magnifyingglass", JournalStatsPanels.amber) {
+
+      // A non-lazy grid ensures every tile is included when ImageRenderer exports the full poster.
+      Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+        let values = stats.insightCards(year: year)
+        ForEach(Array(stride(from: 0, to: values.count, by: 2)), id: \.self) {
+          start in
+          GridRow {
+            insight(values[start], start)
+            if start + 1 < values.count {
+              insight(values[start + 1], start + 1)
+            } else {
+              Color.clear.frame(height: 1)
+            }
+          }
+        }
+      }
+    }
+  }
+  private func insight(_ item: JournalStats.Insight, _ index: Int) -> some View {
+    let colors: [Color] = [.orange, .pink, .purple, .yellow, .cyan, .mint, .blue]
+    let color = colors[index % colors.count]
+    return VStack(alignment: .leading, spacing: 5) {
+      Label(item.label, systemImage: item.symbol).font(.caption.weight(.semibold)).foregroundStyle(
+        .secondary)
+      Text(item.value).font(.title3.bold().monospacedDigit()).foregroundStyle(color)
+      Text(item.detail).font(.caption2).foregroundStyle(.secondary)
+    }.frame(maxWidth: .infinity, alignment: .leading).padding(10).background(
+      color.opacity(0.09), in: .rect(cornerRadius: 12))
+  }
 }
 
 private struct JournalStatsAwardRow: View {
-  let name: String, places: [String: Int], stats: JournalStats
+  @Environment(PalateStore.self) private var store
+  let name: String, places: [String: Int], unique: Int, year: Int
+  @State private var rows: [JournalPlace] = []
+  @State private var error: String?
   @State private var expanded = false
   @ScaledMetric private var rowHeight: CGFloat = 58
   var body: some View {
@@ -331,46 +366,47 @@ private struct JournalStatsAwardRow: View {
       Button {
         withAnimation { expanded.toggle() }
       } label: {
-        Self.label(name, places, stats.distinctAwards[name] ?? places.count, true, expanded)
+        Self.label(name, places, unique, true, expanded)
       }.buttonStyle(.plain)
       if expanded {
         ScrollView {
           LazyVStack(spacing: 8) {
-            ForEach(
-              places.keys.sorted {
-                if places[$0] != places[$1] { return (places[$0] ?? 0) > (places[$1] ?? 0) }
-                let a = stats.restaurants[$0]?.name ?? ""
-                let b = stats.restaurants[$1]?.name ?? ""
-                return a == b ? $0 < $1 : a.localizedStandardCompare(b) == .orderedAscending
-              }, id: \.self
-            ) { id in
-              if let place = stats.restaurants[id] {
-                NavigationLink {
-                  JournalRestaurantView(id: id)
-                } label: {
-                  HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text(place.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                      let secondary = [place.cuisine, place.location].compactMap { $0 }.filter {
-                        !$0.isEmpty
-                      }.joined(separator: " • ")
-                      if !secondary.isEmpty {
-                        Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                      }
+            ForEach(rows) { place in
+              NavigationLink {
+                JournalRestaurantView(id: place.id)
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(place.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    let secondary = [place.cuisine, place.location].filter {
+                      !$0.isEmpty
+                    }.joined(separator: " • ")
+                    if !secondary.isEmpty {
+                      Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Spacer()
-                    Text("\(places[id] ?? 0) \(places[id] == 1 ? "visit" : "visits")").font(
-                      .caption)
-                  }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
-                    .secondary.opacity(0.08), in: .rect(cornerRadius: 10))
-                }.buttonStyle(.plain)
-              }
+                  }
+                  Spacer()
+                  Text("\(place.visitCount) \(place.visitCount == 1 ? "visit" : "visits")").font(
+                    .caption)
+                }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
+                  .secondary.opacity(0.08), in: .rect(cornerRadius: 10))
+              }.buttonStyle(.plain)
             }
           }
-        }.frame(height: min(260, CGFloat(places.count) * rowHeight))
+        }.frame(height: min(260, CGFloat(max(1, rows.count)) * rowHeight))
+          .task(id: "\(name)/\(year)/\(store.revision)") {
+            do {
+              let (name, year) = (name, year)
+              let results = try await store.database.read { db in
+                try JournalStats.awardRestaurants(db, bucket: name, year: year == 0 ? nil : year)
+              }
+              try Task.checkCancellation()
+              rows = results
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+          }
 
       }
-    }.padding(.vertical, 8)
+    }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error))
   }
   static func label(
     _ name: String, _ places: [String: Int], _ unique: Int, _ interactive: Bool, _ expanded: Bool?

@@ -44,7 +44,8 @@ enum OpenTableReservations {
         result.append(
           .init(
             detail: url, sourceID: id, restaurantID: item("rid"), name: name, dateText: date?[2],
-            status: spans.first { $0.localizedCaseInsensitiveContains("reservation") },
+            status: spans.first(where: canceled)
+              ?? spans.first { $0.localizedCaseInsensitiveContains("reservation") },
             seats: date.flatMap { Int($0[1]) }))
       }
     }
@@ -56,6 +57,11 @@ enum OpenTableReservations {
         && doc.attribute("aria-disabled", on: $0) != "true"
     }
     return Page(cards: result, hasNext: hasNext)
+  }
+
+  private static func canceled(_ value: String) -> Bool {
+    value.range(of: #"\bcancell?ed\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+      || value.lowercased() == "cancel"
   }
 
   private static func parse(_ card: Card, _ data: Data?) throws -> ProviderBooking? {
@@ -72,8 +78,8 @@ enum OpenTableReservations {
       throw ReservationHTTP.signIn(.openTable)
     }
     let detail = field("reservation-date-time")
-    let status = (field("reservation-state") ?? card.status ?? "").lowercased()
-    guard !status.contains("cancel"), let name = field("restaurant-name") ?? card.name,
+    let states = [field("reservation-state"), card.status].compactMap { $0 }
+    guard !states.contains(where: canceled), let name = field("restaurant-name") ?? card.name,
       !name.isEmpty
     else { return nil }
     let dateText = card.dateText ?? detail ?? ""

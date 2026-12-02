@@ -50,7 +50,7 @@ struct PalateRootView: View {
           NavigationStack(path: $path) {
             JournalHomeView(
               initialPage: session.initialPage, onReview: { navigation.tab = .review }
-            ).navigationDestination(
+            ).modifier(JournalTabRootVisibility()).navigationDestination(
               for: Link.self
             ) { link in
               let route = link.path
@@ -67,7 +67,7 @@ struct PalateRootView: View {
             }
           }.tabItem { Label("Restaurants", systemImage: "fork.knife") }.tag(
             PalateNavigation.Tab.restaurants)
-          NavigationStack { JournalReviewView() }.tabItem {
+          NavigationStack { JournalReviewView().modifier(JournalTabRootVisibility()) }.tabItem {
             Label {
               Text("Review")
             } icon: {
@@ -76,7 +76,7 @@ struct PalateRootView: View {
               ).environment(\.symbolVariants, .none)
             }
           }.tag(PalateNavigation.Tab.review)
-          NavigationStack { JournalStatsView() }.tabItem {
+          NavigationStack { JournalStatsView().modifier(JournalTabRootVisibility()) }.tabItem {
             Label {
               Text("Stats")
             } icon: {
@@ -84,7 +84,7 @@ struct PalateRootView: View {
                 .environment(\.symbolVariants, .none)
             }
           }.tag(PalateNavigation.Tab.stats)
-          NavigationStack { PalateSettingsView() }.tabItem {
+          NavigationStack { PalateSettingsView().modifier(JournalTabRootVisibility()) }.tabItem {
             Label {
               Text("Settings")
             } icon: {

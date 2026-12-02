@@ -6,16 +6,16 @@ struct PhotoDeepScanView: View {
   @State private var confirm = false
   @State private var started = false
 
+  private var running: Bool { started && scan.activity == .vision && scan.visionVisitID == nil }
+
   var body: some View {
     Group {
-      if (scan.pendingCount ?? 0) > 0 || scan.activity == .vision
-        || (started && (scan.failure != nil || scan.message != nil))
-      {
+      if (scan.pendingCount ?? 0) > 0 || running {
         SettingsUI.Card {
           SettingsUI.Row(
             title: "Deep Scan Photos", detail: "Thoroughly check remaining photos for missed food",
             symbol: "eye.fill", color: .pink)
-          if scan.activity == .vision {
+          if running {
             ProgressView(value: scan.fraction).tint(.pink)
               .accessibilityLabel("Deep scan progress")
             Text(scan.detail.isEmpty ? "Preparing photos…" : scan.detail).font(.footnote)
@@ -25,11 +25,16 @@ struct PhotoDeepScanView: View {
               confirm = true
             }
             .disabled(scan.isWorking || (scan.pendingCount ?? 0) == 0)
-            if started, let result = scan.failure ?? scan.message {
-              Text(result).font(.footnote).foregroundStyle(.secondary)
-            }
+
           }
         }
+      }
+      if started, scan.activity == .idle, let result = scan.failure ?? scan.message {
+        Text(result).font(.footnote).foregroundStyle(.secondary)
+          .task(id: result) {
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled { started = false }
+          }
       }
     }
     .alert("Deep Scan Photos", isPresented: $confirm) {

@@ -2,17 +2,16 @@ import SwiftUI
 
 struct ExpandedJournalStatsMap: View {
   let points: [JournalStats.Destination]
-  @State private var restaurant: String?
+  let open: (String) -> Void
 
   @Environment(\.dismiss) private var dismiss
   var body: some View {
     NavigationStack {
-      JournalStatsMap(points: points) { restaurant = $0 }.ignoresSafeArea()
+      JournalStatsMap(points: points, open: open).ignoresSafeArea()
         .overlay(alignment: .topTrailing) {
           Button("Done") { dismiss() }.buttonStyle(.borderedProminent).padding()
         }
         .toolbar(.hidden, for: .navigationBar)
-        .navigationDestination(item: $restaurant) { JournalRestaurantView(id: $0) }
     }
   }
 }

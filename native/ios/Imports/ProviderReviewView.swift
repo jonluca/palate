@@ -6,6 +6,7 @@ struct ProviderReviewView: View {
   @State private var browser: ReservationBrowser?
   @State private var bookings: [ProviderBooking]?
   @State private var busy = false
+  @State private var automaticFailure: String?
   @State private var message: String?
   @State private var error: String?
   @State private var operation: Task<Void, Never>?
@@ -62,10 +63,10 @@ struct ProviderReviewView: View {
             }
           }
           SettingsUI.Action(
-            title: "Approve All (\(bookings.filter(\.located).count))",
+            title: "Approve All (\(bookings.count))",
             symbol: "checkmark.circle.fill", prominent: true
           ) { confirmAll = true }
-          .disabled(busy || !bookings.contains(where: \.located))
+          .disabled(busy || bookings.isEmpty)
         } else {
           if busy {
             if let browser, browser.capturedCount > 0 {
@@ -113,7 +114,7 @@ struct ProviderReviewView: View {
     .toolbar(.hidden, for: .tabBar)
     .alert("Approve All \(provider.rawValue) Reservations", isPresented: $confirmAll) {
       Button("Cancel", role: .cancel) {}
-      Button("Approve All") { apply(bookings?.filter(\.located) ?? [], dismiss: false) }
+      Button("Approve All") { apply(bookings ?? [], dismiss: false) }
     } message: {
       Text(
         "Import these approved reservations as confirmed visits? Existing imports and overlapping visits will be deduped."
@@ -136,6 +137,12 @@ struct ProviderReviewView: View {
         self.error = error.localizedDescription
       }
       browser = ReservationBrowser(provider: provider)
+    }
+    .onChange(of: browser?.historyPage) { _, page in
+      if let page, page > 0 { readOpenedHistory() }
+    }
+    .onChange(of: browser?.showsSignedInHistory) { _, ready in
+      if ready == true { readOpenedHistory() }
     }
     .onDisappear { operation?.cancel() }
     .alert(
@@ -172,6 +179,7 @@ struct ProviderReviewView: View {
         "Review \(rows.count) captured reservation\(rows.count == 1 ? "" : "s") before importing."
     }
     if busy { return "Preparing reservations for review..." }
+    if let automaticFailure { return automaticFailure }
     switch provider {
     case .resy:
       return browser?.showsSignedInHistory == true
@@ -190,6 +198,7 @@ struct ProviderReviewView: View {
     bookings = nil
     captured = 0
     reviewSummary = nil
+    automaticFailure = nil
     message = nil
     if let browser {
       browser.webView.load(URLRequest(url: provider.account))
@@ -246,7 +255,7 @@ struct ProviderReviewView: View {
                   }
                   SettingsUI.Action(title: "Approve", symbol: "plus.circle.fill", prominent: true) {
                     apply([booking], dismiss: false)
-                  }.disabled(!booking.located)
+                  }
                 }
               }
             }
@@ -256,25 +265,41 @@ struct ProviderReviewView: View {
     }.disabled(busy)
   }
 
-  private func fetch(_ browser: ReservationBrowser) {
+  private func readOpenedHistory() {
+    guard let browser, provider != .resy, bookings == nil, !busy else { return }
+    fetch(browser, automatic: true)
+  }
+
+  private func fetch(_ browser: ReservationBrowser, automatic: Bool = false) {
     guard !busy else { return }
     busy = true
+    automaticFailure = nil
     operation = Task {
       defer { busy = false }
       do {
-        let rows = try await browser.read()
-        let prepared = try await ReservationHistory.review(rows, in: store.database)
-        let found = prepared.rows
-        try Task.checkCancellation()
-        try await ReservationImport.saveReview(found, provider: provider, database: store.database)
-        try Task.checkCancellation()
-        reviewSummary = (
-          prepared.invalid + browser.unreadableCount, prepared.confirmed, prepared.dismissed
-        )
-        captured = found.count
-        bookings = found
-        message = "\(found.count) to review from \(rows.count) past reservations."
-      } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        try await store.withDataOperation {
+          let rows = try await browser.read()
+          let prepared = try await ReservationHistory.review(rows, in: store.database)
+          let found = prepared.rows
+          try Task.checkCancellation()
+          try await ReservationImport.saveReview(
+            found, provider: provider, database: store.database)
+          try Task.checkCancellation()
+          reviewSummary = (
+            prepared.invalid + browser.unreadableCount, prepared.confirmed, prepared.dismissed
+          )
+          captured = found.count
+          bookings = found
+          message = "\(found.count) to review from \(rows.count) past reservations."
+        }
+      } catch {
+        guard !Task.isCancelled else { return }
+        if automatic {
+          automaticFailure = error.localizedDescription
+        } else {
+          self.error = error.localizedDescription
+        }
+      }
     }
   }
 
@@ -284,12 +309,29 @@ struct ProviderReviewView: View {
     operation = Task {
       defer { busy = false }
       do {
-        let completed = try await ReservationImport.apply(
-          rows, provider: provider, dismiss: dismiss, database: store.database)
+        let (completed, unavailable) = try await store.withDataOperation {
+          var candidates = rows
+          if !dismiss {
+            let missing = rows.filter { !$0.located }
+            if !missing.isEmpty {
+              let retry = try await ReservationHistory.review(missing, in: store.database)
+              let resolved = Dictionary(uniqueKeysWithValues: retry.rows.map { ($0.id, $0) })
+              candidates = rows.map { resolved[$0.id] ?? $0 }
+            }
+          }
+          let completed = try await ReservationImport.apply(
+            candidates, provider: provider, dismiss: dismiss, database: store.database)
+          return (completed, candidates.filter { !$0.located && !completed.contains($0.id) }.count)
+        }
         store.changed()
-        bookings?.removeAll { completed.contains($0.id) }
+        let reviewed = Set(rows.map(\.id))
+        bookings?.removeAll { reviewed.contains($0.id) }
         message =
           dismiss ? "Dismissed \(completed.count)." : "Processed \(completed.count) reservations."
+        if !dismiss && unavailable > 0 {
+          message =
+            "\(completed.count) processed. \(unavailable) skipped because a location could not be found."
+        }
       } catch { self.error = error.localizedDescription }
     }
   }

@@ -68,14 +68,15 @@ struct OnboardingCalendars: View {
       if authorized {
         let available = await PalateCalendar.shared.choices()
         guard !Task.isCancelled else { return }
-        choices = available
+        func normallyExcluded(_ item: PalateCalendar.Choice) -> Bool {
+          let text = (item.title + " " + item.source).lowercased()
+          return text.contains("holiday") || text.contains("flight")
+        }
+        choices = available.filter { !normallyExcluded($0) } + available.filter(normallyExcluded)
         if selection == nil && !available.isEmpty {
           save(
             Set(
-              available.filter { item in
-                let text = (item.title + " " + item.source).lowercased()
-                return !text.contains("holiday") && !text.contains("flight")
-              }.map(\.id)))
+              available.filter { !normallyExcluded($0) }.map(\.id)))
         }
       }
       loaded = true

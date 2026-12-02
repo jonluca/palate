@@ -17,7 +17,13 @@ struct PhotoKeywordsView: View {
   @State private var removing: Keyword?
   @State private var labeled = 0
   @State private var classified: Int?
-  @State private var working = false
+  private enum Operation: Hashable {
+    case add
+    case toggle(Int)
+    case remove(Int)
+    case reset, reclassify
+  }
+  @State private var operations: Set<Operation> = []
   @State private var notice: String?
   @State private var confirmReset = false
 
@@ -48,7 +54,9 @@ struct PhotoKeywordsView: View {
               SettingsUI.background, in: .rect(cornerRadius: 10))
           Button(action: add) { Image(systemName: "plus").frame(minWidth: 32, minHeight: 32) }
             .buttonStyle(.borderedProminent).tint(.orange).accessibilityLabel("Add keyword")
-            .disabled(newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(
+              newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || operations.contains(.add))
         }
         ScrollView {
           Flow {
@@ -78,10 +86,10 @@ struct PhotoKeywordsView: View {
           SettingsUI.Action(
             title: "Reclassify", symbol: "arrow.triangle.2.circlepath", color: .orange
           ) { confirmReclassify = true }
-          .disabled(labeled == 0)
+          .disabled(scan.isWorking || operations.contains(.reclassify) || labeled == 0)
           SettingsUI.Action(title: "Reset", symbol: "arrow.counterclockwise", color: .gray) {
             confirmReset = true
-          }
+          }.disabled(operations.contains(.reset))
         }
         Label("Tap to toggle, long-press custom keywords to remove", systemImage: "info.circle")
           .font(.caption).foregroundStyle(.secondary)
@@ -91,73 +99,73 @@ struct PhotoKeywordsView: View {
         }
       }
       if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-    }.disabled(working || scan.isWorking)
-      .task(id: store.revision) { await reload() }
-      .task(id: expanded ? store.revision : nil) {
-        guard expanded else { return }
-        do {
-          labeled = try await store.database.read { db in
-            try db.rows("SELECT count(*) AS n FROM photos WHERE allLabels IS NOT NULL").first?.int(
-              "n") ?? 0
-          }
-        } catch { notice = error.localizedDescription }
-      }
-      .alert("Reset to Defaults", isPresented: $confirmReset) {
-        Button("Cancel", role: .cancel) {}
-        Button("Reset", role: .destructive) {
-          mutate {
-            try await store.database.write { db in
-              try db.execute("DELETE FROM food_keywords WHERE isBuiltIn=0")
-              try db.execute("UPDATE food_keywords SET enabled=1 WHERE isBuiltIn=1")
-            }
+    }
+    .task(id: store.revision) { await reload() }
+    .task(id: expanded ? store.revision : nil) {
+      guard expanded else { return }
+      do {
+        labeled = try await store.database.read { db in
+          try db.rows("SELECT count(*) AS n FROM photos WHERE allLabels IS NOT NULL").first?.int(
+            "n") ?? 0
+        }
+      } catch { notice = error.localizedDescription }
+    }
+    .alert("Reset to Defaults", isPresented: $confirmReset) {
+      Button("Cancel", role: .cancel) {}
+      Button("Reset", role: .destructive) {
+        mutate(.reset) {
+          try await store.database.write { db in
+            try db.execute("DELETE FROM food_keywords WHERE isBuiltIn=0")
+            try db.execute("UPDATE food_keywords SET enabled=1 WHERE isBuiltIn=1")
           }
         }
-      } message: {
-        Text("This will re-enable all built-in keywords and remove any custom keywords you added.")
       }
-      .alert(
-        "Remove Keyword",
-        isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-        presenting: removing
-      ) { item in
-        Button("Cancel", role: .cancel) {}
-        Button("Remove", role: .destructive) {
-          mutate {
-            try await store.database.write {
-              try $0.execute(
-                "DELETE FROM food_keywords WHERE id=? AND isBuiltIn=0", [.integer(Int64(item.id))])
-            }
+    } message: {
+      Text("This will re-enable all built-in keywords and remove any custom keywords you added.")
+    }
+    .alert(
+      "Remove Keyword",
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+      presenting: removing
+    ) { item in
+      Button("Cancel", role: .cancel) {}
+      Button("Remove", role: .destructive) {
+        mutate(.remove(item.id)) {
+          try await store.database.write {
+            try $0.execute(
+              "DELETE FROM food_keywords WHERE id=? AND isBuiltIn=0", [.integer(Int64(item.id))])
           }
         }
-      } message: { item in
-        Text("Remove “\(item.name)” from food detection?")
       }
-      .alert("Reclassify Photos", isPresented: $confirmReclassify) {
-        Button("Cancel", role: .cancel) {}
-        Button("Reclassify") {
-          mutate {
-            classified = 0
-            defer { classified = nil }
-            let (updates, continuation) = AsyncStream.makeStream(
-              of: Int.self, bufferingPolicy: .bufferingNewest(1))
-            let progress = Task { for await value in updates { classified = value } }
-            defer {
-              continuation.finish()
-              progress.cancel()
-            }
-            let count = try await Self.reclassify(database: store.database, progress: continuation)
-            notice = "Reclassified \(count.formatted()) photos"
+    } message: { item in
+      Text("Remove “\(item.name)” from food detection?")
+    }
+    .alert("Reclassify Photos", isPresented: $confirmReclassify) {
+      Button("Cancel", role: .cancel) {}
+      Button("Reclassify") {
+        mutate(.reclassify) {
+          classified = 0
+          defer { classified = nil }
+          let (updates, continuation) = AsyncStream.makeStream(
+            of: Int.self, bufferingPolicy: .bufferingNewest(1))
+          let progress = Task { for await value in updates { classified = value } }
+          defer {
+            continuation.finish()
+            progress.cancel()
           }
+          let count = try await Self.reclassify(database: store.database, progress: continuation)
+          notice = "Reclassified \(count.formatted()) photos"
         }
-      } message: {
-        Text(
-          "This will re-evaluate \(labeled.formatted()) photos with the current keyword settings. This may take a while."
-        )
       }
+    } message: {
+      Text(
+        "This will re-evaluate \(labeled.formatted()) photos with the current keyword settings. This may take a while."
+      )
+    }
   }
 
   private func toggle(_ keyword: Keyword) {
-    mutate {
+    mutate(.toggle(keyword.id)) {
       try await store.database.write {
         try $0.execute(
           "UPDATE food_keywords SET enabled=? WHERE id=?",
@@ -210,7 +218,7 @@ struct PhotoKeywordsView: View {
       notice = "Keyword already exists"
       return
     }
-    mutate {
+    mutate(.add) {
       try await store.database.write { db in
         try db.execute(
           "INSERT INTO food_keywords(keyword,enabled,isBuiltIn,createdAt) VALUES(?,1,0,?)",
@@ -220,14 +228,21 @@ struct PhotoKeywordsView: View {
     }
   }
 
-  private func mutate(_ action: @escaping @MainActor () async throws -> Void) {
-    guard !working, !scan.isWorking else { return }
-    working = true
+  private func mutate(
+    _ operation: Operation, _ action: @escaping @MainActor () async throws -> Void
+  ) {
+    guard operation != .reclassify || !scan.isWorking, operations.insert(operation).inserted else {
+      return
+    }
     notice = nil
     Task {
-      defer { working = false }
+      defer { operations.remove(operation) }
       do {
-        try await scan.withKeywordChanges(action)
+        if operation == .reclassify {
+          try await scan.withKeywordChanges(action)
+        } else {
+          try await store.withDataOperation(action)
+        }
         store.changed()
 
       } catch { notice = error.localizedDescription }
@@ -268,6 +283,7 @@ struct PhotoKeywordsView: View {
         guard let last = page.last?.int("rowid") else { break }
         cursor = Int64(last)
         for row in page {
+          count += 1
           guard let id = row.string("id"), let raw = row.string("allLabels"),
             let labels = try? JSONDecoder().decode(
               [PhotoFoodAnalyzer.Label].self, from: Data(raw.utf8))
@@ -285,7 +301,6 @@ struct PhotoKeywordsView: View {
               .integer(matches.isEmpty ? 0 : 1), payload,
               matches.map(\.confidence).max().map { .real(Double($0)) } ?? .null, .text(id),
             ])
-          count += 1
         }
         progress.yield(count)
       }

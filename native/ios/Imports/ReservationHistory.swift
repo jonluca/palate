@@ -167,6 +167,10 @@ enum ReservationHistory {
           row.startTime = date.timeIntervalSince1970 * 1000
           row.endTime = row.startTime + duration
         }
+        if row.startTime > Date.now.timeIntervalSince1970 * 1000 {
+          review.invalid += 1
+          return nil
+        }
         if let reason = try ReservationImport.exclusion(row, db: db) {
           review.skip(reason)
           return nil

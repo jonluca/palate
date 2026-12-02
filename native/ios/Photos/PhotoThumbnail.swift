@@ -48,6 +48,9 @@ final class ThumbnailImageView: UIImageView {
   private var key: PhotoAssetThumbnailRequestKey?
   private var request: PhotoAssetThumbnailRequestToken?
   private var hasImage = false
+  private var generation: UInt = 0
+  private var retry = PhotoAssetThumbnailRetryPolicy()
+  private var retryTask: Task<Void, Never>?
 
   init() {
     super.init(frame: .zero)
@@ -85,6 +88,10 @@ final class ThumbnailImageView: UIImageView {
   }
 
   func stop() {
+    generation &+= 1
+    retryTask?.cancel()
+    retryTask = nil
+    retry.reset()
     request?.cancel()
     request = nil
     key = nil
@@ -92,7 +99,7 @@ final class ThumbnailImageView: UIImageView {
   }
 
   @objc private func invalidate() {
-    key = nil
+    stop()
     load()
   }
 
@@ -107,18 +114,34 @@ final class ThumbnailImageView: UIImageView {
       let next = PhotoThumbnail.key(id, size: bounds.size, scale: scale, fill: fill),
       key != next
     else { return }
+    retry.reset()
+    start(next)
+  }
+
+  private func start(_ next: PhotoAssetThumbnailRequestKey) {
+    generation &+= 1
+    let issued = generation
+    retryTask?.cancel()
+    retryTask = nil
     request?.cancel()
     key = next
     request = PhotoAssetThumbnailStore.shared.requestThumbnailOnMainActor(for: next) {
       [weak self] event in
-      guard let self, key == next else { return }
+      guard let self, generation == issued, key == next else { return }
       switch event {
-      case .image(let result, _):
+      case .image(let result, let degraded):
+        if !degraded { retry.reset() }
         hasImage = true
         contentMode = fill ? .scaleAspectFill : .scaleAspectFit
         image = result
-      case .failure:
-        if !hasImage { placeholder() }
+      case .failure(let error):
+        placeholder()
+        guard retry.consumeRetry(for: error) else { return }
+        retryTask = Task { [weak self] in
+          do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+          guard let self, generation == issued, key == next, window != nil else { return }
+          start(next)
+        }
       }
     }
   }

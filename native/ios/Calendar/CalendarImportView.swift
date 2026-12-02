@@ -99,7 +99,7 @@ struct CalendarImportView: View {
       ) { _ in Task { await load() } }
       .alert("Import All Calendar Events", isPresented: $confirmAll) {
         Button("Cancel", role: .cancel) {}
-        Button("Import All") { accept(candidates) }
+        Button("Import All") { accept(candidates, useSelections: false) }
       } message: {
         Text(
           "This will create \(candidates.count.formatted()) visits from calendar events that match Michelin restaurants."
@@ -174,7 +174,9 @@ struct CalendarImportView: View {
             busy = true
             defer { busy = false }
             do {
-              try await PalateCalendar.shared.dismiss(item.id, store: store)
+              try await store.withDataOperation {
+                try await PalateCalendar.shared.dismiss(item.id, store: store)
+              }
               candidates.removeAll { $0.id == item.id }
             } catch { message = error.localizedDescription }
           }
@@ -196,13 +198,15 @@ struct CalendarImportView: View {
     }
     loading = false
   }
-  private func accept(_ items: [CalendarCandidate]) {
-    let choices = items.map { ($0, selected($0)) }
+  private func accept(_ items: [CalendarCandidate], useSelections: Bool = true) {
+    let choices = items.map { ($0, useSelections ? selected($0) : $0.restaurants.first?.id ?? "") }
     Task {
       busy = true
       defer { busy = false }
       do {
-        let count = try await PalateCalendar.shared.accept(choices, store: store)
+        let count = try await store.withDataOperation {
+          try await PalateCalendar.shared.accept(choices, store: store)
+        }
         if count > 0 { PalateReporting.event("calendar_imported", fields: ["event_count": count]) }
         await load()
         message = "\(count) visits imported."

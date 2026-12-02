@@ -12,12 +12,14 @@ actor JournalGooglePlaces {
       case formattedAddress = "formatted_address"
       case formattedPhoneNumber = "formatted_phone_number"
       case internationalPhoneNumber = "international_phone_number"
+      case rating
       case priceLevel = "price_level"
     }
     let placeID, name: String
     let geometry: Geometry
     let vicinity, formattedAddress, formattedPhoneNumber, internationalPhoneNumber,
       website: String?
+    let rating: Double?
     let priceLevel: Int?
   }
   private struct Response: Decodable {

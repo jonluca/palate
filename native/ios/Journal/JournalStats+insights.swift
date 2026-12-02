@@ -23,11 +23,16 @@ extension JournalStats {
   }
   var topCountries: ArraySlice<Ranked> {
     var totals = [String: Int]()
-    for city in Self.ranking(cities).prefix(10) {
+    var order = [String]()
+    for city in topCities {
       let fields = city.label.components(separatedBy: ", ")
-      if fields.count > 1, let country = fields.last { totals[country, default: 0] += city.count }
+      if fields.count > 1, let country = fields.last {
+        if totals[country] == nil { order.append(country) }
+        totals[country, default: 0] += city.count
+      }
     }
-    return Self.ranking(totals).prefix(5)
+    return order.map { Ranked(label: $0, count: totals[$0] ?? 0) }.sorted { $0.count > $1.count }
+      .prefix(5)
   }
 
   var seasonTotals: [Ranked] {
@@ -53,42 +58,52 @@ extension JournalStats {
     guard count > 0 else { return [] }
     func ratio(_ numerator: Int, _ denominator: Int, percent: Bool = false) -> String {
       let n = Double(numerator) / Double(max(1, denominator))
-      return percent
-        ? n.formatted(.percent.precision(.fractionLength(0)))
-        : n.formatted(.number.precision(.fractionLength(0...1)))
+      if percent { return "\(Int((n * 100).rounded()))%" }
+      // Preserve toFixed(1) on the actual binary ratio, including exact half and just-below-half values.
+      let scaled = n * 10
+      let lower = scaled.rounded(.down)
+      let residual = (-scaled).addingProduct(n, 10)
+      let rounded = scaled - lower == 0.5 ? lower + (residual < 0 ? 0 : 1) : scaled.rounded()
+      return (rounded / 10).formatted(.number.precision(.fractionLength(0...1)))
     }
-    let spots = restaurants.count
-    let returning = restaurants.values.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
+    let spots = uniqueRestaurants
+    let returning = returningVisits
     let starred = ["1 Star", "2 Stars", "3 Stars"].reduce(0) {
       $0 + (awards[$1]?.values.reduce(0, +) ?? 0)
     }
     var cards = [Insight]()
     if spots > 0 {
       cards.append(
-        .init("Avg visits per spot", ratio(count, spots), "\(spots) restaurants", "fork.knife"))
+        .init(
+          "Avg visits per spot", ratio(count, spots), "\(spots.formatted()) restaurants",
+          "fork.knife"))
     }
     cards.append(
       .init(
-        "Revisit rate", ratio(returning, count, percent: true), "\(returning) visits to favorites",
+        "Revisit rate", ratio(returning, count, percent: true),
+        "\(returning.formatted()) visits to favorites",
         "arrow.triangle.2.circlepath"))
     if spots > 0 {
       cards.append(
         .init(
-          "Discovery rate", ratio(spots, count, percent: true), "\(spots) new spots", "safari.fill")
+          "Discovery rate", ratio(spots, count, percent: true), "\(spots.formatted()) new spots",
+          "safari.fill")
       )
     }
     cards.append(
       .init(
         "Michelin Guide share", ratio(guideVisits, count, percent: true),
-        "\(guideVisits) guide visits", "star.fill"))
+        "\(guideVisits.formatted()) guide visits", "star.fill"))
     if starred > 0 {
       cards.append(
-        .init("Avg star rating", ratio(stars, starred), "\(starred) starred visits", "sparkles"))
+        .init(
+          "Avg star rating", ratio(stars, starred), "\(starred.formatted()) starred visits",
+          "sparkles"))
     }
-    cards.append(.init("Photos per visit", ratio(photos, count), "\(photos) photos", "camera.fill"))
-    if let top = restaurants.values.sorted(by: {
-      $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count
-    }).first, top.count > 1 {
+    cards.append(
+      .init("Photos per visit", ratio(photos, count), "\(photos.formatted()) photos", "camera.fill")
+    )
+    if let top = favorite {
       cards.append(
         .init("Top spot share", ratio(top.count, count, percent: true), top.name, "heart.fill"))
     }
@@ -100,14 +115,14 @@ extension JournalStats {
     if !cities.isEmpty && spots > 0 {
       cards.append(
         .init(
-          "Restaurants per city", ratio(spots, cities.count), "\(cities.count) cities",
+          "Restaurants per city", ratio(spots, cities.count), "\(cities.count.formatted()) cities",
           "building.2.fill"))
     }
     if !cards.count.isMultiple(of: 2) {
       cards.append(
         .init(
           "Visits per active month", ratio(count, months.count),
-          "\(months.count) active months" + period, "calendar"))
+          "\(months.count.formatted()) active months" + period, "calendar"))
     }
     return cards
   }

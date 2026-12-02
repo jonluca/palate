@@ -15,6 +15,14 @@ import os
     try await database.prepare()
   }
 
+  private(set) var dataOperations = 0
+
+  func withDataOperation<T>(_ operation: @MainActor () async throws -> T) async rethrows -> T {
+    dataOperations += 1
+    defer { dataOperations -= 1 }
+    return try await operation()
+  }
+
   func changed() { revision &+= 1 }
 
   func reset() async throws {

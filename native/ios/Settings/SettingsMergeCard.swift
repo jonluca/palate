@@ -64,7 +64,7 @@ struct SettingsMergeCard: View {
     var result = [Batch]()
     var group: Batch?
     var lastRestaurant: String?
-    var previousEnd = -Double.infinity
+    var groupEnd = -Double.infinity
     try db.forEach(
       """
       SELECT v.id,v.restaurantId,r.name,v.startTime,v.endTime FROM visits v JOIN restaurants r ON r.id=v.restaurantId
@@ -74,13 +74,14 @@ struct SettingsMergeCard: View {
       guard let id = row.string("id"), let restaurant = row.string("restaurantId"),
         let start = row.double("startTime"), let end = row.double("endTime")
       else { return }
-      if restaurant != lastRestaurant || start - previousEnd > 43_200_000 {
+      if restaurant != lastRestaurant || start - groupEnd > 43_200_000 {
         if let group, group.visits.count > 1 { result.append(group) }
+        groupEnd = end
         group = Batch(name: row.string("name") ?? "", visits: [])
       }
       group?.visits.append(id)
       lastRestaurant = restaurant
-      previousEnd = end
+      groupEnd = max(groupEnd, end)
     }
     if let group, group.visits.count > 1 { result.append(group) }
     return result
@@ -92,13 +93,15 @@ struct SettingsMergeCard: View {
     Task {
       defer { busy = false }
       do {
-        try await store.database.write { db in
-          guard try Self.groups(db) == approved else {
-            throw StorageError("The visits changed. Review the updated groups and try again.")
-          }
-          for group in approved {
-            for source in group.visits.dropFirst() {
-              try JournalWrite.merge(db, target: group.id, source: source)
+        try await store.withDataOperation {
+          try await store.database.write { db in
+            guard try Self.groups(db) == approved else {
+              throw StorageError("The visits changed. Review the updated groups and try again.")
+            }
+            for group in approved {
+              for source in group.visits.dropFirst() {
+                try JournalWrite.merge(db, target: group.id, source: source)
+              }
             }
           }
         }

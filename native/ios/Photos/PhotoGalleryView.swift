@@ -7,6 +7,7 @@ struct PhotoGalleryView: View {
   let assetIDs: [String]
   @State private var selected: String
   @State private var player: AVPlayer?
+  @State private var loop: AVPlayerLooper?
   @State private var playerID: String?
   @State private var videoRequest: PHImageRequestID?
   @State private var generation = UUID()
@@ -166,7 +167,8 @@ struct PhotoGalleryView: View {
           guard let item, generation == token, selected == id else { return }
           videoRequest = nil
           playerID = id
-          let playback = AVPlayer(playerItem: item)
+          let playback = AVQueuePlayer()
+          loop = AVPlayerLooper(player: playback, templateItem: item)
           player = playback
           playback.play()
         }
@@ -182,6 +184,8 @@ struct PhotoGalleryView: View {
     if let videoRequest { PHImageManager.default().cancelImageRequest(videoRequest) }
     videoRequest = nil
     player?.pause()
+    loop?.disableLooping()
+    loop = nil
     player = nil
     playerID = nil
   }

@@ -71,8 +71,10 @@ struct PhotoScanView: View {
                   .disabled(scan.isWorking)
                 }
                 if !initial, (scan.pendingCount ?? 0) > 0 {
-                  SettingsUI.Action(title: "Deep Scan All Photos") { scan.analyze(store: store) }
-                    .disabled(scan.isWorking)
+                  SettingsUI.Action(title: "Deep Scan All Photos") {
+                    scan.analyze(store: store, completesScan: true)
+                  }
+                  .disabled(scan.isWorking)
                 }
               }
               if let failure = scan.failure { Text(failure).font(.footnote).foregroundStyle(.red) }

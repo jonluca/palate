@@ -23,6 +23,7 @@ actor PhotoFoodAnalyzer {
   private struct Candidate: Sendable {
     let id: String
     let visit: String?
+    var wave = 0
   }
 
   private struct Detection: Sendable {
@@ -54,10 +55,12 @@ actor PhotoFoodAnalyzer {
     var failed = 0
     var food = 0
     var positiveVisits = Set<String>()
+    let adaptive = PhotoAssetVisitFoodDetectionStrategy.resolve() == .rank3BulkTailV1
     // A sampled plan is read once so a successful negative result cannot shift the next
     // candidate's rank on a subsequent page. Deep scans page the live pending index.
     let plan: [Candidate] =
       if case .quick = scope { try await Self.samplePlan(database) } else { [] }
+    var retries: [Candidate] = []
     var index = 0
     var attemptedAutomatic = Set<String>()
     let total: Int
@@ -69,18 +72,26 @@ actor PhotoFoodAnalyzer {
       try Task.checkCancellation()
       if automatic, started.duration(to: .now) >= .seconds(30) { break }
       let page: [Candidate]
-      switch scope {
-      case .quick:
-        guard index < plan.count else {
-          return Result(analyzed: processed, failed: failed, food: food)
+      if !retries.isEmpty {
+        try await Task.sleep(for: .milliseconds(250))
+        page = retries
+        retries = []
+      } else {
+        switch scope {
+        case .quick:
+          guard index < plan.count else {
+            return Result(analyzed: processed, failed: failed, food: food)
+          }
+          var end = index
+          let wave = plan[index].wave
+          while end < min(index + 64, plan.count), plan[end].wave == wave { end += 1 }
+          page = plan[index..<end].filter { !adaptive || !positiveVisits.contains($0.visit ?? "") }
+          index = end
+          if page.isEmpty { continue }
+        default:
+          page = try await Self.pendingPage(database, scope: scope, excluding: attemptedAutomatic)
+          if page.isEmpty { return Result(analyzed: processed, failed: failed, food: food) }
         }
-        let end = min(index + 64, plan.count)
-        page = plan[index..<end].filter { entry in !positiveVisits.contains(entry.visit ?? "") }
-        index = end
-        if page.isEmpty { continue }
-      default:
-        page = try await Self.pendingPage(database, scope: scope, excluding: attemptedAutomatic)
-        if page.isEmpty { return Result(analyzed: processed, failed: failed, food: food) }
       }
       let ids = page.map(\.id)
       let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
@@ -112,7 +123,7 @@ actor PhotoFoodAnalyzer {
       }
       let success = Set(detections.map(\.id))
       let misses = ids.filter { !success.contains($0) }
-      try await database.write { db in
+      let retryIDs: Set<String> = try await database.write { db in
         for result in detections {
           try db.execute(
             """
@@ -147,14 +158,21 @@ actor PhotoFoodAnalyzer {
           UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos p WHERE p.visitId=visits.id AND p.foodDetected=1)
           WHERE id IN (SELECT DISTINCT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?)))
           """, [payload])
+        guard !automatic, !misses.isEmpty else { return [] }
+        return Set(
+          try db.rows(
+            "SELECT id FROM photos WHERE id IN (SELECT value FROM json_each(?)) AND foodDetected IS NULL AND foodDetectionFailureCount<3",
+            [.text(try Self.json(misses))]
+          ).compactMap { $0.string("id") })
       }
+      retries = page.filter { retryIDs.contains($0.id) }
       if automatic { attemptedAutomatic.formUnion(ids) }
       let foodIDs = Set(detections.filter(\.isFood).map(\.id))
-      for entry in page where foodIDs.contains(entry.id) {
+      for entry in page where entry.wave < 4 && foodIDs.contains(entry.id) {
         if let visit = entry.visit { positiveVisits.insert(visit) }
       }
       food += foodIDs.count
-      failed += misses.count
+      failed += misses.count - retryIDs.count
       processed += detections.count
       await progress(min(total, processed + failed), total)
     }
@@ -165,15 +183,20 @@ actor PhotoFoodAnalyzer {
     try await database.read { db in
       try db.rows(
         """
-        WITH ranked AS (
-            SELECT p.id,p.visitId,v.photoCount,v.startTime,
-                   ROW_NUMBER() OVER(PARTITION BY p.visitId ORDER BY p.creationTime,p.id) rank
-            FROM photos p JOIN visits v ON v.id=p.visitId
-            WHERE v.status!='rejected' AND v.foodProbable=0 AND p.foodDetected IS NULL AND p.foodDetectionFailureCount<3)
-        SELECT id,visitId FROM ranked WHERE rank<=MAX(1,CAST(photoCount*0.2 AS INTEGER))
-        ORDER BY rank,startTime DESC,visitId
+        WITH counts AS MATERIALIZED (
+          SELECT visitId,COUNT(*) total FROM photos WHERE visitId IS NOT NULL GROUP BY visitId
+        ), ranked AS (
+          SELECT p.id,p.visitId,counts.total,v.startTime,
+                 ROW_NUMBER() OVER(PARTITION BY p.visitId ORDER BY p.creationTime,p.id) rank
+          FROM photos p JOIN visits v ON v.id=p.visitId JOIN counts ON counts.visitId=p.visitId
+          WHERE p.foodDetected IS NULL AND p.foodDetectionFailureCount<3)
+        SELECT id,visitId,MIN(rank,4) wave FROM ranked WHERE rank<=MAX(1,CAST(total*0.2 AS INTEGER))
+        ORDER BY wave,startTime DESC,visitId,rank
         """
-      ).compactMap { row in row.string("id").map { Candidate(id: $0, visit: row.string("visitId")) }
+      ).compactMap { row in
+        row.string("id").map {
+          Candidate(id: $0, visit: row.string("visitId"), wave: row.int("wave") ?? 0)
+        }
       }
     }
   }
@@ -183,8 +206,8 @@ actor PhotoFoodAnalyzer {
     // The partial pending index is already ordered and sheds each successful row.
     let index = if case .all = scope { " INDEXED BY idx_photos_pending_vision" } else { "" }
     var clause = """
-      FROM photos p\(index) LEFT JOIN visits v ON v.id=p.visitId
-      WHERE p.foodDetected IS NULL AND p.foodDetectionFailureCount<3 AND (v.status IS NULL OR v.status!='rejected')
+      FROM photos p\(index)
+      WHERE p.foodDetected IS NULL AND p.foodDetectionFailureCount<3
       """
     var args: [SQLValue] = []
     switch scope {

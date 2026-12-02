@@ -5,14 +5,6 @@ struct JournalHomeCard: View {
   var guideResult = false
   var visible: ((CGSize) -> Void)? = nil
 
-  private func badge(_ award: String) -> String? {
-    let stars = JournalPlace.stars(award)
-    if stars > 0 { return String(repeating: "⭐", count: stars) }
-    if award.localizedCaseInsensitiveContains("bib gourmand") { return "🍽️ Bib" }
-    if award.localizedCaseInsensitiveContains("green star") { return "🌿" }
-    return nil
-  }
-
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if !guideResult && !place.preview.isEmpty {
@@ -24,7 +16,7 @@ struct JournalHomeCard: View {
         VStack(alignment: .leading, spacing: guideResult ? 4 : 2) {
           HStack(spacing: 8) {
             Text(place.name).font(.headline).lineLimit(1)
-            if let award = badge(place.award) {
+            if let award = JournalPlace.awardBadge(place.award) {
               Text(award).font(.subheadline).accessibilityLabel(place.award)
             }
           }
@@ -36,7 +28,7 @@ struct JournalHomeCard: View {
               Text(place.location).font(.footnote).lineLimit(1).foregroundStyle(PalateStyle.muted)
             }
           } else if let last = place.lastVisit {
-            let previous = badge(place.previousAward).map { " · Visited at " + $0 } ?? ""
+            let previous = place.visitedAwardBadge.map { " · Visited at " + $0 } ?? ""
             Text("Last visit: \(last.formatted(date: .abbreviated, time: .omitted))\(previous)")
               .font(.footnote).foregroundStyle(PalateStyle.muted)
           }

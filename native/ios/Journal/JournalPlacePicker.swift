@@ -8,7 +8,7 @@ struct JournalPlacePicker: View {
   let longitude: Double
   var initialQuery = ""
   var calendarTitle: String?
-  var suggested: [JournalPlace] = []
+  var suggested: [JournalPlace]?
   let select: (JournalPlace) -> Void
   @State private var query = ""
   @State private var visited: [JournalPlace] = []
@@ -20,7 +20,8 @@ struct JournalPlacePicker: View {
   @AppStorage("googleMapsApiKey") private var googleKey = ""
   @State private var google: [JournalGooglePlaces.Place] = []
   @State private var googleBusy = false
-  @State private var showingGoogle = false
+  private enum Source { case nearby, apple, google }
+  @State private var source = Source.nearby
 
   var body: some View {
     NavigationStack {
@@ -29,14 +30,14 @@ struct JournalPlacePicker: View {
           Text("Calendar: \(CalendarTitleCleaner.cleanEventTitle(calendarTitle))").font(.footnote)
             .foregroundStyle(.secondary)
         }
-        if !showingGoogle {
+        if source == .nearby {
           if !visited.isEmpty {
             Section("Your Restaurants") {
               ForEach(ranked(visited)) { place in row(place) }
               if moreVisited { Button("Show More") { Task { await nextVisitedPage() } } }
             }
           }
-          if !guide.isEmpty || query.isEmpty {
+          if !guide.isEmpty || !searching {
             Section("Nearby Restaurants") {
               ForEach(ranked(guide)) { place in row(place) }
               if !searching && guide.isEmpty {
@@ -44,45 +45,41 @@ struct JournalPlacePicker: View {
               }
             }
           }
-          if !query.isEmpty && (!maps.isEmpty || searching) {
-            Section("Apple Maps Results") {
-              if searching { ProgressView() }
-              ForEach(ranked(maps)) { place in row(place) }
+        } else if source == .apple {
+          Section {
+            if searching { ProgressView("Searching Apple Maps...") }
+            ForEach(ranked(maps)) { place in row(place) }
+            if !searching && maps.isEmpty {
+              Text("No restaurants found nearby").foregroundStyle(.secondary)
             }
+          } header: {
+            providerHeader("Apple Maps Results")
           }
         } else {
-          Section("Google Maps Results") {
+          Section {
             if googleBusy { ProgressView() }
-            ForEach(ranked(google.map(JournalPlace.init(google:)))) { place in
-              if let match = guide.first(where: {
-                $0.id.hasPrefix("michelin-")
-                  && CalendarNameNormalizer.normalize($0.name)
-                    == CalendarNameNormalizer.normalize(place.name)
-              }) {
-                row(match)
-              } else if let value = google.first(where: { $0.placeID == place.id }) {
-                Button {
-                  googleSelect(value)
-                } label: {
-                  rowLabel(place)
-                }.buttonStyle(.plain)
-              }
+            ForEach(ranked(preferGuide(google.map(JournalPlace.init(google:))))) { place in
+              row(place)
             }
             if !googleBusy && google.isEmpty {
               Text("No restaurants found nearby").foregroundStyle(.secondary)
             }
+          } header: {
+            providerHeader("Google Maps Results")
           }
         }
         if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
       }
       .safeAreaInset(edge: .bottom) {
-        if googleKey.isEmpty {
-          Text("Set a Google Maps API key in Settings to search Google Maps").font(.footnote)
-            .foregroundStyle(.secondary).padding().frame(maxWidth: .infinity).background(.bar)
-        } else {
-          Button(googleBusy ? "Searching..." : "Search Google Maps Instead") { googleSearch() }
-            .buttonStyle(.bordered).disabled(googleBusy).padding().frame(maxWidth: .infinity)
-            .background(.bar)
+        if source == .nearby {
+          if googleKey.isEmpty {
+            Text("Set a Google Maps API key in Settings to search Google Maps").font(.footnote)
+              .foregroundStyle(.secondary).padding().frame(maxWidth: .infinity).background(.bar)
+          } else {
+            Button(googleBusy ? "Searching..." : "Search Google Maps Instead") { googleSearch() }
+              .buttonStyle(.bordered).disabled(googleBusy).padding().frame(maxWidth: .infinity)
+              .background(.bar)
+          }
         }
       }
       .navigationTitle("Select Restaurant").navigationBarTitleDisplayMode(.inline)
@@ -90,6 +87,7 @@ struct JournalPlacePicker: View {
         text: $query, placement: .navigationBarDrawer(displayMode: .always),
         prompt: "Search restaurants..."
       )
+      .textInputAutocapitalization(.never).autocorrectionDisabled()
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Close", systemImage: "xmark.circle.fill") { dismiss() }
@@ -100,6 +98,35 @@ struct JournalPlacePicker: View {
     }
   }
 
+  private func providerHeader(_ title: String) -> some View {
+    HStack {
+      Button("Back to nearby restaurants", systemImage: "chevron.left") { source = .nearby }
+        .labelStyle(.iconOnly)
+      Text(title)
+      if !sortTerm.isEmpty { Text("(sorted by match)").font(.caption) }
+    }
+  }
+  private var sortTerm: String {
+    let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return CalendarNameNormalizer.normalize(text.isEmpty ? calendarTitle ?? "" : text)
+  }
+  private func preferGuide(_ results: [JournalPlace]) -> [JournalPlace] {
+    var preferred = [String: JournalPlace]()
+    for place in (visited + guide) where place.id.hasPrefix("michelin-") {
+      let name = CalendarNameNormalizer.normalize(place.name)
+      if preferred[name] == nil
+        || (place.suggestedDistance ?? .infinity)
+          < (preferred[name]?.suggestedDistance ?? .infinity)
+      {
+        preferred[name] = place
+      }
+    }
+    var seen = Set<String>()
+    return results.compactMap { place in
+      let chosen = preferred[CalendarNameNormalizer.normalize(place.name)] ?? place
+      return seen.insert(chosen.id).inserted ? chosen : nil
+    }
+  }
   private func row(_ result: JournalPlace) -> some View {
     Button {
       select(result)
@@ -111,7 +138,30 @@ struct JournalPlacePicker: View {
   private func rowLabel(_ place: JournalPlace) -> some View {
     HStack {
       VStack(alignment: .leading, spacing: 4) {
-        Text(place.name).font(.headline)
+        HStack {
+          Text(place.name).font(.headline)
+          if !sortTerm.isEmpty && similarity(place.name, term: sortTerm) > 0.5 {
+            Text("Match").font(.caption2.bold()).foregroundStyle(.green)
+          }
+        }
+        if let meters = place.suggestedDistance {
+          Text(
+            meters < 1000
+              ? "\(Int(meters.rounded()))m"
+              : "\((meters/1000).formatted(.number.precision(.fractionLength(1))))km"
+          ).font(.caption2).foregroundStyle(.secondary)
+        }
+        if let raw = google.first(where: { $0.placeID == place.id }) {
+          HStack {
+            if let rating = raw.rating {
+              Label(
+                rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
+            }
+            if let price = raw.priceLevel, price > 0 {
+              Text(String(repeating: "$", count: min(4, price)))
+            }
+          }.font(.caption2)
+        }
         if !place.cuisine.isEmpty { Text(place.cuisine).font(.caption).foregroundStyle(.secondary) }
         if !place.address.isEmpty {
           Text(place.address).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -128,34 +178,34 @@ struct JournalPlacePicker: View {
       Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
     }
   }
-  private func ranked(_ values: [JournalPlace]) -> [JournalPlace] {
-    let term = CalendarNameNormalizer.normalize(query.isEmpty ? calendarTitle ?? "" : query)
-    guard !term.isEmpty else { return values }
+  private func similarity(_ name: String, term: String) -> Double {
     let needle = Array(term.utf16)
-    func similarity(_ name: String) -> Double {
-      let normalized = CalendarNameNormalizer.normalize(name)
-      if normalized == term { return 1 }
-      guard !normalized.isEmpty else { return 0 }
-      let chars = Array(normalized.utf16)
-      let maximum = Double(max(chars.count, needle.count))
-      if normalized.contains(term) || term.contains(normalized) {
-        return Double(min(chars.count, needle.count)) / maximum + 0.3
-      }
-      var previous = Array(0...needle.count)
-      var current = previous
-      for (i, char) in chars.enumerated() {
-        current[0] = i + 1
-        for j in needle.indices {
-          current[j + 1] = min(
-            current[j] + 1, previous[j + 1] + 1, previous[j] + (char == needle[j] ? 0 : 1))
-        }
-        swap(&previous, &current)
-      }
-      return 1 - Double(previous[needle.count]) / maximum
+    let normalized = CalendarNameNormalizer.normalize(name)
+    if normalized == term { return 1 }
+    guard !normalized.isEmpty else { return 0 }
+    let chars = Array(normalized.utf16)
+    let maximum = Double(max(chars.count, needle.count))
+    if normalized.contains(term) || term.contains(normalized) {
+      return Double(min(chars.count, needle.count)) / maximum + 0.3
     }
+    var previous = Array(0...needle.count)
+    var current = previous
+    for (i, char) in chars.enumerated() {
+      current[0] = i + 1
+      for j in needle.indices {
+        current[j + 1] = min(
+          current[j] + 1, previous[j + 1] + 1, previous[j] + (char == needle[j] ? 0 : 1))
+      }
+      swap(&previous, &current)
+    }
+    return 1 - Double(previous[needle.count]) / maximum
+  }
+  private func ranked(_ values: [JournalPlace]) -> [JournalPlace] {
+    let term = sortTerm
+    guard !term.isEmpty else { return values }
     var ranked: [(index: Int, place: JournalPlace, score: Double)] = []
     for (index, place) in values.enumerated() {
-      ranked.append((index, place, similarity(place.name)))
+      ranked.append((index, place, similarity(place.name, term: term)))
     }
     ranked.sort { a, b in
       if a.score == b.score { return a.index < b.index }
@@ -177,7 +227,7 @@ struct JournalPlacePicker: View {
   }
   private func googleSearch() {
     let value = query
-    showingGoogle = true
+    source = .google
     googleBusy = true
     Task {
       defer { googleBusy = false }
@@ -195,21 +245,10 @@ struct JournalPlacePicker: View {
       } catch { self.error = error.localizedDescription }
     }
   }
-  private func googleSelect(_ value: JournalGooglePlaces.Place) {
-    googleBusy = true
-    Task {
-      defer { googleBusy = false }
-      do {
-        let detail = try await JournalGooglePlaces.shared.details(value.placeID, apiKey: googleKey)
-        select(JournalPlace(google: detail ?? value))
-      } catch { self.error = error.localizedDescription }
-    }
-  }
-
   private func search() async {
     let savedName = query
     let (q, lat, lon) = (query.trimmingCharacters(in: .whitespacesAndNewlines), latitude, longitude)
-    showingGoogle = false
+    source = .nearby
     searching = true
     error = nil
     maps = []
@@ -220,7 +259,7 @@ struct JournalPlacePicker: View {
         db -> ([JournalPlace], [JournalPlace]) in
         try Task.checkCancellation()
         let around: [JournalPlace]
-        if !suggestions.isEmpty {
+        if let suggestions {
           around = suggestions
         } else {
           around = try db.rows(
@@ -256,9 +295,10 @@ struct JournalPlacePicker: View {
         return
       }
       // Keep local results interactive while coalescing requests to Apple Maps.
-      if !q.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
+      try await Task.sleep(for: .milliseconds(350))
+      source = .apple
       let request = MKLocalSearch.Request()
-      request.naturalLanguageQuery = q.isEmpty ? "Restaurant" : q
+      request.naturalLanguageQuery = q
       request.resultTypes = .pointOfInterest
       request.pointOfInterestFilter = .init(including: [
         .restaurant, .cafe, .bakery, .brewery, .winery, .foodMarket, .nightlife,
@@ -273,17 +313,13 @@ struct JournalPlacePicker: View {
         search.cancel()
       }
       try Task.checkCancellation()
-      var seen = Set<String>()
-      var preferred = [String: JournalPlace]()
-      for place in (saved + guide) where place.id.hasPrefix("michelin-") {
-        let name = CalendarNameNormalizer.normalize(place.name)
-        if preferred[name] == nil { preferred[name] = place }
-      }
-      maps = response.mapItems.map(JournalPlace.init(mapItem:)).map {
-        preferred[CalendarNameNormalizer.normalize($0.name)] ?? $0
-      }.filter {
-        seen.insert($0.id).inserted
-      }
+      let center = CLLocation(latitude: lat, longitude: lon)
+      maps = preferGuide(
+        response.mapItems.map {
+          var place = JournalPlace(mapItem: $0)
+          place.suggestedDistance = center.distance(from: place.mapLocation)
+          return place
+        })
     } catch {
       guard !Task.isCancelled else { return }
       self.error = error.localizedDescription

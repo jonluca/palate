@@ -6,6 +6,7 @@ struct JournalVisitPhotos: View {
   let visit: JournalVisit
   let ids: [String]
   let videos: [String: Double]
+  let feedback: (String) -> Void
   let openPhoto: (String) -> Void
   @State private var gridWidth: CGFloat = 330
   @State private var selection = Set<String>()
@@ -112,13 +113,19 @@ struct JournalVisitPhotos: View {
       }
     }
     .photosPicker(
-      isPresented: $picker, selection: $picked, matching: .any(of: [.images, .videos]),
+      isPresented: $picker, selection: $picked, selectionBehavior: .ordered,
+      matching: .any(of: [.images, .videos]),
       photoLibrary: .shared()
     )
     .onChange(of: picked) { _, items in
       guard !items.isEmpty else { return }
       let ids = items.compactMap(\.itemIdentifier)
       picked = []
+      guard !ids.isEmpty else {
+        error =
+          "Selected photos don't have asset IDs. Only photos from your camera roll can be added."
+        return
+      }
       change(ids: ids, add: true)
     }
     .confirmationDialog(
@@ -154,14 +161,14 @@ struct JournalVisitPhotos: View {
     Task {
       defer { busy = false }
       do {
-        let count = try await store.database.write { db in
+        let (count, sourceCount) = try await store.database.write { db in
           let data = SQLValue.text(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
           let matches = try db.rows(
             "SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?))", [data])
           let changed =
             add ? matches.count : matches.filter { $0.string("visitId") == target }.count
           var affected = Set(matches.compactMap { $0.string("visitId") })
-          guard changed > 0 else { return 0 }
+          guard changed > 0 else { return (0, 0) }
           if add {
             try db.execute(
               "UPDATE photos SET visitId=? WHERE id IN (SELECT value FROM json_each(?))",
@@ -182,7 +189,7 @@ struct JournalVisitPhotos: View {
               FROM (SELECT count(*) n,max(foodDetected) food,min(creationTime) start,max(creationTime) end FROM photos WHERE visitId=?) p WHERE id=?
               """, [.text(target), .text(target), .text(id), .text(id)])
           }
-          return changed
+          return (changed, affected.count - 1)
         }
         if count == 0 {
           error =
@@ -190,6 +197,16 @@ struct JournalVisitPhotos: View {
             ? "Photos must be scanned before they can be linked to a visit."
             : "These photos are no longer linked to this visit."
         } else {
+          let photos = "\(count.formatted()) photo\(count == 1 ? "" : "s")"
+          if !add {
+            feedback("Removed \(photos) from this visit")
+          } else if sourceCount > 0 {
+            feedback(
+              "Added \(photos) (moved from \(sourceCount) other visit\(sourceCount == 1 ? "" : "s"))"
+            )
+          } else {
+            feedback("Added \(photos) to this visit")
+          }
           editing = false
           selection.removeAll()
           store.changed()

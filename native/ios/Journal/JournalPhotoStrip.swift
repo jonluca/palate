@@ -6,6 +6,7 @@ struct JournalPhotoStrip: View {
   var cornerRadius: CGFloat = 10
   var spacing: CGFloat = 2
   var maximumPhotos = 3
+  var minimumThumbnailWidth: CGFloat? = nil
   /// Duration in seconds. A negative value identifies a video with unknown duration.
   var videos: [String: Double] = [:]
   var visitID: String?
@@ -15,7 +16,8 @@ struct JournalPhotoStrip: View {
   var body: some View {
     if !ids.isEmpty && maximumPhotos > 0 {
       GeometryReader { proxy in
-        let slots = min(maximumPhotos, ids.count)
+        let visibleCount = minimumThumbnailWidth.map { max(2, Int(proxy.size.width / $0)) } ?? maximumPhotos
+        let slots = min(visibleCount, maximumPhotos, ids.count)
         let size = CGSize(
           width: (proxy.size.width - CGFloat(slots - 1) * spacing) / CGFloat(slots), height: height)
         HStack(spacing: spacing) {

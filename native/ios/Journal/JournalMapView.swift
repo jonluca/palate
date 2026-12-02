@@ -31,6 +31,7 @@ struct JournalMapView: View {
   @State private var bounds: Bounds?
   @State private var selected: String?
   @State private var destination: String?
+  @State private var loaded: Request?
   @State private var results: [JournalPlace] = []
   @State private var status = "Visited"
   @State private var award = "All Awards"
@@ -70,7 +71,7 @@ struct JournalMapView: View {
       if mode == "List" {
         ScrollView {
           LazyVStack(spacing: 12) {
-            if results.isEmpty {
+            if results.isEmpty && loaded == request {
               Text("Move the map or change filters to see restaurants here.").font(.subheadline)
                 .foregroundStyle(PalateStyle.muted).padding(.top, 24)
             }
@@ -127,7 +128,7 @@ struct JournalMapView: View {
     do {
       let p = try await store.database.read { db in
         try db.rows(
-          "SELECT r.* FROM visits v JOIN restaurants r ON r.id=v.restaurantId WHERE v.status='confirmed' ORDER BY coalesce(v.updatedAt,v.startTime) DESC LIMIT 1"
+          "SELECT r.* FROM visits v JOIN restaurants r ON r.id=v.restaurantId WHERE v.status='confirmed' GROUP BY r.id ORDER BY coalesce(max(v.updatedAt),max(v.startTime)) DESC,max(v.startTime) DESC,r.id LIMIT 1"
         ).first.map(JournalPlace.init)
       }
       if let p {
@@ -149,6 +150,7 @@ struct JournalMapView: View {
       }
       try Task.checkCancellation()
       guard key == request else { return }
+      loaded = key
       results = points
     } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
   }

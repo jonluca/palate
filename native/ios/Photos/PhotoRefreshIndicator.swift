@@ -3,11 +3,16 @@ import SwiftUI
 struct PhotoRefreshIndicator: View {
   @Environment(PhotoScanCoordinator.self) private var scan
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var visible = false
+
+  private var spokenProgress: String {
+    guard let fraction = scan.fraction else { return scan.detail }
+    let percent = fraction.formatted(.percent.precision(.fractionLength(0)))
+    return percent + " · " + scan.detail
+  }
 
   var body: some View {
     Group {
-      if scan.activity == .automatic && visible {
+      if scan.activity == .automatic {
         VStack(spacing: 8) {
           HStack(spacing: 12) {
             Group {
@@ -43,15 +48,10 @@ struct PhotoRefreshIndicator: View {
           .overlay {
             RoundedRectangle(cornerRadius: 16).strokeBorder(PalateStyle.blue.opacity(0.22))
           }
-          .accessibilityElement(children: .combine)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("Updating photos")
+          .accessibilityValue(Text(verbatim: spokenProgress))
       }
-    }.task(id: scan.activity) {
-      visible = false
-      guard scan.activity == .automatic else { return }
-      do {
-        try await Task.sleep(for: .milliseconds(350))
-        visible = true
-      } catch {}
     }
   }
 }

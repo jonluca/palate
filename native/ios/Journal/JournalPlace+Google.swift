@@ -11,10 +11,10 @@ extension JournalPlace {
     phone = google.internationalPhoneNumber ?? google.formattedPhoneNumber ?? ""
     website = google.website ?? ""
     notes = ""
-    price = google.priceLevel ?? 0
+    price = google.priceLevel
     location = ""
     award = ""
-    previousAward = ""
+    visitedAwardBadge = nil
     visitCount = 0
     lastVisit = nil
     preview = []

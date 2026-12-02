@@ -1,3 +1,4 @@
+import BatchAssetInfoCore
 import Foundation
 import Observation
 import Photos
@@ -101,12 +102,13 @@ final class PhotoScanCoordinator {
     }
   }
 
-  func analyze(store: PalateStore, visitID: String? = nil) {
+  func analyze(store: PalateStore, visitID: String? = nil, completesScan: Bool = false) {
     guard !isWorking else { return }
     start(.vision, store: store) { [self] in
       authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
       guard hasAccess else { throw PhotoScanError.permission }
       try await runVision(store: store, scope: visitID.map(PhotoFoodAnalyzer.Scope.visit) ?? .all)
+      finishedScan = completesScan
     }
     visionVisitID = visitID
   }
@@ -125,7 +127,9 @@ final class PhotoScanCoordinator {
   func cancel() { work?.cancel() }
 
   func resetJournal(store: PalateStore) async throws {
-    guard !isWorking else { throw PhotoScanError.busy }
+    guard !isWorking, store.dataOperations == 0 else {
+      throw StorageError("Finish the current scan or data operation before resetting.")
+    }
     let resumeOnFailure = activeStore != nil
     suspendAutomaticRefresh()
     activity = .resetting
@@ -228,7 +232,7 @@ final class PhotoScanCoordinator {
       createdVisits = try await PhotoVisitGrouper.run(database: database)
       if summary.inserted > 0 || createdVisits > 0 { store.changed() }
       detail = "Matching calendar events…"
-      try await PalateCalendar.shared.enrich(store: store)
+      try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic)
       if !automatic { try await runVision(store: store, scope: .quick) }
       try await database.write { db in
         try db.execute(
@@ -238,12 +242,14 @@ final class PhotoScanCoordinator {
     if automatic {
       try await runVision(store: store, scope: .automatic)
     } else {
-      let remaining = try await PhotoFoodAnalyzer.pendingCount(database)
-      if remaining > 0 && (initial ? (libraryCount ?? Int.max) < 10_000 : remaining < 10_000) {
-        try await runVision(store: store, scope: .all)
+      if PhotoAssetVisitFoodDetectionStrategy.resolve() == .fullPlanV1 {
+        let remaining = try await PhotoFoodAnalyzer.pendingCount(database)
+        if remaining > 0 && (initial ? (libraryCount ?? Int.max) < 10_000 : remaining < 10_000) {
+          try await runVision(store: store, scope: .all)
+        }
       }
       try await database.write { db in try db.execute("PRAGMA main.optimize") }
-      if message == nil { message = "Photo scan complete." }
+      if message == nil { message = "Done!" }
     }
     if !automatic || summary.needsGrouping {
       PalateReporting.event(
@@ -265,13 +271,24 @@ final class PhotoScanCoordinator {
       [weak self] done, total in
       await self?.setProgress("Checking photos for food", done, total)
     }
+    if case .quick = scope { return }
     if activity != .automatic {
-      var text =
-        "Found food in \(result.food.formatted()) of \(result.analyzed.formatted()) analyzed photos."
-      if result.failed > 0 {
-        text += " \(result.failed.formatted()) analysis attempts could not finish."
+      func photos(_ count: Int) -> String {
+        "\(count.formatted()) photo\(count == 1 ? "" : "s")"
       }
-      message = text
+      if result.analyzed == 0 {
+        if result.failed > 0 && activity == .vision {
+          throw StorageError("Could not analyze \(photos(result.failed)).")
+        }
+        message =
+          result.failed > 0
+          ? "Could not analyze \(photos(result.failed))." : "No photos available to deep scan."
+      } else {
+        let noun = result.analyzed == 1 ? "photo" : "photos"
+        message =
+          "Found \(result.food.formatted()) food photo\(result.food == 1 ? "" : "s") in \(result.analyzed.formatted()) analyzed \(noun)"
+          + (result.failed > 0 ? ". \(photos(result.failed)) could not be analyzed." : ".")
+      }
     }
   }
 

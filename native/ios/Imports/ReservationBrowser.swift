@@ -43,13 +43,14 @@ import WebKit
   let webView: WKWebView
   private(set) var onProvider = false
   private(set) var showsSignedInHistory = false
+  private(set) var historyPage = 0
   private(set) var loading = true
   private(set) var loadError: String?
   private(set) var capturedCount = 0
   private(set) var unreadableCount = 0
   private let historyStatus = HistoryStatus()
 
-  // Observe the presence of Resy's rendered account controls. Only the Boolean crosses
+  // Observe rendered account controls. Only the Boolean crosses
   // the isolated content-world bridge, including after a single-page sign-in.
   private final class HistoryStatus: NSObject, WKScriptMessageHandler {
     weak var owner: ReservationBrowser?
@@ -68,29 +69,37 @@ import WebKit
     self.provider = provider
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .default()
-    if provider == .resy {
-      let content = configuration.userContentController
-      content.add(historyStatus, contentWorld: .defaultClient, name: "palateHistoryStatus")
-      let script = """
-        (() => {
-          if (location.hostname !== 'resy.com' && !location.hostname.endsWith('.resy.com')) return;
-          let previous;
-          const check = () => {
-            const ready = !!document.querySelector('.AccountReservations__past');
-            if (ready !== previous) {
-              previous = ready;
-              window.webkit.messageHandlers.palateHistoryStatus.postMessage(ready);
-            }
-          };
-          new MutationObserver(check).observe(document.documentElement, {subtree:true, childList:true});
-          check();
-        })();
-        """
-      content.addUserScript(
-        WKUserScript(
-          source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
-      )
+    let content = configuration.userContentController
+    content.add(historyStatus, contentWorld: .defaultClient, name: "palateHistoryStatus")
+    let control: String
+    switch provider {
+    case .resy:
+      control = "!!document.querySelector('.AccountReservations__past')"
+    case .openTable:
+      control =
+        "[...document.querySelectorAll('h2')].some(h => /^(past reservations|past invites)$/i.test(h.textContent.trim()))"
+    case .tock:
+      control =
+        "[...document.querySelectorAll('h1,h2,h3,[role=heading]')].some(h => /past (reservations|bookings)|reservation history/i.test(h.textContent))"
     }
+    let script = """
+      (() => {
+        if (location.hostname !== '\(provider.account.host!)') return;
+        let previous;
+        const check = () => {
+          const ready = location.pathname.replace(/\\/$/, '') === '\(provider.account.path)' && (\(control));
+          if (ready !== previous) {
+            previous = ready;
+            window.webkit.messageHandlers.palateHistoryStatus.postMessage(ready);
+          }
+        };
+        new MutationObserver(check).observe(document.documentElement, {subtree:true, childList:true});
+        check();
+      })();
+      """
+    content.addUserScript(
+      WKUserScript(
+        source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
     webView = WKWebView(frame: .zero, configuration: configuration)
     super.init()
     historyStatus.owner = self
@@ -138,6 +147,9 @@ import WebKit
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     loading = false
+    if let url = webView.url, provider.accepts(url), url.path == provider.account.path {
+      historyPage &+= 1
+    }
   }
 
   func webView(

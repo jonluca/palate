@@ -9,7 +9,6 @@ struct RestaurantGuideCards: View {
   }
   var body: some View {
     if !guide.description.isEmpty || !guide.facilities.isEmpty || !guide.guideURL.isEmpty
-      || guide.currentListing != nil
     {
       VStack(alignment: .leading, spacing: 16) {
         title("Michelin Guide", "book.fill")

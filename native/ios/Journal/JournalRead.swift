@@ -3,19 +3,29 @@ import Foundation
 enum JournalRead {
   static let active =
     "(m.datasetVersion = (SELECT value FROM app_metadata WHERE key='michelin_dataset_version') OR NOT EXISTS(SELECT 1 FROM app_metadata WHERE key='michelin_dataset_version'))"
+  // Older, pre-catalog imports can contain multiple version tags. React only
+  // invalidates a present-day award when an installed catalog edition supersedes it.
+  static let currentAward = """
+    CASE WHEN EXISTS (SELECT 1 FROM app_metadata WHERE key='michelin_dataset_version'
+      AND value GLOB 'catalog-v1-*' AND value IS NOT m.datasetVersion) THEN NULL ELSE m.award END
+    """
   static let photoOrder =
     "CASE WHEN p.foodDetected = 1 THEN 0 WHEN p.foodDetected = 0 THEN 1 ELSE 2 END, p.creationTime, p.id"
-  static let visitSelect = """
-    SELECT v.*, r.name restaurantName, m.name suggestedName, COALESCE(v.awardAtVisit, m.award) displayAward,
-      (SELECT json_group_array(id) FROM (SELECT p.id FROM photos p WHERE p.visitId=v.id ORDER BY \(photoOrder) LIMIT 3)) preview
+  static let visitSelect = visitProjection(previewCount: 3)
+  static func visitProjection(previewCount: Int) -> String {
     """
+    SELECT v.*, r.name restaurantName, m.name suggestedName, COALESCE(v.awardAtVisit, m.award) displayAward,
+      (SELECT json_group_array(id) FROM (SELECT p.id FROM photos p WHERE p.visitId=v.id ORDER BY \(photoOrder) LIMIT \(previewCount))) preview
+    """
+  }
   static let visitJoins =
     "LEFT JOIN restaurants r ON r.id=v.restaurantId LEFT JOIN michelin_restaurants m ON m.id=v.suggestedRestaurantId"
   static let visitSQL = "\(visitSelect) FROM visits v \(visitJoins)"
   static let placeColumns = """
     COALESCE(r.id,m.id) id, COALESCE(r.name,m.name) name, COALESCE(r.latitude,m.latitude) latitude,
-    COALESCE(r.longitude,m.longitude) longitude, COALESCE(r.address,m.address) address, COALESCE(r.cuisine,m.cuisine) cuisine,
-    r.phone,r.website,r.priceLevel,r.notes,m.location,CASE WHEN \(active) THEN m.award END award
+    COALESCE(r.longitude,m.longitude) longitude, CASE WHEN r.id IS NULL THEN m.address ELSE r.address END address,
+    CASE WHEN r.id IS NULL THEN m.cuisine ELSE r.cuisine END cuisine,
+    r.phone,r.website,r.priceLevel,r.notes,m.location,\(currentAward) award
     """
   static func place(_ db: SQLiteConnection, id: String) throws -> JournalPlace? {
     try db.rows(
@@ -46,14 +56,14 @@ enum JournalRead {
   {
     let order =
       [
-        "A–Z": "name COLLATE palate_locale", "Most Visits": "visitCount DESC",
-        "Recently Confirmed": "confirmed DESC",
+        "A–Z": "name COLLATE palate_locale, lastVisit DESC", "Most Visits": "visitCount DESC, lastVisit DESC",
+        "Recently Confirmed": "confirmed DESC, lastVisit DESC",
       ][sort] ?? "lastVisit DESC"
     let star = { (column: String) in
       "CASE WHEN \(column) LIKE '%3 Star%' THEN 3 WHEN \(column) LIKE '%2 Star%' THEN 2 WHEN \(column) LIKE '%1 Star%' THEN 1 ELSE 0 END"
     }
     let current = star("award")
-    let previous = star("coalesce(previousAward,award)")
+    let previous = star("coalesce(nullif(previousAward,''),award)")
     let filter =
       [
         "1 star": "\(current)=1", "2 stars": "\(current)=2", "3 stars": "\(current)=3",
@@ -65,7 +75,7 @@ enum JournalRead {
       """
     let filtersAward = filter != nil
     let comparesAwards = stars == "Lost Stars" || stars == "Gained Stars"
-    let awardColumn = filtersAward ? ", CASE WHEN \(active) THEN m.award END award" : ""
+    let awardColumn = filtersAward ? ", \(currentAward) award" : ""
     let priorColumn = comparesAwards ? ", \(previousAward) previousAward" : ""
     let filterGuide = filtersAward ? "LEFT JOIN michelin_restaurants m ON m.id=r.id" : ""
     // The existing restaurant/status/time index groups visits in place. Only one sort
@@ -126,7 +136,7 @@ enum JournalRead {
   }
 
   static func visits(
-    _ db: SQLiteConnection, filter: String, after: JournalVisit?, restaurantID: String? = nil
+    _ db: SQLiteConnection, filter: String, after: JournalVisit?, restaurantID: String? = nil, limit: Int = 64
   ) throws -> [JournalVisit] {
     var whereSQL = ["1"]
     var args = [SQLValue]()
@@ -144,9 +154,10 @@ enum JournalRead {
       whereSQL.append("(v.startTime,v.id)<(?,?)")
       args += [.real(after.startMilliseconds), .text(after.id)]
     }
+    let projection = restaurantID == nil ? visitSelect : visitProjection(previewCount: 4)
     return try db.rows(
-      "\(visitSQL) WHERE \(whereSQL.joined(separator: " AND ")) ORDER BY v.startTime DESC,v.id DESC LIMIT 64",
-      args
+      "\(projection) FROM visits v \(visitJoins) WHERE \(whereSQL.joined(separator: " AND ")) ORDER BY v.startTime DESC,v.id DESC LIMIT ?",
+      args + [.integer(Int64(limit))]
     ).map(JournalVisit.init)
   }
 }

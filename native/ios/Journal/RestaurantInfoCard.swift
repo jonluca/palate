@@ -25,8 +25,7 @@ struct RestaurantInfoCard: View {
       VStack(alignment: .leading, spacing: 4) {
         Text(place.name).font(.largeTitle.bold())
         if !place.cuisine.isEmpty {
-          let price =
-            place.price > 0 ? String(repeating: "$", count: min(place.price, 5)) : ""
+          let price = String(repeating: "$", count: max(0, min(place.price ?? 0, 5)))
           Text(place.cuisine + (price.isEmpty ? "" : "   ·  " + price)).font(.subheadline)
             .foregroundStyle(PalateStyle.secondaryText)
         }
@@ -49,7 +48,7 @@ struct RestaurantInfoCard: View {
         Divider()
         row("Notes", place.notes, "note.text", .orange)
       }
-      if place.address.isEmpty && place.cuisine.isEmpty && place.price == 0 && place.phone.isEmpty
+      if place.address.isEmpty && place.cuisine.isEmpty && (place.price ?? 0) == 0 && place.phone.isEmpty
         && place.website.isEmpty && place.notes.isEmpty
       {
         Button(action: edit) {

@@ -23,7 +23,7 @@ struct JournalStoriesView: View {
         kind: .overview, title: year == 0 ? "All-Time Overview" : "\(year) Overview",
         icon: "fork.knife", color: .orange)
     ]
-    if !stats.awards.isEmpty {
+    if stats.guideVisits > 0 {
       result.append(
         .init(kind: .michelin, title: "Michelin Moments", icon: "star.fill", color: .yellow))
     }

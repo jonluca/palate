@@ -11,10 +11,10 @@ struct JournalPlace: Identifiable, Sendable {
   var phone: String
   var website: String
   var notes: String
-  var price: Int
+  var price: Int?
   let location: String
   let award: String
-  let previousAward: String
+  let visitedAwardBadge: String?
   let visitCount: Int
   var suggestedDistance: Double? = nil
   var matchCount = 0
@@ -31,10 +31,11 @@ struct JournalPlace: Identifiable, Sendable {
     phone = row.string("phone") ?? ""
     website = row.string("website") ?? ""
     notes = row.string("notes") ?? ""
-    price = row.int("priceLevel") ?? 0
+    price = row.int("priceLevel")
     location = row.string("location") ?? ""
     award = row.string("award") ?? ""
-    previousAward = row.string("previousAward") ?? award
+    let historicalBadge = row.string("previousAward").flatMap(Self.awardBadge)
+    visitedAwardBadge = historicalBadge == Self.awardBadge(award) ? nil : historicalBadge
     visitCount = row.int("visitCount") ?? 0
     lastVisit = row.double("lastVisit").map { Date(timeIntervalSince1970: $0 / 1000) }
     suggestedDistance = row.double("suggestedDistance")
@@ -56,10 +57,10 @@ struct JournalPlace: Identifiable, Sendable {
     phone = mapItem.phoneNumber ?? ""
     website = mapItem.url?.absoluteString ?? ""
     notes = ""
-    price = 0
+    price = nil
     location = mapItem.placemark.locality ?? ""
     award = ""
-    previousAward = ""
+    visitedAwardBadge = nil
     visitCount = 0
     lastVisit = nil
     preview = []
@@ -68,6 +69,14 @@ struct JournalPlace: Identifiable, Sendable {
   var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
 
   var mapLocation: CLLocation { CLLocation(latitude: latitude, longitude: longitude) }
+
+  static func awardBadge(_ value: String) -> String? {
+    let count = stars(value)
+    if count > 0 { return String(repeating: "⭐", count: count) }
+    if value.localizedCaseInsensitiveContains("bib gourmand") { return "🍽️ Bib" }
+    if value.localizedCaseInsensitiveContains("green star") { return "🌿" }
+    return nil
+  }
 
   static func stars(_ value: String) -> Int {
     for n in [3, 2, 1] where value.localizedCaseInsensitiveContains("\(n) Star") { return n }

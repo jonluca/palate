@@ -78,12 +78,36 @@ struct JournalStatsPins: UIViewRepresentable {
     map.removeAnnotations(map.annotations)
     let pins = points.map(Pin.init)
     map.addAnnotations(pins)
-    if pins.count == 1, let pin = pins.first {
-      map.setRegion(
-        .init(center: pin.coordinate, latitudinalMeters: 5_000, longitudinalMeters: 5_000),
-        animated: false)
-    } else {
-      map.showAnnotations(pins, animated: false)
+    guard let first = points.first else { return }
+    var minLat = first.latitude
+    var maxLat = first.latitude
+    var minLon = first.longitude
+    var maxLon = first.longitude
+    var total = 0.0
+    var latitudeSum = 0.0
+    var longitudeSum = 0.0
+    for place in points {
+      let weight = Double(max(1, place.count))
+      total += weight
+      latitudeSum += place.latitude * weight
+      longitudeSum += place.longitude * weight
+      minLat = min(minLat, place.latitude)
+      maxLat = max(maxLat, place.latitude)
+      minLon = min(minLon, place.longitude)
+      maxLon = max(maxLon, place.longitude)
     }
+    let center = CLLocationCoordinate2D(
+      latitude: latitudeSum / total, longitude: longitudeSum / total)
+    let extent = max(maxLat - minLat, maxLon - minLon)
+    let levels: [(span: Double, zoom: Double)] = [
+      (100, 1.5), (60, 2.2), (30, 3), (15, 4), (8, 5), (4, 6), (2, 7), (1, 8), (0.5, 9), (0.2, 10),
+    ]
+    let zoom = points.count == 1 ? 12 : levels.first(where: { extent > $0.span })?.zoom ?? 11.5
+    let width = MKMapRect.world.width / pow(2, zoom) * max(1, map.bounds.width / 256)
+    let height = width * max(1, map.bounds.height) / max(1, map.bounds.width)
+    let point = MKMapPoint(center)
+    map.setVisibleMapRect(
+      .init(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height),
+      animated: false)
   }
 }

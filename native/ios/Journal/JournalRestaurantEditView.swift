@@ -64,7 +64,7 @@ struct JournalRestaurantEditView: View {
         HStack {
           ForEach(1...4, id: \.self) { level in
             Button {
-              place.price = level == place.price ? 0 : level
+              place.price = level == place.price ? nil : level
             } label: {
               Text(String(repeating: "$", count: level)).font(.subheadline).frame(
                 maxWidth: .infinity, minHeight: 42
@@ -196,17 +196,20 @@ struct JournalRestaurantEditView: View {
     importing = match.placeID
     defer { importing = nil }
     do {
-      let detail =
-        try await JournalGooglePlaces.shared.details(match.placeID, apiKey: apiKey) ?? match
+      guard let detail = try await JournalGooglePlaces.shared.details(match.placeID, apiKey: apiKey) else { return }
       let found = JournalPlace(google: detail)
       place.name = found.name
       if !found.address.isEmpty { place.address = found.address }
       if !found.phone.isEmpty { place.phone = found.phone }
       if !found.website.isEmpty { place.website = found.website }
-      if found.price > 0 { place.price = found.price }
+      if let price = detail.priceLevel { place.price = price }
       search = false
       submission = nil
     } catch { self.error = error.localizedDescription }
+  }
+
+  private nonisolated static func trimmed(_ value: String) -> SQLValue {
+    JournalWrite.optional(value.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
   private func save() {
@@ -223,10 +226,10 @@ struct JournalRestaurantEditView: View {
             UPDATE restaurants SET name=?,latitude=?,longitude=?,address=?,cuisine=?,phone=?,website=?,priceLevel=?,notes=? WHERE id=?
             """,
             [
-              .text(p.name), .real(p.latitude), .real(p.longitude),
-              JournalWrite.optional(p.address), JournalWrite.optional(p.cuisine),
-              JournalWrite.optional(p.phone), JournalWrite.optional(p.website),
-              p.price > 0 ? .integer(Int64(p.price)) : .null, JournalWrite.optional(p.notes),
+              .text(p.name.trimmingCharacters(in: .whitespacesAndNewlines)), .real(p.latitude), .real(p.longitude),
+              Self.trimmed(p.address), Self.trimmed(p.cuisine),
+              Self.trimmed(p.phone), Self.trimmed(p.website),
+              p.price.map { .integer(Int64($0)) } ?? .null, Self.trimmed(p.notes),
               .text(p.id),
             ])
         }

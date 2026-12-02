@@ -5,13 +5,13 @@ struct JournalQuickActionsView: View {
   @State private var entries: [JournalReviewManifest.Entry] = []
   @State private var labels: [String: Set<String>] = [:]
   @State private var orderedLabels: [String] = []
-  @State private var selected = Set<String>()
+  @State private var selected = [String]()
   @State private var threshold = 2
   @State private var action: BulkAction?
   @State private var targets: [JournalReviewManifest.Entry] = []
   @State private var busy = false
   @State private var loading = true
-  @State private var feedback: String?
+  @Environment(JournalToastCenter.self) private var toasts
   @State private var error: String?
 
   private enum BulkAction: String, Identifiable {
@@ -128,7 +128,7 @@ struct JournalQuickActionsView: View {
                   let active = selected.contains(label)
                   Button {
                     UISelectionFeedbackGenerator().selectionChanged()
-                    if active { selected.remove(label) } else { selected.insert(label) }
+                    if active { selected.removeAll { $0 == label } } else { selected.append(label) }
                   } label: {
                     Text("\(label) (\(labels[label]?.count ?? 0))").font(.caption.weight(.medium))
                       .padding(.horizontal, 10).padding(.vertical, 6)
@@ -171,21 +171,7 @@ struct JournalQuickActionsView: View {
     .task(id: store.revision) {
       do {
         let (rows, counts, labelOrder) = try await store.database.read { db in
-          let entries = try JournalReviewManifest.load(db).entries.sorted { lhs, rhs in
-            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
-            return lhs.time == rhs.time ? lhs.id < rhs.id : lhs.time > rhs.time
-          }
-          let labelsByVisit = try Self.foodLabels(db)
-          var counts = [String: Set<String>]()
-          var order = [String]()
-          for entry in entries {
-            for label in labelsByVisit[entry.id] ?? [] {
-              if counts[label] == nil { order.append(label) }
-              counts[label, default: []].insert(entry.id)
-            }
-          }
-          order.sort { counts[$0]!.count > counts[$1]!.count }
-          return (entries, counts, order)
+          try JournalReviewManifest.quickActions(db)
         }
         try Task.checkCancellation()
         entries = rows
@@ -210,18 +196,6 @@ struct JournalQuickActionsView: View {
       }
     } message: { choice in
       Text(explanation(choice))
-    }
-    .overlay(alignment: .bottom) {
-      if let feedback {
-        Text(feedback).font(.subheadline.weight(.medium)).padding().palateCard().padding(12)
-      }
-    }
-    .task(id: feedback) {
-      guard feedback != nil else { return }
-      do {
-        try await Task.sleep(for: .seconds(3))
-        feedback = nil
-      } catch {}
     }
     .modifier(JournalErrorModifier(message: $error))
   }
@@ -290,7 +264,7 @@ struct JournalQuickActionsView: View {
     case .unmatched: text = "This will skip \(n) that don't have a Michelin restaurant match."
     case .labels:
       text =
-        "This will skip \(n) containing photos labeled: \(selected.sorted().joined(separator: ", "))."
+        "This will skip \(n) containing photos labeled: \(selected.joined(separator: ", "))."
     case .all:
       text =
         "This will skip ALL \(targets.count.formatted()) pending \(targets.count == 1 ? "visit" : "visits")."
@@ -315,45 +289,27 @@ struct JournalQuickActionsView: View {
           }
         }
         if choice == .labels { selected.removeAll() }
-        feedback = "\(choice == .approve ? "Confirmed" : "Skipped") \(count(records.count))."
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        let n = records.count.formatted()
+        let noun = records.count == 1 ? "visit" : "visits"
+        let message: String
+        switch choice {
+        case .approve: message = "Confirmed \(n) \(noun)."
+        case .nonfood: message = "Skipped \(n) non-food \(noun)."
+        case .unmatched: message = "Skipped \(n) unmatched \(noun)."
+        case .all: message = "Skipped all \(n) pending visits."
+        case .labels, .threshold: message = "Skipped \(n) \(noun)."
+        }
+        toasts.show(message)
         store.changed()
-      } catch { self.error = error.localizedDescription }
+      } catch {
+        toasts.show(
+          choice == .approve
+            ? "Failed to confirm visits. Please try again."
+            : "Failed to skip visits. Please try again.", failed: true)
+      }
     }
   }
 
-  // Review's food labels use the five highest-confidence labels per food visit,
-  // with first occurrence breaking ties. Only positively classified photos contribute.
-  private nonisolated static func foodLabels(_ db: SQLiteConnection) throws -> [String: [String]] {
-    struct Label: Decodable {
-      let label: String
-      let confidence: Double
-    }
-    let decoder = JSONDecoder()
-    var result = [String: [String]]()
-    try db.forEach(
-      """
-      SELECT p.visitId,json_group_array(p.foodLabels) labels FROM photos p
-      WHERE p.visitId IN (SELECT id FROM visits WHERE status='pending' AND foodProbable=1)
-        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL GROUP BY p.visitId
-      """
-    ) { row in
-      guard let id = row.string("visitId"), let json = row.string("labels"),
-        let photos = try? decoder.decode([String].self, from: Data(json.utf8))
-      else { return }
-      var scores: [String: Double] = [:]
-      var order: [String] = []
-      for photo in photos {
-        guard let labels = try? decoder.decode([Label].self, from: Data(photo.utf8)) else { return }
-        for label in labels {
-          if scores[label.label] == nil { order.append(label.label) }
-          scores[label.label] = max(scores[label.label] ?? -.infinity, label.confidence)
-        }
-      }
-      result[id] = Array(order.sorted(by: { scores[$0]! > scores[$1]! }).prefix(5))
-    }
-    return result
-  }
 }
 
 private struct ReviewLabelLayout: Layout {

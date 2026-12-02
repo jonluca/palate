@@ -9,7 +9,8 @@ struct JournalReviewManifest: Sendable {
   }
   struct Entry: Identifiable, Sendable {
     let id: String
-    let time: Date
+    let startMilliseconds: Double
+    var time: Date { Date(timeIntervalSince1970: startMilliseconds / 1000) }
     let food: Bool
     let primary: Bool
     let photoCount: Int
@@ -38,7 +39,8 @@ struct JournalReviewManifest: Sendable {
     let sql = """
       SELECT v.id,v.startTime,v.photoCount,v.foodProbable,v.suggestedRestaurantId IS NOT NULL hasPrimary,
            coalesce(v.calendarEventTitle,'')<>'' hasCalendar,
-           EXISTS(SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id) hasSuggestions FROM visits v
+           EXISTS(SELECT 1 FROM visit_suggested_restaurants s JOIN michelin_restaurants m
+                    ON m.id=s.restaurantId WHERE s.visitId=v.id) hasSuggestions FROM visits v
       WHERE status='pending' ORDER BY v.startTime DESC,v.id
       """
     struct Match {
@@ -96,7 +98,6 @@ struct JournalReviewManifest: Sendable {
       }
     }
     var groups = [Rank: [Entry]]()
-    var groupsNeedingSort = Set<Rank>()
     var total = 0
     try db.forEach(sql) { row in
       if total.isMultiple(of: 256) { try Task.checkCancellation() }
@@ -104,7 +105,7 @@ struct JournalReviewManifest: Sendable {
       let match = calendarMatches[id]
       total += 1
       let entry = Entry(
-        id: id, time: Date(timeIntervalSince1970: (row.double("startTime") ?? 0) / 1000),
+        id: id, startMilliseconds: row.double("startTime") ?? 0,
         food: row.int("foodProbable") == 1,
         primary: row.int("hasPrimary") == 1,
         photoCount: row.int("photoCount") ?? 0,
@@ -114,24 +115,71 @@ struct JournalReviewManifest: Sendable {
       let rank = Rank(
         match: entry.matchedRestaurant != nil ? 0 : entry.calendar ? 1 : 2,
         fuzzy: entry.fuzzy ? 0 : 1, priority: entry.priority)
-      // SQLite compares tied IDs bytewise. Swift also recognizes equivalent Unicode spellings.
-      if let previous = groups[rank]?.last,
-        entry.time > previous.time || (entry.time == previous.time && entry.id < previous.id)
-      {
-        groupsNeedingSort.insert(rank)
-      }
       groups[rank, default: []].append(entry)
     }
     var entries = [Entry]()
     entries.reserveCapacity(total)
     for rank in groups.keys.sorted() {
-      guard var group = groups.removeValue(forKey: rank) else { continue }
-      if groupsNeedingSort.contains(rank) {
-        group.sort { a, b in a.time == b.time ? a.id < b.id : a.time > b.time }
-      }
+      guard let group = groups.removeValue(forKey: rank) else { continue }
       entries.append(contentsOf: group)
     }
     return Self(entries: entries)
+  }
+
+  static func quickActions(_ db: SQLiteConnection) throws -> (
+    [Entry], [String: Set<String>], [String]
+  ) {
+    let entries = try JournalReviewManifest.load(db).entries.sorted { lhs, rhs in
+      if lhs.fuzzy != rhs.fuzzy { return lhs.fuzzy }
+      if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+      return lhs.startMilliseconds == rhs.startMilliseconds
+        ? lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
+        : lhs.startMilliseconds > rhs.startMilliseconds
+    }
+    let labelsByVisit = try Self.foodLabels(db)
+    var counts = [String: Set<String>]()
+    var order = [String]()
+    for entry in entries {
+      for label in labelsByVisit[entry.id] ?? [] {
+        if counts[label] == nil { order.append(label) }
+        counts[label, default: []].insert(entry.id)
+      }
+    }
+    order.sort { counts[$0]!.count > counts[$1]!.count }
+    return (entries, counts, order)
+  }
+
+  // Review's food labels use the five highest-confidence labels per food visit,
+  // with first occurrence breaking ties. Only positively classified photos contribute.
+  private static func foodLabels(_ db: SQLiteConnection) throws -> [String: [String]] {
+    struct Label: Decodable {
+      let label: String
+      let confidence: Double
+    }
+    let decoder = JSONDecoder()
+    var result = [String: [String]]()
+    try db.forEach(
+      """
+      SELECT p.visitId,json_group_array(p.foodLabels) labels FROM photos p
+      WHERE p.visitId IN (SELECT id FROM visits WHERE status='pending' AND foodProbable=1)
+        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL GROUP BY p.visitId
+      """
+    ) { row in
+      guard let id = row.string("visitId"), let json = row.string("labels"),
+        let photos = try? decoder.decode([String].self, from: Data(json.utf8))
+      else { return }
+      var scores: [String: Double] = [:]
+      var order: [String] = []
+      for photo in photos {
+        guard let labels = try? decoder.decode([Label].self, from: Data(photo.utf8)) else { return }
+        for label in labels {
+          if scores[label.label] == nil { order.append(label.label) }
+          scores[label.label] = max(scores[label.label] ?? -.infinity, label.confidence)
+        }
+      }
+      result[id] = Array(order.sorted(by: { scores[$0]! > scores[$1]! }).prefix(5))
+    }
+    return result
   }
 
   static func hydrate(_ db: SQLiteConnection, ids: [String]) throws -> [JournalVisit] {
@@ -150,7 +198,7 @@ struct JournalReviewManifest: Sendable {
     var result = [String: [JournalPlace]]()
     try db.forEach(
       """
-      SELECT s.visitId,s.distance suggestedDistance,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
+      SELECT s.visitId,json_extract(json_array(s.distance),'$[0]') suggestedDistance,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
       JOIN michelin_restaurants m ON m.id=s.restaurantId ORDER BY page.key,s.distance,m.id
       """, [.text(json)]
     ) { row in
