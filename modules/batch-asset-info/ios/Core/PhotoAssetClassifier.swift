@@ -87,6 +87,13 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
     options: PhotoAssetClassificationOptions
   ) -> Result<PhotoAssetClassification, Error> {
     let request = VNClassifyImageRequest()
+    #if targetEnvironment(simulator)
+    // Revision 2 returns identical labels for unrelated simulator images. On revision 1,
+    // setComputeDevice(.cpu, for: .main) still fails to create an inference context
+    // on the simulator. This compatibility switch also selects CPU preprocessing.
+    request.revision = VNClassifyImageRequestRevision1
+    request.usesCPUOnly = true
+    #endif
     let handler = VNImageRequestHandler(
       cgImage: input.image,
       orientation: input.orientation,

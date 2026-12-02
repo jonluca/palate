@@ -1,0 +1,161 @@
+import Foundation
+import SQLite3
+
+// Used only inside synchronous closures on its owning PalateDatabase actor.
+final class SQLiteConnection {
+  private let handle: OpaquePointer
+  private var statements: [String: OpaquePointer] = [:]
+  private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+  init(url: URL, readOnly: Bool = false) throws {
+    var connection: OpaquePointer?
+    let flags =
+      (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+      | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+    let result = sqlite3_open_v2(url.path, &connection, flags, nil)
+    guard result == SQLITE_OK, let connection else {
+      let message =
+        connection.map { String(cString: sqlite3_errmsg($0)) }
+        ?? "Cannot allocate SQLite connection."
+      sqlite3_close(connection)
+      throw StorageError(message)
+    }
+    handle = connection
+    sqlite3_busy_timeout(handle, 5_000)
+    try Self.registerDistance(on: handle)
+    try Self.registerSearch(on: handle)
+  }
+
+  private static func registerSearch(on handle: OpaquePointer) throws {
+    let code = sqlite3_create_function_v2(
+      handle, "palate_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+      nil,
+      { context, count, argv in
+        guard count == 2, let argv, let text = sqlite3_value_text(argv[0]),
+          let query = sqlite3_value_text(argv[1])
+        else {
+          sqlite3_result_int(context, 0)
+          return
+        }
+        let haystack = String(
+          decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(argv[0]))),
+          as: UTF8.self)
+        let needle = String(
+          decoding: UnsafeBufferPointer(start: query, count: Int(sqlite3_value_bytes(argv[1]))),
+          as: UTF8.self)
+        sqlite3_result_int(
+          context, needle.isEmpty || haystack.lowercased().contains(needle.lowercased()) ? 1 : 0)
+      }, nil, nil, nil)
+    guard code == SQLITE_OK else { throw StorageError(String(cString: sqlite3_errmsg(handle))) }
+    let collation = sqlite3_create_collation_v2(
+      handle, "palate_locale", SQLITE_UTF8, nil,
+      { _, lhsSize, lhs, rhsSize, rhs in
+        let left = String(
+          decoding: UnsafeRawBufferPointer(start: lhs, count: Int(lhsSize)), as: UTF8.self)
+        let right = String(
+          decoding: UnsafeRawBufferPointer(start: rhs, count: Int(rhsSize)), as: UTF8.self)
+        return Int32(left.localizedCompare(right).rawValue)
+      }, nil)
+    guard collation == SQLITE_OK else {
+      throw StorageError(String(cString: sqlite3_errmsg(handle)))
+    }
+  }
+
+  deinit {
+    for statement in statements.values { sqlite3_finalize(statement) }
+    sqlite3_close_v2(handle)
+  }
+
+  private func failure() -> StorageError { StorageError(String(cString: sqlite3_errmsg(handle))) }
+
+  func script(_ sql: String) throws {
+    guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
+  }
+
+  private func withStatement<T>(
+    _ sql: String, _ args: [SQLValue], _ body: (OpaquePointer) throws -> T
+  ) throws -> T {
+    let statement: OpaquePointer
+    if let cached = statements.removeValue(forKey: sql) {
+      statement = cached
+    } else {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(handle, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        throw failure()
+      }
+      statement = prepared
+    }
+    defer {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      // Keep memory bounded even while viewport filters and search generate new SQL shapes.
+      if statements.count >= 96, let victim = statements.keys.first {
+        sqlite3_finalize(statements.removeValue(forKey: victim))
+      }
+      sqlite3_finalize(statements.updateValue(statement, forKey: sql))
+    }
+    guard sqlite3_bind_parameter_count(statement) == args.count else {
+      throw StorageError("Incorrect number of SQLite parameters.")
+    }
+    for (offset, value) in args.enumerated() {
+      let index = Int32(offset + 1)
+      let code: Int32
+      switch value {
+      case .null: code = sqlite3_bind_null(statement, index)
+      case .integer(let number): code = sqlite3_bind_int64(statement, index, number)
+      case .real(let number): code = sqlite3_bind_double(statement, index, number)
+      case .text(let text):
+        code = sqlite3_bind_text(statement, index, text, Int32(text.utf8.count), transient)
+      case .blob(let data):
+        code =
+          data.isEmpty
+          ? sqlite3_bind_zeroblob(statement, index, 0)
+          : data.withUnsafeBytes {
+            sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), transient)
+          }
+      }
+      guard code == SQLITE_OK else { throw failure() }
+    }
+    return try body(statement)
+  }
+
+  func execute(_ sql: String, _ args: [SQLValue] = []) throws {
+    try withStatement(sql, args) { statement in
+      var code = sqlite3_step(statement)
+      while code == SQLITE_ROW { code = sqlite3_step(statement) }
+      guard code == SQLITE_DONE else { throw failure() }
+    }
+  }
+
+  func forEach(_ sql: String, _ args: [SQLValue] = [], _ body: (SQLRow) throws -> Void) throws {
+    try withStatement(sql, args) { statement in
+      let names = (0..<sqlite3_column_count(statement)).map {
+        String(cString: sqlite3_column_name(statement, $0))
+      }
+      var code = sqlite3_step(statement)
+      while code == SQLITE_ROW {
+        try body(SQLRow(statement, names: names))
+        code = sqlite3_step(statement)
+      }
+      guard code == SQLITE_DONE else { throw failure() }
+    }
+  }
+
+  func rows(_ sql: String, _ args: [SQLValue] = []) throws -> [SQLRow] {
+    var result: [SQLRow] = []
+    try forEach(sql, args) { result.append($0) }
+    return result
+  }
+
+  func transaction<T>(deferred: Bool = false, _ operation: () throws -> T) throws -> T {
+    try execute(deferred ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE")
+    do {
+      let result = try operation()
+      try execute("COMMIT")
+      return result
+    } catch {
+      try? execute("ROLLBACK")
+      throw error
+    }
+  }
+}

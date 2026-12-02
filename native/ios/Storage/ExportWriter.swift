@@ -1,0 +1,165 @@
+import Foundation
+
+final class ExportWriter {
+  private let file: FileHandle
+  private let predicate: String
+  private let arguments: [SQLValue]
+  private var buffer = Data()
+  private let dateFormatter = DateFormatter()
+  private let timeFormatter = DateFormatter()
+  private let iso = ISO8601DateFormatter()
+
+  init(file: FileHandle, status: String) {
+    self.file = file
+    predicate = status == "all" ? "1" : "v.status=?"
+    arguments = status == "all" ? [] : [.text(status)]
+    dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+    dateFormatter.calendar = Calendar(identifier: .gregorian)
+    dateFormatter.dateFormat = "yyyy-MM-dd"
+    timeFormatter.dateStyle = .none
+    timeFormatter.timeStyle = .short
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  }
+
+  private func append(_ text: String) throws {
+    buffer.append(contentsOf: text.utf8)
+    if buffer.count >= 65_536 { try flush() }
+  }
+
+  private func flush() throws {
+    try file.write(contentsOf: buffer)
+    buffer.removeAll(keepingCapacity: true)
+  }
+
+  // Only fixed keys chosen here reach SQL. User values always use bound parameters.
+  private var restaurantFields: String {
+    [
+      "id", "name", "latitude", "longitude", "address", "phone", "website", "googlePlaceId",
+      "cuisine", "priceLevel", "rating", "notes",
+    ]
+    .map { "'\($0)',r.\($0)" }.joined(separator: ",")
+  }
+
+  func write(_ db: SQLiteConnection, format: String, includePhotos: Bool) throws {
+    let isJSON = format == "json"
+    if isJSON {
+      let stats =
+        try db.rows(
+          """
+          SELECT json_object('totalVisits',COUNT(*),'confirmedVisits',COALESCE(SUM(status='confirmed'),0),
+            'totalPhotos',COALESCE(SUM((SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id)),0),
+            'uniqueRestaurants',COUNT(DISTINCT restaurantId)) stats FROM visits v WHERE \(predicate)
+          """, arguments
+        ).first?.string("stats") ?? "{}"
+      try append("{\"exportedAt\":\"\(iso.string(from: Date()))\",\"stats\":\(stats),\"visits\":[")
+    } else {
+      try append(
+        "Visit Date,Start Time,End Time,Duration,Restaurant Name,Restaurant ID,Status,Photo Count,Latitude,Longitude,Visit ID"
+      )
+    }
+    var first = true
+    try db.forEach(
+      """
+      SELECT v.*, r.name restaurantName, CASE WHEN r.id IS NULL THEN 'null'
+        ELSE json_object(\(restaurantFields)) END restaurant,
+        (SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id) exactCount
+      FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId
+      WHERE \(predicate) ORDER BY v.startTime DESC,v.id
+      """, arguments
+    ) { row in
+      try Task.checkCancellation()
+      let startStamp = row.double("startTime") ?? 0
+      let endStamp = row.double("endTime") ?? startStamp
+      let start = Date(timeIntervalSince1970: startStamp / 1000)
+      let end = Date(timeIntervalSince1970: endStamp / 1000)
+      let date = dateFormatter.string(from: start)
+      let from = timeFormatter.string(from: start)
+      let to = timeFormatter.string(from: end)
+      let minutes = Int(((endStamp - startStamp) / 60_000).rounded())
+      let duration =
+        minutes < 60
+        ? "\(minutes) minutes"
+        : (minutes.isMultiple(of: 60)
+          ? "\(minutes / 60) hours" : "\(minutes / 60)h \(minutes % 60)m")
+      let id = row.string("id") ?? ""
+      let status = row.string("status") ?? ""
+      let count = row.int("exactCount") ?? 0
+      let latitude = row.double("centerLat") ?? 0
+      let longitude = row.double("centerLon") ?? 0
+      if isJSON {
+        if !first { try append(",") }
+        var fields: [String: Any] = [
+          "visitId": id, "status": status, "visitDate": date, "startTime": from, "endTime": to,
+          "duration": duration, "startTimestamp": startStamp, "endTimestamp": endStamp,
+          "location": ["latitude": latitude, "longitude": longitude], "photoCount": count,
+          "foodProbable": row.int("foodProbable") == 1,
+          "calendarEvent": [
+            "id": row.string("calendarEventId") as Any,
+            "title": row.string("calendarEventTitle") as Any,
+            "location": row.string("calendarEventLocation") as Any,
+            "isAllDay": row.int("calendarEventIsAllDay").map { $0 != 0 } as Any,
+          ],
+          "updatedAt": row.double("updatedAt").map {
+            iso.string(from: Date(timeIntervalSince1970: $0 / 1000))
+          } as Any,
+        ]
+        for key in ["notes", "suggestedRestaurantId", "awardAtVisit", "exportedToCalendarId"] {
+          fields[key] = row.string(key) as Any
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: fields)
+        try append(String(decoding: encoded.dropLast(), as: UTF8.self))
+        try append(",\"restaurant\":\(row.string("restaurant") ?? "null"),\"photos\":[")
+        if includePhotos { try writePhotos(db, visitID: id) }
+        try append("]}")
+      } else {
+        let values = [
+          date, from, to, duration, row.string("restaurantName") ?? "Unknown",
+          row.string("restaurantId") ?? "",
+          status, String(count), String(format: "%.6f", latitude),
+          String(format: "%.6f", longitude), id,
+        ]
+        try append(
+          "\n"
+            + values.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(
+              separator: ","))
+      }
+      first = false
+    }
+    if isJSON {
+      try append("],\"restaurants\":[")
+      first = true
+      try db.forEach(
+        """
+        SELECT json_object(\(restaurantFields),'visitCount',COUNT(v.id)) AS data
+        FROM visits v JOIN restaurants r ON r.id=v.restaurantId WHERE \(predicate)
+        GROUP BY r.id ORDER BY COUNT(v.id) DESC,r.id
+        """, arguments
+      ) { row in
+        if !first { try append(",") }
+        try append(row.string("data") ?? "null")
+        first = false
+      }
+      try append("]}")
+    }
+    try flush()
+  }
+
+  private func writePhotos(_ db: SQLiteConnection, visitID: String) throws {
+    var first = true
+    try db.forEach(
+      """
+      SELECT json_object('id',id,'uri',uri,'createdAt',strftime('%Y-%m-%dT%H:%M:%fZ',creationTime/1000.0,'unixepoch'),
+        'latitude',latitude,'longitude',longitude,'mediaType',COALESCE(mediaType,'photo'),'duration',duration,
+        'foodDetected',json(CASE foodDetected WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
+        'foodConfidence',foodConfidence,'foodLabels',json(CASE WHEN json_valid(foodLabels) THEN foodLabels ELSE 'null' END),
+        'allLabels',json(CASE WHEN json_valid(allLabels) THEN allLabels ELSE 'null' END)) AS data
+      FROM photos WHERE visitId=? ORDER BY CASE WHEN foodDetected=1 THEN 0 WHEN foodDetected=0 THEN 1 ELSE 2 END, creationTime,id
+      """, [.text(visitID)]
+    ) { row in
+      try Task.checkCancellation()
+      if !first { try append(",") }
+      try append(row.string("data") ?? "null")
+      first = false
+    }
+  }
+}

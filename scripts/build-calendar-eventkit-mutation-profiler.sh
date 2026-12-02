@@ -5,8 +5,6 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
-export PATH="$HOMEBREW_PREFIX/opt/ruby/bin:$HOMEBREW_PREFIX/bin:$PATH"
 
 if [[ ! -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ]]; then
   print -u2 "Stable Xcode was not found at $DEVELOPER_DIR"

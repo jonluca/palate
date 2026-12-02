@@ -1,0 +1,152 @@
+import Foundation
+
+enum JournalRead {
+  static let active =
+    "(m.datasetVersion = (SELECT value FROM app_metadata WHERE key='michelin_dataset_version') OR NOT EXISTS(SELECT 1 FROM app_metadata WHERE key='michelin_dataset_version'))"
+  static let photoOrder =
+    "CASE WHEN p.foodDetected = 1 THEN 0 WHEN p.foodDetected = 0 THEN 1 ELSE 2 END, p.creationTime, p.id"
+  static let visitSelect = """
+    SELECT v.*, r.name restaurantName, m.name suggestedName, COALESCE(v.awardAtVisit, m.award) displayAward,
+      (SELECT json_group_array(id) FROM (SELECT p.id FROM photos p WHERE p.visitId=v.id ORDER BY \(photoOrder) LIMIT 3)) preview
+    """
+  static let visitJoins =
+    "LEFT JOIN restaurants r ON r.id=v.restaurantId LEFT JOIN michelin_restaurants m ON m.id=v.suggestedRestaurantId"
+  static let visitSQL = "\(visitSelect) FROM visits v \(visitJoins)"
+  static let placeColumns = """
+    COALESCE(r.id,m.id) id, COALESCE(r.name,m.name) name, COALESCE(r.latitude,m.latitude) latitude,
+    COALESCE(r.longitude,m.longitude) longitude, COALESCE(r.address,m.address) address, COALESCE(r.cuisine,m.cuisine) cuisine,
+    r.phone,r.website,r.priceLevel,r.notes,m.location,CASE WHEN \(active) THEN m.award END award
+    """
+  static func place(_ db: SQLiteConnection, id: String) throws -> JournalPlace? {
+    try db.rows(
+      """
+      WITH item(id) AS (VALUES(?)) SELECT \(placeColumns) FROM item
+      LEFT JOIN restaurants r ON r.id=item.id LEFT JOIN michelin_restaurants m ON m.id=item.id
+      WHERE r.id IS NOT NULL OR m.id IS NOT NULL
+      """, [.text(id)]
+    ).first.map(JournalPlace.init)
+  }
+
+  static func contains(_ column: String, query: String) -> String {
+    if query.isEmpty { return "?1=''" }
+    let unicode =
+      "(length(CAST(\(column) AS BLOB))>length(\(column)) AND palate_contains(\(column),?1))"
+    if query.unicodeScalars.allSatisfy({ $0.isASCII }) {
+      return "(instr(lower(\(column)),lower(?1))>0 OR \(unicode))"
+    }
+    // A non-ASCII needle can lowercase to an ASCII name, e.g. Kiku and Kiku.
+    return query.lowercased().unicodeScalars.allSatisfy { $0.isASCII }
+      ? "palate_contains(\(column),?1)" : unicode
+  }
+
+  static func home(
+    _ db: SQLiteConnection, query: String, sort: String, stars: String, offset: Int, limit: Int = 64
+  )
+    throws -> [JournalPlace]
+  {
+    let order =
+      [
+        "A–Z": "name COLLATE palate_locale", "Most Visits": "visitCount DESC",
+        "Recently Confirmed": "confirmed DESC",
+      ][sort] ?? "lastVisit DESC"
+    let star = { (column: String) in
+      "CASE WHEN \(column) LIKE '%3 Star%' THEN 3 WHEN \(column) LIKE '%2 Star%' THEN 2 WHEN \(column) LIKE '%1 Star%' THEN 1 ELSE 0 END"
+    }
+    let current = star("award")
+    let previous = star("coalesce(previousAward,award)")
+    let filter =
+      [
+        "1 star": "\(current)=1", "2 stars": "\(current)=2", "3 stars": "\(current)=3",
+        "Lost Stars": "\(previous)>\(current)", "Gained Stars": "\(previous)<\(current)",
+      ][stars]
+    let previousAward = """
+      (SELECT v.awardAtVisit FROM visits v WHERE v.restaurantId=r.id AND v.status='confirmed'
+        AND v.awardAtVisit IS NOT NULL ORDER BY v.startTime,v.id LIMIT 1)
+      """
+    let filtersAward = filter != nil
+    let comparesAwards = stars == "Lost Stars" || stars == "Gained Stars"
+    let awardColumn = filtersAward ? ", CASE WHEN \(active) THEN m.award END award" : ""
+    let priorColumn = comparesAwards ? ", \(previousAward) previousAward" : ""
+    let filterGuide = filtersAward ? "LEFT JOIN michelin_restaurants m ON m.id=r.id" : ""
+    // The existing restaurant/status/time index groups visits in place. Only one sort
+    // needs to fetch updatedAt from each visit; hydrate full cards after paging.
+    let confirmed = sort == "Recently Confirmed" ? ", max(updatedAt) confirmed" : ""
+    return try db.rows(
+      """
+      WITH summary AS (
+        SELECT restaurantId, count(*) visitCount, max(startTime) lastVisit \(confirmed)
+        FROM visits INDEXED BY idx_visits_restaurant_status_time
+        WHERE restaurantId IS NOT NULL AND status='confirmed' GROUP BY restaurantId
+      ), matches AS (
+        SELECT r.id,r.name,s.* \(awardColumn) \(priorColumn)
+        FROM summary s JOIN restaurants r ON r.id=s.restaurantId
+        \(filterGuide) WHERE \(contains("r.name",query:query))
+      ), page AS MATERIALIZED (
+        SELECT *,count(*) OVER() matchCount FROM matches WHERE \(filter ?? "1") ORDER BY \(order),id LIMIT ? OFFSET ?
+      )
+      SELECT \(placeColumns), page.visitCount,page.lastVisit,page.matchCount,\(comparesAwards ? "page.previousAward" : previousAward) previousAward,
+        (SELECT json_group_array(id) FROM (
+          SELECT p.id FROM visits v JOIN photos p ON p.visitId=v.id WHERE v.restaurantId=page.id AND v.status='confirmed'
+          ORDER BY \(photoOrder.replacingOccurrences(of:"p.creationTime",with:"p.creationTime DESC")) LIMIT 3)) preview
+      FROM page JOIN restaurants r ON r.id=page.id LEFT JOIN michelin_restaurants m ON m.id=r.id
+      ORDER BY page.\(order),page.id
+      """, [.text(query), .integer(Int64(limit)), .integer(Int64(offset))]
+    ).map(JournalPlace.init)
+  }
+
+  static func search(_ db: SQLiteConnection, _ query: String, unvisited: Bool) throws
+    -> [JournalPlace]
+  {
+    guard !query.isEmpty else { return [] }
+    let condition =
+      unvisited
+      ? "AND NOT EXISTS(SELECT 1 FROM visits v WHERE v.restaurantId=m.id AND v.status='confirmed')"
+      : ""
+    return try db.rows(
+      """
+      SELECT m.* FROM michelin_restaurants m WHERE \(active) AND \(contains("m.name",query:query)) \(condition)
+      ORDER BY m.name COLLATE palate_locale,m.id COLLATE palate_locale LIMIT 50
+      """, [.text(query)]
+    ).map(JournalPlace.init)
+  }
+
+  static func searchedVisits(_ db: SQLiteConnection, name: String, offset: Int) throws
+    -> [JournalPlace]
+  {
+    guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+    return try db.rows(
+      """
+      SELECT \(placeColumns), count(v.id) visitCount, max(v.startTime) lastVisit
+      FROM restaurants r JOIN visits v ON v.restaurantId=r.id AND v.status='confirmed'
+      LEFT JOIN michelin_restaurants m ON m.id=r.id
+      WHERE \(contains("r.name", query: name)) GROUP BY r.id
+      ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?
+      """, [.text(name), .integer(Int64(offset))]
+    ).map(JournalPlace.init)
+  }
+
+  static func visits(
+    _ db: SQLiteConnection, filter: String, after: JournalVisit?, restaurantID: String? = nil
+  ) throws -> [JournalVisit] {
+    var whereSQL = ["1"]
+    var args = [SQLValue]()
+    if filter == "Food" {
+      whereSQL.append("v.foodProbable=1")
+    } else if filter != "All" {
+      whereSQL.append("v.status=?")
+      args.append(.text(filter.lowercased()))
+    }
+    if let restaurantID {
+      whereSQL.append("v.restaurantId=?")
+      args.append(.text(restaurantID))
+    }
+    if let after {
+      whereSQL.append("(v.startTime,v.id)<(?,?)")
+      args += [.integer(after.timestamp), .text(after.id)]
+    }
+    return try db.rows(
+      "\(visitSQL) WHERE \(whereSQL.joined(separator: " AND ")) ORDER BY v.startTime DESC,v.id DESC LIMIT 64",
+      args
+    ).map(JournalVisit.init)
+  }
+}

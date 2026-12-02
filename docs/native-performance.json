@@ -1,0 +1,748 @@
+{
+  "simulator": "arm64 Release, iPhone 17 Pro, iOS 26.5 (23F77)",
+  "fixture": {
+    "visits": 1505,
+    "confirmed": 1200,
+    "pending": 305,
+    "photos": 3006,
+    "photoSeriesRealLocalImages": 6
+  },
+  "method": "XCTest measured the first application frame after process termination. Screen-capture intervals bracket the first visible restaurant or genuine PhotoKit thumbnail from the launch command. Search measures the time from the final text edit to the first visible matching guide card across seven separate launches.",
+  "previousNative": {
+    "executableSHA256": "187efc77ec5642a518df135ce2e7e88ac890ae9146b25d92a2a11514ce239599",
+    "firstFrameSeconds": [
+      0.568383,
+      0.573564,
+      0.565802,
+      0.559504,
+      0.550837,
+      0.5561
+    ],
+    "firstSavedRestaurantBoundsSeconds": [
+      [
+        1.0719,
+        1.2007
+      ],
+      [
+        0.9253,
+        0.9776
+      ],
+      [
+        0.9023,
+        0.9529
+      ],
+      [
+        0.9214,
+        0.9785
+      ],
+      [
+        0.9269,
+        0.9753
+      ]
+    ],
+    "settledPhysicalFootprintBytes": [
+      41453776,
+      41339088,
+      41339088
+    ],
+    "realThumbnailBoundsSeconds": [
+      [
+        0.9356,
+        0.9948
+      ],
+      [
+        0.8931,
+        0.9526
+      ],
+      [
+        0.9132,
+        0.9692
+      ],
+      [
+        0.8959,
+        0.9658
+      ],
+      [
+        0.9144,
+        0.9718
+      ]
+    ],
+    "localSearchBoundsSeconds": [
+      [
+        0.2591,
+        0.30577
+      ],
+      [
+        0.22765,
+        0.2765
+      ],
+      [
+        0.24763,
+        0.2952
+      ],
+      [
+        0.22299,
+        0.27103
+      ],
+      [
+        0.23441,
+        0.28149
+      ],
+      [
+        0.24523,
+        0.29336
+      ],
+      [
+        0.26361,
+        0.30958
+      ]
+    ]
+  },
+  "optimizedNative": {
+    "executableSHA256": "f7be05fc0770efaecc3902aa7ec919410f8c032b8ad736d29bf6175f6a361cba",
+    "firstFrameSeconds": [
+      0.548897,
+      0.547774,
+      0.55736,
+      0.547998,
+      0.542145,
+      0.55032
+    ],
+    "firstSavedRestaurantBoundsSeconds": [
+      [
+        0.8523,
+        0.9023
+      ],
+      [
+        0.8772,
+        0.9253
+      ],
+      [
+        0.8741,
+        0.9267
+      ],
+      [
+        0.8843,
+        0.933
+      ],
+      [
+        0.8507,
+        0.9034
+      ]
+    ],
+    "settledPhysicalFootprintBytes": [
+      41502928,
+      41404624,
+      41404624
+    ],
+    "realThumbnailBoundsSeconds": [
+      [
+        0.9048,
+        0.9738
+      ],
+      [
+        0.8996,
+        0.9552
+      ],
+      [
+        0.8901,
+        0.9459
+      ],
+      [
+        0.8916,
+        0.9474
+      ],
+      [
+        0.9412,
+        0.9993
+      ]
+    ],
+    "localSearchBoundsSeconds": [
+      [
+        0.06934,
+        0.12771
+      ],
+      [
+        0.06758,
+        0.11976
+      ],
+      [
+        0.06065,
+        0.10799
+      ],
+      [
+        0.07407,
+        0.12086
+      ],
+      [
+        0.05241,
+        0.10234
+      ],
+      [
+        0.05194,
+        0.09955
+      ],
+      [
+        0.05291,
+        0.10283
+      ]
+    ]
+  },
+  "expo": {
+    "executableSHA256": "2ea06202b98a6d5015b7401e50c261aab6a7a4d1bf064ad64488af0a3d731ee8",
+    "firstFrameSeconds": [
+      0.627884,
+      0.627585,
+      0.62133,
+      0.623741,
+      0.627907,
+      0.618971
+    ],
+    "firstSavedRestaurantBoundsSeconds": [
+      [
+        1.1587,
+        1.2053
+      ],
+      [
+        1.1281,
+        1.1796
+      ],
+      [
+        1.146,
+        1.1994
+      ],
+      [
+        1.1105,
+        1.1572
+      ],
+      [
+        1.1427,
+        1.19
+      ]
+    ],
+    "settledPhysicalFootprintBytes": [
+      118426000,
+      118376848,
+      118376848
+    ]
+  },
+  "largeJournal": {
+    "visits": 12000,
+    "photos": 36000,
+    "confirmedRestaurants": 240,
+    "previousNative": {
+      "firstRowSeconds": [
+        [
+          0.8856,
+          0.9356
+        ],
+        [
+          0.8877,
+          0.9411
+        ],
+        [
+          0.9007,
+          0.9488
+        ],
+        [
+          0.9398,
+          0.9926
+        ],
+        [
+          0.9504,
+          1.0057
+        ]
+      ],
+      "physicalFootprintBytes": {
+        "top": [
+          41814224,
+          41814224,
+          41814224
+        ],
+        "secondPage": [
+          47712488,
+          47728872,
+          47728872
+        ],
+        "thirdPage": [
+          47712488,
+          47810792,
+          47794408
+        ],
+        "fourthPage": [
+          47958248,
+          47974632,
+          47974632
+        ],
+        "bottom": [
+          47876328,
+          47876328,
+          47876328
+        ]
+      },
+      "lastRestaurantReached": true
+    },
+    "optimizedNative": {
+      "firstRowSeconds": [
+        [
+          0.8505,
+          0.8999
+        ],
+        [
+          0.8751,
+          0.928
+        ],
+        [
+          0.8808,
+          0.9291
+        ],
+        [
+          0.8714,
+          0.92
+        ],
+        [
+          0.8748,
+          0.9239
+        ]
+      ],
+      "physicalFootprintBytes": {
+        "top": [
+          95488280,
+          95488280,
+          95488280
+        ],
+        "secondPage": [
+          45648152,
+          45697304,
+          45697304
+        ],
+        "thirdPage": [
+          47417624,
+          47417624,
+          47417624
+        ],
+        "fourthPage": [
+          47647000,
+          47581464,
+          47597848
+        ],
+        "bottom": [
+          47466776,
+          47466776,
+          47466776
+        ]
+      },
+      "lastRestaurantReached": true
+    },
+    "stationaryMemory": {
+      "method": "Six counterbalanced launches at the top of the journal, with identical installed guide and PhotoKit checkpoints. Samples at 2, 4, 8, 12, 20 and 30 seconds. The separate full-scroll optimized run installed a live guide update before its 95.5 MB sample.",
+      "catalogSHA256": "eb7b1dda40f9d75733b32a9a2741a53de4829e4646da0cdf59f153e39ffb698e",
+      "trials": [
+        {
+          "build": "previousNative",
+          "samples": [
+            {
+              "seconds": 2.0032,
+              "bytes": 41978064
+            },
+            {
+              "seconds": 4.0008,
+              "bytes": 41961680
+            },
+            {
+              "seconds": 8.0035,
+              "bytes": 41830608
+            },
+            {
+              "seconds": 12.0017,
+              "bytes": 41830608
+            },
+            {
+              "seconds": 20.003,
+              "bytes": 41781456
+            },
+            {
+              "seconds": 30.0051,
+              "bytes": 41781456
+            }
+          ]
+        },
+        {
+          "build": "optimizedNative",
+          "samples": [
+            {
+              "seconds": 2.0038,
+              "bytes": 42027240
+            },
+            {
+              "seconds": 4.005,
+              "bytes": 42027240
+            },
+            {
+              "seconds": 8.0019,
+              "bytes": 41912552
+            },
+            {
+              "seconds": 12.005,
+              "bytes": 41863400
+            },
+            {
+              "seconds": 20.005,
+              "bytes": 41748712
+            },
+            {
+              "seconds": 30.002,
+              "bytes": 41748712
+            }
+          ]
+        },
+        {
+          "build": "optimizedNative",
+          "samples": [
+            {
+              "seconds": 2.0035,
+              "bytes": 42027216
+            },
+            {
+              "seconds": 4.002,
+              "bytes": 42027216
+            },
+            {
+              "seconds": 8.005,
+              "bytes": 41863376
+            },
+            {
+              "seconds": 12.0002,
+              "bytes": 41863376
+            },
+            {
+              "seconds": 20.0007,
+              "bytes": 41765072
+            },
+            {
+              "seconds": 30.0051,
+              "bytes": 41765072
+            }
+          ]
+        },
+        {
+          "build": "previousNative",
+          "samples": [
+            {
+              "seconds": 2.005,
+              "bytes": 41732304
+            },
+            {
+              "seconds": 4.0048,
+              "bytes": 41732304
+            },
+            {
+              "seconds": 8.0051,
+              "bytes": 41634000
+            },
+            {
+              "seconds": 12.0045,
+              "bytes": 41634000
+            },
+            {
+              "seconds": 20.0041,
+              "bytes": 41568464
+            },
+            {
+              "seconds": 30.0051,
+              "bytes": 41552080
+            }
+          ]
+        },
+        {
+          "build": "previousNative",
+          "samples": [
+            {
+              "seconds": 2.0051,
+              "bytes": 41781456
+            },
+            {
+              "seconds": 4.0002,
+              "bytes": 41781456
+            },
+            {
+              "seconds": 8.005,
+              "bytes": 41617616
+            },
+            {
+              "seconds": 12.0034,
+              "bytes": 41617616
+            },
+            {
+              "seconds": 20.0026,
+              "bytes": 41519312
+            },
+            {
+              "seconds": 30.0051,
+              "bytes": 41519312
+            }
+          ]
+        },
+        {
+          "build": "optimizedNative",
+          "samples": [
+            {
+              "seconds": 2.005,
+              "bytes": 41994448
+            },
+            {
+              "seconds": 4.0037,
+              "bytes": 41994448
+            },
+            {
+              "seconds": 8.005,
+              "bytes": 41846992
+            },
+            {
+              "seconds": 12.005,
+              "bytes": 41846992
+            },
+            {
+              "seconds": 20.0019,
+              "bytes": 41748688
+            },
+            {
+              "seconds": 30.0024,
+              "bytes": 41748688
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "macOS": {
+    "method": "Optimized arm64 Swift against the local system SQLite. Results measure data-layer work. The map and Stats figures are warm medians. Photo grouping uses five runs per configuration. Both sides processed 3,853 new photo records and generated 248 visits.",
+    "photoGroupingSeconds": {
+      "release schema without ANALYZE": {
+        "before": [
+          2.807415708,
+          2.731773333,
+          2.786466166,
+          2.750303625,
+          2.768936
+        ],
+        "after": [
+          0.084438667,
+          0.084198709,
+          0.083089917,
+          0.083724584,
+          0.082196375
+        ]
+      },
+      "analyzed": {
+        "before": [
+          0.081672375,
+          0.084799083,
+          0.082697,
+          0.080061625,
+          0.090815292
+        ],
+        "after": [
+          0.081907166,
+          0.079088583,
+          0.087112917,
+          0.089162667,
+          0.089115916
+        ]
+      }
+    },
+    "mapQueryMs": {
+      "withoutAnalyze": {
+        "Dateline/All/All Awards/500": {
+          "beforeMs": 0.124,
+          "afterMs": 0.101
+        },
+        "Dateline/Not Visited/All Awards/500": {
+          "beforeMs": 0.123,
+          "afterMs": 0.102
+        },
+        "Dateline/Visited/All Awards/500": {
+          "beforeMs": 0.132,
+          "afterMs": 0.11
+        },
+        "Europe/All/All Awards/500": {
+          "beforeMs": 23.683,
+          "afterMs": 10.511
+        },
+        "Europe/Not Visited/All Awards/500": {
+          "beforeMs": 23.298,
+          "afterMs": 11.966
+        },
+        "Europe/Visited/All Awards/500": {
+          "beforeMs": 15.596,
+          "afterMs": 0.938
+        },
+        "NY/All/All Awards/500": {
+          "beforeMs": 3.193,
+          "afterMs": 1.241
+        },
+        "NY/Not Visited/All Awards/500": {
+          "beforeMs": 3.313,
+          "afterMs": 1.332
+        },
+        "NY/Visited/All Awards/500": {
+          "beforeMs": 2.242,
+          "afterMs": 0.33
+        },
+        "Origin/All/All Awards/500": {
+          "beforeMs": 0.091,
+          "afterMs": 0.092
+        },
+        "Origin/Not Visited/All Awards/500": {
+          "beforeMs": 0.1,
+          "afterMs": 0.095
+        },
+        "Origin/Visited/All Awards/500": {
+          "beforeMs": 0.096,
+          "afterMs": 0.106
+        },
+        "Paris/All/All Awards/500": {
+          "beforeMs": 3.311,
+          "afterMs": 1.672
+        },
+        "Paris/Not Visited/All Awards/500": {
+          "beforeMs": 3.269,
+          "afterMs": 1.403
+        },
+        "Paris/Visited/All Awards/500": {
+          "beforeMs": 2.141,
+          "afterMs": 0.39
+        },
+        "Pole/All/All Awards/500": {
+          "beforeMs": 0.096,
+          "afterMs": 0.092
+        },
+        "Pole/Not Visited/All Awards/500": {
+          "beforeMs": 0.098,
+          "afterMs": 0.093
+        },
+        "Pole/Visited/All Awards/500": {
+          "beforeMs": 0.096,
+          "afterMs": 0.368
+        },
+        "World/All/All Awards/500": {
+          "beforeMs": 40.06,
+          "afterMs": 10.84
+        },
+        "World/Not Visited/All Awards/500": {
+          "beforeMs": 40.334,
+          "afterMs": 13.412
+        },
+        "World/Visited/All Awards/500": {
+          "beforeMs": 26.895,
+          "afterMs": 0.999
+        }
+      },
+      "withAnalyze": {
+        "Dateline/All/All Awards/500": {
+          "beforeMs": 1.684,
+          "afterMs": 0.14
+        },
+        "Dateline/Not Visited/All Awards/500": {
+          "beforeMs": 1.687,
+          "afterMs": 0.134
+        },
+        "Dateline/Visited/All Awards/500": {
+          "beforeMs": 1.741,
+          "afterMs": 0.123
+        },
+        "Europe/All/All Awards/500": {
+          "beforeMs": 23.553,
+          "afterMs": 10.226
+        },
+        "Europe/Not Visited/All Awards/500": {
+          "beforeMs": 23.19,
+          "afterMs": 11.693
+        },
+        "Europe/Visited/All Awards/500": {
+          "beforeMs": 15.888,
+          "afterMs": 0.867
+        },
+        "NY/All/All Awards/500": {
+          "beforeMs": 3.251,
+          "afterMs": 1.432
+        },
+        "NY/Not Visited/All Awards/500": {
+          "beforeMs": 3.211,
+          "afterMs": 1.205
+        },
+        "NY/Visited/All Awards/500": {
+          "beforeMs": 2.22,
+          "afterMs": 0.329
+        },
+        "Origin/All/All Awards/500": {
+          "beforeMs": 1.648,
+          "afterMs": 0.115
+        },
+        "Origin/Not Visited/All Awards/500": {
+          "beforeMs": 1.625,
+          "afterMs": 0.1
+        },
+        "Origin/Visited/All Awards/500": {
+          "beforeMs": 1.731,
+          "afterMs": 0.131
+        },
+        "Paris/All/All Awards/500": {
+          "beforeMs": 3.46,
+          "afterMs": 1.607
+        },
+        "Paris/Not Visited/All Awards/500": {
+          "beforeMs": 3.34,
+          "afterMs": 1.406
+        },
+        "Paris/Visited/All Awards/500": {
+          "beforeMs": 2.175,
+          "afterMs": 0.368
+        },
+        "Pole/All/All Awards/500": {
+          "beforeMs": 1.571,
+          "afterMs": 0.134
+        },
+        "Pole/Not Visited/All Awards/500": {
+          "beforeMs": 1.625,
+          "afterMs": 0.097
+        },
+        "Pole/Visited/All Awards/500": {
+          "beforeMs": 1.701,
+          "afterMs": 0.398
+        },
+        "World/All/All Awards/500": {
+          "beforeMs": 40.186,
+          "afterMs": 10.789
+        },
+        "World/Not Visited/All Awards/500": {
+          "beforeMs": 40.118,
+          "afterMs": 13.31
+        },
+        "World/Visited/All Awards/500": {
+          "beforeMs": 26.856,
+          "afterMs": 0.98
+        }
+      }
+    },
+    "mapParityComparisons": 2940,
+    "statsMs": {
+      "warmReads": 35,
+      "allTime": {
+        "before": 57.74,
+        "after": 14.28
+      },
+      "2024": {
+        "before": 22.83,
+        "after": 6.6
+      }
+    },
+    "reviewMs": {
+      "warmReads": 55,
+      "first64Cards": {
+        "before": 17.01,
+        "after": 13.48
+      }
+    }
+  }
+}

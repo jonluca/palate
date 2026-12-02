@@ -1,0 +1,504 @@
+{
+  "simulator": "iPhone 17 Pro, arm64, iOS 26.5 (23F77)",
+  "buildConfiguration": "Release",
+  "notes": "Frame and screen timings are in seconds. All screen intervals bracket the first of two matching captures from the simulator launch command. Primary and PhotoKit runs use the same visits and row count.",
+  "expo": {
+    "version": "1.4.3 (1)",
+    "sha256": "2ea06202b98a6d5015b7401e50c261aab6a7a4d1bf064ad64488af0a3d731ee8",
+    "journal": {
+      "medians": {
+        "marigold kitchen": [
+          1.126,
+          1.1767
+        ],
+        "restaurant visits": [
+          0.935,
+          0.9873
+        ]
+      },
+      "trials": [
+        {
+          "restaurant visits": [
+            0.9854,
+            1.0328
+          ],
+          "marigold kitchen": [
+            1.126,
+            1.1767
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.935,
+            0.9873
+          ],
+          "marigold kitchen": [
+            1.084,
+            1.1345
+          ]
+        },
+        {
+          "restaurant visits": [
+            1.003,
+            1.0534
+          ],
+          "marigold kitchen": [
+            1.1452,
+            1.1904
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.9234,
+            0.9768
+          ],
+          "marigold kitchen": [
+            1.1695,
+            1.2173
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.9162,
+            0.9638
+          ],
+          "marigold kitchen": [
+            1.1004,
+            1.1456
+          ]
+        }
+      ],
+      "verifiedJournal": {
+        "status": {
+          "confirmed": 1200,
+          "pending": 305
+        },
+        "photos": 3006,
+        "binary": "2ea06202b98a6d5015b7401e50c261aab6a7a4d1bf064ad64488af0a3d731ee8",
+        "version": "1.4.3",
+        "build": "1",
+        "matchedPreferenceKeys": [
+          "fastAnimations",
+          "hasCompletedInitialScan",
+          "hasCompletedOnboarding",
+          "hasSeenAddPhotosAlert",
+          "hideUndoBar",
+          "reviewCalendarMatchesFilter",
+          "reviewFiltersCollapsed",
+          "reviewFoodFilter",
+          "reviewRestaurantMatchesFilter",
+          "reviewStarFilter",
+          "selectedCalendarIds",
+          "visitsFilter"
+        ]
+      },
+      "firstFrame": {
+        "mean": 0.612,
+        "trials": [
+          0.606079,
+          0.619277,
+          0.60834,
+          0.606973,
+          0.613514,
+          0.619578
+        ]
+      },
+      "memory": {
+        "medianPhysicalBytes": 118426000,
+        "samples": [
+          118245776,
+          118426000,
+          118426000
+        ]
+      }
+    },
+    "realPhotoKitAssets": {
+      "medians": {
+        "first colored thumbnail": [
+          1.1348,
+          1.1864
+        ],
+        "marigold kitchen": [
+          1.1267,
+          1.1772
+        ],
+        "restaurant visits": [
+          0.945,
+          0.9943
+        ]
+      },
+      "trials": [
+        {
+          "restaurant visits": [
+            0.9433,
+            0.9905
+          ],
+          "marigold kitchen": [
+            1.166,
+            1.2145
+          ],
+          "first colored thumbnail": [
+            1.2145,
+            1.2723
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.945,
+            0.9915
+          ],
+          "marigold kitchen": [
+            1.1267,
+            1.1772
+          ],
+          "first colored thumbnail": [
+            1.1267,
+            1.1772
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.9445,
+            0.9943
+          ],
+          "marigold kitchen": [
+            1.0805,
+            1.1256
+          ],
+          "first colored thumbnail": [
+            1.1256,
+            1.1748
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.9509,
+            0.9991
+          ],
+          "marigold kitchen": [
+            1.1348,
+            1.1864
+          ],
+          "first colored thumbnail": [
+            1.1348,
+            1.1864
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.9563,
+            1.0042
+          ],
+          "marigold kitchen": [
+            1.0944,
+            1.1389
+          ],
+          "first colored thumbnail": [
+            1.1389,
+            1.1881
+          ]
+        }
+      ],
+      "verifiedJournal": {
+        "status": {
+          "confirmed": 1200,
+          "pending": 305
+        },
+        "photos": 3006,
+        "binary": "2ea06202b98a6d5015b7401e50c261aab6a7a4d1bf064ad64488af0a3d731ee8",
+        "version": "1.4.3",
+        "build": "1",
+        "simulatorPhotosAuthorization": "allowed",
+        "matchedPreferenceKeys": [
+          "fastAnimations",
+          "hasCompletedInitialScan",
+          "hasCompletedOnboarding",
+          "hasSeenAddPhotosAlert",
+          "hideUndoBar",
+          "reviewCalendarMatchesFilter",
+          "reviewFiltersCollapsed",
+          "reviewFoodFilter",
+          "reviewRestaurantMatchesFilter",
+          "reviewStarFilter",
+          "selectedCalendarIds",
+          "visitsFilter"
+        ]
+      }
+    }
+  },
+  "native": {
+    "version": "1.5.0 (1)",
+    "sha256": "187efc77ec5642a518df135ce2e7e88ac890ae9146b25d92a2a11514ce239599",
+    "journal": {
+      "medians": {
+        "marigold kitchen": [
+          0.8616,
+          0.9085
+        ],
+        "restaurant visits": [
+          0.8616,
+          0.9085
+        ]
+      },
+      "trials": [
+        {
+          "marigold kitchen": [
+            0.8635,
+            0.9191
+          ],
+          "restaurant visits": [
+            0.8635,
+            0.9191
+          ]
+        },
+        {
+          "marigold kitchen": [
+            0.8674,
+            0.9139
+          ],
+          "restaurant visits": [
+            0.8674,
+            0.9139
+          ]
+        },
+        {
+          "marigold kitchen": [
+            0.8616,
+            0.9085
+          ],
+          "restaurant visits": [
+            0.8616,
+            0.9085
+          ]
+        },
+        {
+          "marigold kitchen": [
+            0.8456,
+            0.8936
+          ],
+          "restaurant visits": [
+            0.8456,
+            0.8936
+          ]
+        },
+        {
+          "marigold kitchen": [
+            0.8095,
+            0.8563
+          ],
+          "restaurant visits": [
+            0.8095,
+            0.8563
+          ]
+        }
+      ],
+      "verifiedJournal": {
+        "status": {
+          "confirmed": 1200,
+          "pending": 305
+        },
+        "photos": 3006,
+        "binary": "187efc77ec5642a518df135ce2e7e88ac890ae9146b25d92a2a11514ce239599",
+        "version": "1.5.0",
+        "build": "1",
+        "matchedPreferenceKeys": [
+          "fastAnimations",
+          "hasCompletedInitialScan",
+          "hasCompletedOnboarding",
+          "hasSeenAddPhotosAlert",
+          "hideUndoBar",
+          "reviewCalendarMatchesFilter",
+          "reviewFiltersCollapsed",
+          "reviewFoodFilter",
+          "reviewRestaurantMatchesFilter",
+          "reviewStarFilter",
+          "selectedCalendarIds",
+          "visitsFilter"
+        ]
+      },
+      "firstFrame": {
+        "mean": 0.535,
+        "trials": [
+          0.540144,
+          0.53866,
+          0.532732,
+          0.53629,
+          0.527372,
+          0.535255
+        ]
+      },
+      "memory": {
+        "medianPhysicalBytes": 41126072,
+        "samples": [
+          41191608,
+          41126072,
+          41126072
+        ]
+      }
+    },
+    "realPhotoKitAssets": {
+      "medians": {
+        "first colored thumbnail": [
+          0.8637,
+          0.9231
+        ],
+        "marigold kitchen": [
+          0.8201,
+          0.8678
+        ],
+        "restaurant visits": [
+          0.8201,
+          0.8678
+        ]
+      },
+      "trials": [
+        {
+          "restaurant visits": [
+            0.8503,
+            0.926
+          ],
+          "marigold kitchen": [
+            0.8503,
+            0.926
+          ],
+          "first colored thumbnail": [
+            0.8503,
+            0.926
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.8163,
+            0.8637
+          ],
+          "marigold kitchen": [
+            0.8163,
+            0.8637
+          ],
+          "first colored thumbnail": [
+            0.8637,
+            0.9201
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.8678,
+            0.93
+          ],
+          "marigold kitchen": [
+            0.8678,
+            0.93
+          ],
+          "first colored thumbnail": [
+            0.8678,
+            0.93
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.7997,
+            0.8464
+          ],
+          "marigold kitchen": [
+            0.7997,
+            0.8464
+          ],
+          "first colored thumbnail": [
+            0.8464,
+            0.9003
+          ]
+        },
+        {
+          "restaurant visits": [
+            0.8201,
+            0.8678
+          ],
+          "marigold kitchen": [
+            0.8201,
+            0.8678
+          ],
+          "first colored thumbnail": [
+            0.8678,
+            0.9231
+          ]
+        }
+      ],
+      "verifiedJournal": {
+        "status": {
+          "confirmed": 1200,
+          "pending": 305
+        },
+        "photos": 3006,
+        "binary": "187efc77ec5642a518df135ce2e7e88ac890ae9146b25d92a2a11514ce239599",
+        "version": "1.5.0",
+        "build": "1",
+        "simulatorPhotosAuthorization": "allowed",
+        "matchedPreferenceKeys": [
+          "fastAnimations",
+          "hasCompletedInitialScan",
+          "hasCompletedOnboarding",
+          "hasSeenAddPhotosAlert",
+          "hideUndoBar",
+          "reviewCalendarMatchesFilter",
+          "reviewFiltersCollapsed",
+          "reviewFoodFilter",
+          "reviewRestaurantMatchesFilter",
+          "reviewStarFilter",
+          "selectedCalendarIds",
+          "visitsFilter"
+        ]
+      }
+    }
+  },
+  "inPlaceUpgrade": {
+    "medians": {
+      "marigold kitchen": [
+        0.9025,
+        0.952
+      ],
+      "restaurant visits": [
+        0.9025,
+        0.952
+      ]
+    },
+    "trials": [
+      {
+        "restaurant visits": [
+          0.9025,
+          0.952
+        ],
+        "marigold kitchen": [
+          0.9025,
+          0.952
+        ]
+      }
+    ],
+    "before": {
+      "oldOnboarded": true,
+      "oldScanned": true,
+      "nativeOnboarded": null,
+      "nativeScanned": null,
+      "nativePreferenceMarker": null,
+      "nativeSchema": null,
+      "visits": 1505
+    },
+    "prelaunch": {
+      "oldOnboarded": true,
+      "oldScanned": true,
+      "nativeOnboarded": null,
+      "nativeScanned": null,
+      "nativePreferenceMarker": null,
+      "nativeSchema": null,
+      "visits": 1505
+    },
+    "after": {
+      "oldOnboarded": true,
+      "oldScanned": true,
+      "nativeOnboarded": true,
+      "nativeScanned": true,
+      "nativePreferenceMarker": true,
+      "nativeSchema": "3",
+      "visits": 1505
+    }
+  }
+}

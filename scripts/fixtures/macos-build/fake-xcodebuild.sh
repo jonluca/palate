@@ -71,7 +71,3 @@ print -r -- '<?xml version="1.0" encoding="UTF-8"?>
   <string>Fixture Calendar access</string>
 </dict>
 </plist>' > "$app_path/Info.plist"
-
-if [[ "$configuration" == "Release" && ! -e "$app_path/main.jsbundle" ]]; then
-  print -r -- "fresh-$configuration" > "$app_path/main.jsbundle"
-fi

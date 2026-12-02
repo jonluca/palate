@@ -1,0 +1,209 @@
+import Foundation
+
+struct JournalReviewManifest: Sendable {
+  // Entries are sorted, filtered and retained for the whole queue. Share the details of
+  // repeated matches instead of embedding the full restaurant struct in every entry.
+  final class MatchedRestaurant: Sendable {
+    let place: JournalPlace
+    init(_ row: SQLRow) { place = JournalPlace(row) }
+  }
+  struct Entry: Identifiable, Sendable {
+    let id: String
+    let time: Date
+    let food: Bool
+    let primary: Bool
+    let photoCount: Int
+    let calendar: Bool
+    let suggestionCount: Int
+    let fuzzy: Bool
+    let matchedRestaurant: MatchedRestaurant?
+    var exact: JournalPlace? { matchedRestaurant?.place }
+    var priority: Int { (suggestionCount > 0 || primary ? 0 : 2) + (food ? 0 : 1) }
+  }
+  let entries: [Entry]
+  var exact: [Entry] { entries.filter { $0.matchedRestaurant != nil } }
+
+  func matching(food: Bool, restaurant: Bool) -> [Entry] {
+    guard food || restaurant else { return entries }
+    return entries.filter {
+      $0.matchedRestaurant != nil || ((!food || $0.food) && (!restaurant || $0.suggestionCount > 0))
+    }
+  }
+
+  func removing(_ ids: Set<String>) -> Self {
+    Self(entries: entries.filter { !ids.contains($0.id) })
+  }
+
+  static func load(_ db: SQLiteConnection) throws -> Self {
+    let sql = """
+      SELECT v.id,v.startTime,v.photoCount,v.foodProbable,v.suggestedRestaurantId IS NOT NULL hasPrimary,
+           coalesce(v.calendarEventTitle,'')<>'' hasCalendar,
+           EXISTS(SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id) hasSuggestions FROM visits v
+      WHERE status='pending' ORDER BY v.startTime DESC,v.id
+      """
+    struct Match {
+      var exact: MatchedRestaurant?
+      var fuzzy = false
+    }
+    struct Pair: Hashable { let title, name: String }
+    var calendarMatches = [String: Match]()
+    var places = [String: MatchedRestaurant]()
+    var matchesForPair = [Pair: (exact: Bool, fuzzy: Bool)]()
+    var suggestionRows = 0
+    try db.forEach(
+      """
+      SELECT v.id visitId,v.calendarEventTitle title,m.id,m.name,m.latitude,m.longitude
+      FROM visits v JOIN visit_suggested_restaurants s ON s.visitId=v.id JOIN michelin_restaurants m ON m.id=s.restaurantId
+      WHERE v.status='pending' AND v.calendarEventTitle IS NOT NULL AND v.calendarEventTitle<>'' ORDER BY v.id,s.distance,m.id
+      """
+    ) { row in
+      if suggestionRows.isMultiple(of: 256) { try Task.checkCancellation() }
+      suggestionRows += 1
+      guard let id = row.string("visitId"), let title = row.string("title"),
+        let name = row.string("name")
+      else { return }
+      var match = calendarMatches[id] ?? Match()
+      guard match.exact == nil || !match.fuzzy else { return }
+      let key = Pair(title: title, name: name)
+      let flags: (exact: Bool, fuzzy: Bool)
+      if let cached = matchesForPair[key] {
+        flags = cached
+      } else {
+        let event = PreparedReviewName.event(title)
+        let restaurant = PreparedReviewName.restaurant(name)
+        flags = (
+          CalendarRestaurantNameMatcher.isExactMatch(
+            normalizedCalendar: event.exact, cleanedRestaurant: restaurant.stripped,
+            normalizedRestaurant: restaurant.exact),
+          CalendarRestaurantNameMatcher.isFuzzyMatch(
+            normalizedFirst: event.fuzzy, normalizedSecond: restaurant.fuzzy)
+        )
+        if matchesForPair.count < 4096 { matchesForPair[key] = flags }
+      }
+      if flags.exact, match.exact == nil, let placeID = row.string("id") {
+        let place = places[placeID] ?? MatchedRestaurant(row)
+        places[placeID] = place
+        match.exact = place
+      }
+      if flags.fuzzy { match.fuzzy = true }
+      if match.exact != nil || match.fuzzy { calendarMatches[id] = match }
+    }
+    // SQLite streams visits newest first. Retain that order in each review-priority group.
+    struct Rank: Hashable, Comparable {
+      let match: Int, fuzzy: Int, priority: Int
+      static func < (a: Self, b: Self) -> Bool {
+        (a.match, a.fuzzy, a.priority) < (b.match, b.fuzzy, b.priority)
+      }
+    }
+    var groups = [Rank: [Entry]]()
+    var groupsNeedingSort = Set<Rank>()
+    var total = 0
+    try db.forEach(sql) { row in
+      if total.isMultiple(of: 256) { try Task.checkCancellation() }
+      let id = row.string("id") ?? ""
+      let match = calendarMatches[id]
+      total += 1
+      let entry = Entry(
+        id: id, time: Date(timeIntervalSince1970: (row.double("startTime") ?? 0) / 1000),
+        food: row.int("foodProbable") == 1,
+        primary: row.int("hasPrimary") == 1,
+        photoCount: row.int("photoCount") ?? 0,
+        calendar: row.int("hasCalendar") == 1,
+        suggestionCount: row.int("hasSuggestions") ?? 0, fuzzy: match?.fuzzy ?? false,
+        matchedRestaurant: match?.exact)
+      let rank = Rank(
+        match: entry.matchedRestaurant != nil ? 0 : entry.calendar ? 1 : 2,
+        fuzzy: entry.fuzzy ? 0 : 1, priority: entry.priority)
+      // SQLite compares tied IDs bytewise. Swift also recognizes equivalent Unicode spellings.
+      if let previous = groups[rank]?.last,
+        entry.time > previous.time || (entry.time == previous.time && entry.id < previous.id)
+      {
+        groupsNeedingSort.insert(rank)
+      }
+      groups[rank, default: []].append(entry)
+    }
+    var entries = [Entry]()
+    entries.reserveCapacity(total)
+    for rank in groups.keys.sorted() {
+      guard var group = groups.removeValue(forKey: rank) else { continue }
+      if groupsNeedingSort.contains(rank) {
+        group.sort { a, b in a.time == b.time ? a.id < b.id : a.time > b.time }
+      }
+      entries.append(contentsOf: group)
+    }
+    return Self(entries: entries)
+  }
+
+  static func hydrate(_ db: SQLiteConnection, ids: [String]) throws -> [JournalVisit] {
+    guard !ids.isEmpty else { return [] }
+    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+    return try db.rows(
+      "\(JournalRead.visitSelect) FROM json_each(?) page CROSS JOIN visits v ON v.id=page.value \(JournalRead.visitJoins) WHERE v.status='pending' ORDER BY CAST(page.key AS INTEGER)",
+      [.text(json)]
+    ).map(JournalVisit.init)
+  }
+
+  static func suggestions(_ db: SQLiteConnection, ids: [String]) throws -> [String: [JournalPlace]]
+  {
+    guard !ids.isEmpty else { return [:] }
+    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+    var result = [String: [JournalPlace]]()
+    try db.forEach(
+      """
+      SELECT s.visitId,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
+      JOIN michelin_restaurants m ON m.id=s.restaurantId ORDER BY page.key,s.distance,m.id
+      """, [.text(json)]
+    ) { row in
+      if let id = row.string("visitId") { result[id, default: []].append(JournalPlace(row)) }
+    }
+    return result
+  }
+
+  static func approve(_ db: SQLiteConnection, records: [Entry]) throws {
+    for record in records {
+      if let place = record.exact {
+        try JournalWrite.confirm(db, visitID: record.id, date: record.time, place: place)
+      }
+    }
+  }
+}
+
+// Only cache immutable, input-derived normalizations. A renamed restaurant or edited event
+// gets a different key, while new generations can reuse the expensive affix/Unicode work.
+private final class PreparedReviewName: Sendable {
+  let stripped, exact, fuzzy: String
+  private init(_ value: String) {
+    stripped = CalendarTitleCleaner.stripComparisonAffixes(value)
+    fuzzy = CalendarNameNormalizer.normalize(value)
+    exact = value == stripped ? fuzzy : CalendarNameNormalizer.normalize(stripped)
+  }
+
+  private final class Cache: @unchecked Sendable {
+    // NSCache synchronizes access and can discard these entries under memory pressure.
+    let events = NSCache<NSString, PreparedReviewName>()
+    let restaurants = NSCache<NSString, PreparedReviewName>()
+    init() {
+      events.countLimit = 1024
+      restaurants.countLimit = 2048
+      events.totalCostLimit = 512 * 1024
+      restaurants.totalCostLimit = 512 * 1024
+    }
+  }
+  private static let cache = Cache()
+
+  static func restaurant(_ name: String) -> PreparedReviewName {
+    let key = name as NSString
+    if let value = cache.restaurants.object(forKey: key) { return value }
+    let value = PreparedReviewName(name)
+    cache.restaurants.setObject(value, forKey: key, cost: name.utf8.count + value.cost)
+    return value
+  }
+  static func event(_ title: String) -> PreparedReviewName {
+    let key = title as NSString
+    if let value = cache.events.object(forKey: key) { return value }
+    let value = restaurant(CalendarTitleCleaner.cleanEventTitle(title))
+    cache.events.setObject(value, forKey: key, cost: title.utf8.count + value.cost)
+    return value
+  }
+  private var cost: Int { stripped.utf8.count + exact.utf8.count + fuzzy.utf8.count }
+}

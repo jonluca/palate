@@ -1,0 +1,50 @@
+import Foundation
+
+/// The same offline CC0 tz-lookup 6.1.25 quadtree used by the existing journal.
+enum JournalTimeZone {
+  private static let index: (nodes: Data, zones: [String])? = {
+    guard let url = Bundle.main.url(forResource: "DiningTimeZones", withExtension: "tzmap"),
+      let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+      let split = data.firstIndex(of: 10)
+    else { return nil }
+    let zones = String(decoding: data[data.startIndex..<split], as: UTF8.self).split(separator: "|")
+      .map(String.init)
+    return (Data(data[(split + 1)...]), zones)
+  }()
+
+  static func find(latitude: Double, longitude: Double) -> TimeZone? {
+    guard (-90...90).contains(latitude), (-180...180).contains(longitude), let index else {
+      return nil
+    }
+    if latitude == 90 { return TimeZone(secondsFromGMT: 0) }
+    var x = (180 + longitude) * 48 / 360.0.nextUp
+    var y = (90 - latitude) * 24 / 180.0.nextUp
+    var offset = Int(y) * 96 + Int(x) * 2
+    var parent = -1
+    while offset >= 0 && offset + 1 < index.nodes.count {
+      let child = Int(index.nodes[offset]) * 56 + Int(index.nodes[offset + 1]) - 1995
+      let zone = child + index.zones.count - 3136
+      if zone >= 0 {
+        return zone < index.zones.count ? TimeZone(identifier: index.zones[zone]) : nil
+      }
+      parent += child + 1
+      x = (x - x.rounded(.down)) * 2
+      y = (y - y.rounded(.down)) * 2
+      offset = 2304 + parent * 8 + Int(y) * 4 + Int(x) * 2
+    }
+    return nil
+  }
+
+  static func date(_ visit: JournalVisit, long: Bool = false, range: Bool = false) -> String {
+    var day = Date.FormatStyle(
+      date: long ? .complete : .abbreviated, time: visit.allDay ? .omitted : .shortened)
+    var hour = Date.FormatStyle(date: .omitted, time: .shortened)
+    if let zone = visit.timeZone {
+      day.timeZone = zone
+      hour.timeZone = zone
+    }
+    let label = visit.start.formatted(day)
+    return range && !visit.allDay && visit.end != visit.start
+      ? "\(label) – \(visit.end.formatted(hour))" : label
+  }
+}

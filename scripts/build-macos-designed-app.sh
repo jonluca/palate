@@ -5,8 +5,6 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
-export PATH="$HOMEBREW_PREFIX/opt/ruby/bin:$HOMEBREW_PREFIX/bin:$PATH"
 
 if [[ ! -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ]]; then
   print -u2 "Xcode developer directory was not found at $DEVELOPER_DIR"
@@ -15,7 +13,7 @@ fi
 
 CONFIGURATION="${PALATE_XCODE_CONFIGURATION:-Debug}"
 CODE_SIGNING_ALLOWED="${PALATE_CODE_SIGNING_ALLOWED:-NO}"
-IPHONEOS_DEPLOYMENT_TARGET="${PALATE_IPHONEOS_DEPLOYMENT_TARGET:-16.4}"
+IPHONEOS_DEPLOYMENT_TARGET="${PALATE_IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # The checked-in iOS target is iPhone-only. Override that setting only for this
 # macOS validation artifact so Xcode emits an app that macOS can run as
 # Designed for iPad, without changing the production Xcode project.
@@ -37,19 +35,9 @@ elif [[ "$CODE_SIGNING_ALLOWED" != "YES" ]]; then
   exit 1
 fi
 
-# Xcode can otherwise reuse an older React Native bundle from DerivedData even
-# while recompiling the native executable. Release validation must exercise the
-# current JavaScript, so remove only the generated bundle artifacts and require
-# the bundle phase to recreate them.
-if [[ "$CONFIGURATION" == "Release" ]]; then
-  /bin/rm -f \
-    "$CONFIGURATION_PRODUCTS_PATH/main.jsbundle" \
-    "$CONFIGURATION_PRODUCTS_PATH/Palate.app/main.jsbundle"
-fi
-
 cd "$ROOT_DIR"
 "$DEVELOPER_DIR/usr/bin/xcodebuild" \
-  -workspace ios/Palate.xcworkspace \
+  -project native/ios/Palate.xcodeproj \
   -scheme Palate \
   -configuration "$CONFIGURATION" \
   -destination "platform=macOS,name=My Mac" \
@@ -68,11 +56,6 @@ if [[ ! -d "$APP_PATH" ]]; then
 fi
 if [[ ! -s "$APP_PATH/Palate" ]]; then
   print -u2 "Built app is missing its executable at $APP_PATH/Palate"
-  exit 1
-fi
-
-if [[ "$CONFIGURATION" == "Release" && ! -s "$APP_PATH/main.jsbundle" ]]; then
-  print -u2 "Release app is missing its generated React Native bundle at $APP_PATH/main.jsbundle"
   exit 1
 fi
 

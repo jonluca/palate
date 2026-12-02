@@ -1,0 +1,75 @@
+name: Palate
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  Firebase:
+    url: https://github.com/firebase/firebase-ios-sdk
+    exactVersion: 13.1.1
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa
+    exactVersion: 9.31.0
+  PalateCores:
+    path: ../..
+settings:
+  base:
+    SWIFT_VERSION: 6.0
+    DEVELOPMENT_TEAM: F35YQQ5672
+    MARKETING_VERSION: 1.5.0
+    CURRENT_PROJECT_VERSION: 91
+targets:
+  Palate:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Storage
+      - Photos
+      - Journal
+      - Calendar
+      - Catalog
+      - Imports
+      - Settings
+      - Resources
+      - ../../GoogleService-Info.plist
+      - ../../assets/guide
+      - ../../assets/michelin-descriptions.sqlite
+      - ../../modules/calendar-matching/ios/Core
+      - ../../modules/calendar-matching/ios/MutationCore
+      - ../../modules/calendar-matching/ios/CalendarEventKitMutationBackend.swift
+      - ../../modules/calendar-matching/ios/CalendarEventKitMutationError.swift
+    dependencies:
+      - package: PalateCores
+        product: BatchAssetInfoCore
+      - package: Firebase
+        product: FirebaseAnalyticsCore
+      - package: Sentry
+        product: Sentry
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jonluca.photo-restaurant-matcher
+        TARGETED_DEVICE_FAMILY: 1
+        INFOPLIST_FILE: Info.plist
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_EMIT_LOC_STRINGS: YES
+    postBuildScripts:
+      - name: Verify bundled guide
+        script: /bin/sh "$SRCROOT/Build/verify-guide.sh"
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/michelin-catalog.json
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/michelin-catalog.sqlite
+          - $(SRCROOT)/Build/verify-guide.sh
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/palate-guide.verified
+schemes:
+  Palate:
+    build:
+      targets:
+        Palate: all
+    run:
+      config: Debug
+    profile:
+      config: Release

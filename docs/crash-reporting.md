@@ -1,17 +1,13 @@
-# Crash and error reporting
+# Crash reporting
 
-Production native builds report unexpected JavaScript errors, render failures, and native crashes to the `palate` project in the `jonluca-apps` organization at https://errors.watchtrader.net/.
+Palate’s production device builds start Sentry Cocoa during app launch. Firebase Analytics starts when the journal opens. Development and simulator builds leave both services disabled.
 
-The Sentry React Native SDK starts before the JavaScript bundle through its Expo native-init plugin. The JavaScript entry point initializes the sanitizer before Expo Router. Development builds leave reporting disabled. A new native build is required; existing installed binaries cannot acquire a native crash reporter through a JavaScript-only update.
+## Archive and symbols
 
-## Build configuration
+Load the production HTTPS DSN into `PALATE_SENTRY_DSN` and the private symbol-upload credential into `SENTRY_AUTH_TOKEN` before running `./native/ios/Build/submit.sh`. The script requires Xcode signing credentials and the standalone `sentry-cli` executable on PATH. It defaults to the `palate` project in the `jonluca-apps` organization at `https://errors.watchtrader.net/`. Set `SENTRY_URL`, `SENTRY_ORG`, or `SENTRY_PROJECT` to override those destinations.
 
-The EAS `production` environment supplies `EXPO_PUBLIC_SENTRY_DSN`, `EXPO_PUBLIC_ERROR_REPORTING_ENVIRONMENT`, `SENTRY_URL`, `SENTRY_ORG`, and `SENTRY_PROJECT`. `SENTRY_AUTH_TOKEN` is an EAS **secret**, used only while uploading private debug files. Production builds use `EAS_BUILD_PROFILE=production`. For an authorized local production archive, load the same variables securely and set that profile explicitly.
+The script writes the DSN to a temporary, owner-readable Xcode configuration, builds the archive, and uploads its dSYMs. The private upload token stays in the build environment. Xcode manages the distribution build number. Confirm symbol processing in the collector after distribution.
 
-The Expo plugin uploads dSYMs and Hermes source maps during native builds; Metro adds debug IDs. Keep `sentry.options.json`, `sentry.properties`, `.sentryclirc`, the upload token, and debug artifacts out of Git and public assets. Do not disable uploads for a distributed production build. GlitchTip 6.2.6's artifact-assembly polling is incompatible with `sentry-cli --wait`/`--wait-for`; ordinary uploads work. Confirm processed artifacts in the GlitchTip release after the build.
+## Data collected
 
-## Privacy
-
-Reporting is error-only: no session replay, screenshots, view hierarchy, performance traces, logs, automatic breadcrumbs, account identity, request payloads, or query parameters. The JavaScript sanitizer allowlists stack frames and release/device/runtime metadata and removes application messages that can contain user data. Native crash payloads bypass JavaScript callbacks, so this project's collector-side scrubbing additionally removes native exception reasons and installation/device identifiers. CrashData is declared in the iOS privacy manifest.
-
-Handled errors may be sent with `captureMobileError(error, "fixed.operation_name")`; never use user input, URLs, filenames, content, or account identifiers as the operation. Expected authorization/validation/cancellation failures are excluded. Verify deliberate crashes in the separate verification project, never the production project.
+Handled failures use a fixed operation name. Sentry sends native crash reports with screenshots, view hierarchies, replay, performance traces, logs, request capture and automatic breadcrumbs disabled. Collector-side scrubbing removes native exception reasons and installation or device identifiers. The iOS privacy manifest describes the crash and interaction data. Keep credentials, personal content and identifiers out of operation names and analytics parameters.

@@ -25,7 +25,7 @@ run_build() {
   shift
   env \
     DEVELOPER_DIR="$FAKE_DEVELOPER_DIRECTORY" \
-    HOMEBREW_PREFIX="$FAKE_HOMEBREW_PREFIX" \
+    PATH="$FAKE_HOMEBREW_PREFIX/bin:$PATH" \
     PALATE_XCODE_CONFIGURATION="$configuration" \
     PALATE_CODE_SIGNING_ALLOWED=NO \
     PALATE_DERIVED_DATA_PATH="$DERIVED_DATA_PATH" \
@@ -47,17 +47,17 @@ debug_app_path="$DERIVED_DATA_PATH/Build/Products/Debug-iphoneos/Palate.app"
 release_app_path="$DERIVED_DATA_PATH/Build/Products/Release-iphoneos/Palate.app"
 mkdir -p "$debug_app_path" "$release_app_path"
 print -r -- "unrelated-debug-product" > "$debug_app_path/unrelated-marker"
-print -r -- "stale-release-bundle" > "$release_app_path/main.jsbundle"
 
 release_output="$(run_build Release)"
 assert_equal "$release_output" "$release_app_path" "Release app selection"
-assert_equal "$(< "$release_app_path/main.jsbundle")" "fresh-Release" "Release bundle recreation"
 assert_equal "$(< "$debug_app_path/unrelated-marker")" "unrelated-debug-product" "Debug product preservation"
 assert_equal "$(/usr/bin/plutil -extract UIDeviceFamily json -o - "$release_app_path/Info.plist")" '[1,2]' "Designed-for-iPad device family"
 
+print -r -- "unrelated-release-product" > "$release_app_path/unrelated-marker"
+
 debug_output="$(run_build Debug)"
 assert_equal "$debug_output" "$debug_app_path" "Debug app selection"
-assert_equal "$(< "$release_app_path/main.jsbundle")" "fresh-Release" "Release product preservation"
+assert_equal "$(< "$release_app_path/unrelated-marker")" "unrelated-release-product" "Release product preservation"
 
 invalid_family_derived_data_path="$TEMPORARY_DIRECTORY/InvalidFamilyDerivedData"
 DERIVED_DATA_PATH="$invalid_family_derived_data_path"
@@ -87,4 +87,4 @@ if [[ "$missing_output" != *"$expected_missing_path"* ]]; then
   exit 1
 fi
 
-print "macOS build helper tests passed: Designed-for-iPad targeting, plist validation, configuration isolation, Release bundle refresh, and missing-product rejection."
+print "macOS build helper tests passed: Designed-for-iPad targeting, plist validation, configuration isolation, and missing-product rejection."
