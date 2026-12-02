@@ -32,6 +32,8 @@ The opening window lets UIKit draw while the database actor prepares the journal
 
 In Instruments, use the `com.jonluca.palate` subsystem and the `Journal` signposts to examine local query and export intervals. The native profilers cover calendar matching, mutations, Vision analysis, thumbnail requests and preheating. [Profiler commands](NativeProfiler/README.md)
 
+The [native performance audit](docs/native-performance-audit.md) covers catalog matching, photo scans, search, export memory, compiler flags, and the cost of keeping the journal in RAM.
+
 ### Initial native release compared with Expo
 
 Both arm64 Release builds ran on the same iPhone 17 Pro simulator with iOS 26.5, 1,505 visits and 3,006 photo records. Six terminated-process launches per app measured the first application frame with XCTest. A separate five-launch series measured from the simulator launch command to the first saved restaurant name in screen captures. The intervals bracket the first matching frame. The detector searches the card region as the photo-update banner changes its height.

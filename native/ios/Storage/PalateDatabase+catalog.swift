@@ -190,15 +190,24 @@ extension PalateDatabase {
     try db.execute(
       "DELETE FROM visit_suggested_restaurants WHERE visitId IN (SELECT v.id FROM visits v WHERE \(eligible))"
     )
+    // Keep the R-tree ahead of the edition lookup: searching the guide first touches every
+    // listing for every visit. Through 84° latitude a 200 m radius spans less than 0.02°
+    // longitude on either side. Near a pole or the date line, retain the full longitude range.
     try db.execute(
       """
-      WITH nearby AS (
+      WITH centers AS (
+        SELECT v.id,v.centerLat,v.centerLon,
+          abs(v.centerLat)<=84 AND abs(v.centerLon)<179.98 AS localBox
+        FROM visits v WHERE \(eligible)
+      ), nearby AS (
         SELECT v.id visitId, m.id restaurantId,
           palate_distance(v.centerLat,v.centerLon,m.latitude,m.longitude) distance
-        FROM visits v CROSS JOIN michelin_restaurant_spatial_index s
-        JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
-        WHERE \(eligible) AND m.datasetVersion=?
+        FROM centers v CROSS JOIN michelin_restaurant_spatial_index s
+        CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
+        WHERE m.datasetVersion=?
           AND s.minimumLatitude <= v.centerLat+0.00181 AND s.maximumLatitude >= v.centerLat-0.00181
+          AND s.maximumLongitude >= CASE WHEN v.localBox THEN v.centerLon-0.02 ELSE -180 END
+          AND s.minimumLongitude <= CASE WHEN v.localBox THEN v.centerLon+0.02 ELSE 180 END
       ), ranked AS (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY visitId ORDER BY distance,restaurantId) AS rank
         FROM nearby WHERE distance <= 200

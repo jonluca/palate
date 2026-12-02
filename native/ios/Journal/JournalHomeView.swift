@@ -114,8 +114,8 @@ struct JournalHomeView: View {
         if failedPage == request || guideUnavailable {
           VStack(alignment: .leading, spacing: 8) {
             Text(
-              guideUnavailable
-                ? "Couldn't search the Michelin Guide." : "Couldn't load your saved restaurants.")
+              failedPage == request
+                ? "Couldn't load your saved restaurants." : "Couldn't search the Michelin Guide.")
             Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(
               .bordered)
           }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -302,6 +302,16 @@ struct JournalHomeView: View {
       && key.count > visited.count
     let offset = append ? visited.count : 0
     let search = key.filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let previousGuide: JournalRead.GuideSearchPage?
+    if !refresh, !guideUnavailable, let loaded,
+      loaded.filter.stars == "All"
+    {
+      previousGuide = .init(
+        revision: loaded.revision, query: loaded.filter.query.trimmingCharacters(in: .whitespacesAndNewlines),
+        unvisited: true, results: guide)
+    } else {
+      previousGuide = nil
+    }
     let (order, award) = (key.filter.sort, key.filter.stars)
     readGeneration += 1
     let generation = readGeneration
@@ -315,7 +325,11 @@ struct JournalHomeView: View {
           db, query: search, sort: order, stars: award, offset: offset, limit: key.count - offset)
         try Task.checkCancellation()
         if !append && award == "All" && !search.isEmpty {
-          do { return (rows, try JournalRead.search(db, search, unvisited: true), false) } catch {
+          do {
+            let matches = try JournalRead.search(
+              db, search, unvisited: true, revision: key.revision, previous: previousGuide)
+            return (rows, matches, false)
+          } catch {
             try Task.checkCancellation()
             return (rows, [], true)
           }
@@ -336,7 +350,6 @@ struct JournalHomeView: View {
     } catch {
       guard !Task.isCancelled, key == request, generation == readGeneration else { return }
       failedPage = key
-      guideUnavailable = false
       ready = true
     }
   }

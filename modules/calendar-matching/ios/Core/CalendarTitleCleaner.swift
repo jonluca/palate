@@ -4,7 +4,7 @@ internal enum CalendarTitleCleaner {
   private static let dashPattern = CalendarMatchingRegularExpression(#"[–—−‐‑‒―-]"#)
   private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
 
-  private static let titlePrefixes = expressions([
+  private static let titlePrefixes = Prefixes([
     #"^resevervation\s+(at|for|@)\s+"#,
     #"^reservation\s+(at|for|@)\s+"#,
     #"^booking\s+appointment\s+(at|for|@)\s+"#,
@@ -112,7 +112,7 @@ internal enum CalendarTitleCleaner {
     ])
   }()
 
-  private static let comparisonPrefixes = expressions([
+  private static let comparisonPrefixes = Prefixes([
     #"^reservation\s+(at|for|@)\s+"#,
     #"^upcoming reservation (at|for|@)\s+"#,
     #"^reservation\s*:\s+"#,
@@ -163,9 +163,7 @@ internal enum CalendarTitleCleaner {
     var previous: String
     repeat {
       previous = result
-      for expression in titlePrefixes {
-        result = expression.replacingMatches(in: result)
-      }
+      result = titlePrefixes.removing(from: result)
       for expression in titleSuffixes {
         result = expression.replacingMatches(in: result)
       }
@@ -180,9 +178,7 @@ internal enum CalendarTitleCleaner {
     var previous: String
     repeat {
       previous = result
-      for expression in comparisonPrefixes {
-        result = expression.replacingMatches(in: result)
-      }
+      result = comparisonPrefixes.removing(from: result)
       for expression in comparisonSuffixes {
         result = expression.replacingMatches(in: result)
       }
@@ -201,6 +197,24 @@ internal enum CalendarTitleCleaner {
   private static func normalizeWhitespace(_ value: String) -> String {
     let trimmed = CalendarJavaScriptWhitespace.trim(value)
     return whitespacePattern.replacingMatches(in: trimmed, with: " ")
+  }
+
+  /// Most guide names have no reservation prefix. Check the same alternatives once before
+  /// applying the ordered replacements, which can peel several prefixes in a single pass.
+  private struct Prefixes {
+    let combined: CalendarMatchingRegularExpression
+    let ordered: [CalendarMatchingRegularExpression]
+
+    init(_ patterns: [String]) {
+      combined = CalendarMatchingRegularExpression(
+        "^(?:" + patterns.joined(separator: "|") + ")", options: [.caseInsensitive])
+      ordered = expressions(patterns)
+    }
+
+    func removing(from value: String) -> String {
+      guard combined.matches(value) else { return value }
+      return ordered.reduce(value) { $1.replacingMatches(in: $0) }
+    }
   }
 
   private static func expressions(_ patterns: [String]) -> [CalendarMatchingRegularExpression] {

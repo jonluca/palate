@@ -8,6 +8,12 @@ public final class PhotoAssetScanSession {
     case none
     case identifiers([String])
     case database(PhotoAssetDatabaseIndex)
+
+    init(databasePath: String, identifiers: [String]? = nil) throws {
+      let index = try PhotoAssetDatabaseIndex(databasePath: databasePath, identifiers: identifiers)
+      // Without exclusions, page directly from the retained PhotoKit result.
+      self = index.metricsByIdentifier.isEmpty ? .none : .database(index)
+    }
   }
 
   private let fetchResult: PHFetchResult<PHAsset>?
@@ -27,17 +33,19 @@ public final class PhotoAssetScanSession {
   }
 
   public convenience init(existingAssetIdentifiers: [String]) throws {
-    try self.init(exclusionSource: .identifiers(existingAssetIdentifiers))
+    try self.init(
+      exclusionSource: existingAssetIdentifiers.isEmpty ? .none : .identifiers(existingAssetIdentifiers)
+    )
   }
 
   public convenience init(databasePath: String) throws {
-    let databaseIndex = try PhotoAssetDatabaseIndex(databasePath: databasePath)
-    try self.init(exclusionSource: .database(databaseIndex))
+    try self.init(exclusionSource: ExclusionSource(databasePath: databasePath))
   }
 
   public convenience init(databasePath: String, assetIdentifiers: [String]) throws {
-    let databaseIndex = try PhotoAssetDatabaseIndex(databasePath: databasePath, identifiers: assetIdentifiers)
-    try self.init(exclusionSource: .database(databaseIndex), assetIdentifiers: assetIdentifiers)
+    try self.init(
+      exclusionSource: ExclusionSource(databasePath: databasePath, identifiers: assetIdentifiers),
+      assetIdentifiers: assetIdentifiers)
   }
 
   private init(exclusionSource: ExclusionSource, assetIdentifiers: [String]? = nil) throws {

@@ -181,10 +181,27 @@ actor PhotoFoodAnalyzer {
 
   private static func samplePlan(_ database: PalateDatabase) async throws -> [Candidate] {
     try await database.read { db in
-      try db.rows(
+      // A small rescan needs counts for only the affected visits. Limit the index probe so a
+      // first scan of a large library keeps the sequential GROUP BY plan.
+      let pending = """
+        FROM photos INDEXED BY idx_photos_pending_vision
+        WHERE foodDetected IS NULL AND foodDetectionFailureCount<3
+        """
+      let sparseLimit = 1_024
+      let pendingSample =
+        try db.rows(
+          "SELECT COUNT(*) n FROM (SELECT 1 " + pending + " LIMIT ?)",
+          [.integer(Int64(sparseLimit + 1))]
+        ).first?.int("n") ?? 0
+      guard pendingSample > 0 else { return [] }
+      let visitFilter =
+        pendingSample <= sparseLimit
+        ? "visitId IN (SELECT visitId " + pending + ")" : "visitId IS NOT NULL"
+      var plan: [Candidate] = []
+      try db.forEach(
         """
         WITH counts AS MATERIALIZED (
-          SELECT visitId,COUNT(*) total FROM photos WHERE visitId IS NOT NULL GROUP BY visitId
+          SELECT visitId,COUNT(*) total FROM photos WHERE \(visitFilter) GROUP BY visitId
         ), ranked AS (
           SELECT p.id,p.visitId,counts.total,v.startTime,
                  ROW_NUMBER() OVER(PARTITION BY p.visitId ORDER BY p.creationTime,p.id) rank
@@ -193,11 +210,12 @@ actor PhotoFoodAnalyzer {
         SELECT id,visitId,MIN(rank,4) wave FROM ranked WHERE rank<=MAX(1,CAST(total*0.2 AS INTEGER))
         ORDER BY wave,startTime DESC,visitId,rank
         """
-      ).compactMap { row in
-        row.string("id").map {
-          Candidate(id: $0, visit: row.string("visitId"), wave: row.int("wave") ?? 0)
+      ) { row in
+        if let id = row.string("id") {
+          plan.append(Candidate(id: id, visit: row.string("visitId"), wave: row.int("wave") ?? 0))
         }
       }
+      return plan
     }
   }
 

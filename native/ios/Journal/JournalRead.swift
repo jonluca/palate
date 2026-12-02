@@ -113,19 +113,45 @@ enum JournalRead {
     ).map(JournalPlace.init)
   }
 
-  static func search(_ db: SQLiteConnection, _ query: String, unvisited: Bool) throws
-    -> [JournalPlace]
-  {
+  struct GuideSearchPage: Sendable {
+    let revision: Int
+    let query: String
+    let unvisited: Bool
+    let results: [JournalPlace]
+  }
+
+  static func search(
+    _ db: SQLiteConnection, _ query: String, unvisited: Bool,
+    revision: Int? = nil, previous: GuideSearchPage? = nil
+  ) throws -> [JournalPlace] {
     guard !query.isEmpty else { return [] }
+    var source = "michelin_restaurants m"
+    var parameters: [SQLValue] = [.text(query)]
+    if let previous, previous.revision == revision, previous.unvisited == unvisited,
+      !previous.query.isEmpty
+    {
+      // A longer printable-ASCII literal can only narrow an exhaustive result. Unicode
+      // composition can change the last character, so those queries use the full catalog.
+      let repeats = query.utf8.elementsEqual(previous.query.utf8)
+      let extendsASCII =
+        query.utf8.starts(with: previous.query.utf8)
+        && query.utf8.allSatisfy { (32...126).contains($0) }
+      if previous.results.count < 50 && (repeats || extendsASCII) {
+        guard !previous.results.isEmpty else { return [] }
+        source = "json_each(?2) prior CROSS JOIN michelin_restaurants m ON m.id=prior.value"
+        let ids = try JSONEncoder().encode(previous.results.map(\.id))
+        parameters.append(.text(String(decoding: ids, as: UTF8.self)))
+      }
+    }
     let condition =
       unvisited
       ? "AND NOT EXISTS(SELECT 1 FROM visits v WHERE v.restaurantId=m.id AND v.status='confirmed')"
       : ""
     return try db.rows(
       """
-      SELECT m.* FROM michelin_restaurants m WHERE \(active) AND \(contains("m.name",query:query)) \(condition)
+      SELECT m.* FROM \(source) WHERE \(active) AND \(contains("m.name",query:query)) \(condition)
       ORDER BY m.name COLLATE palate_locale,m.id COLLATE palate_locale LIMIT 50
-      """, [.text(query)]
+      """, parameters
     ).map(JournalPlace.init)
   }
 
@@ -133,14 +159,39 @@ enum JournalRead {
     -> [JournalPlace]
   {
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+    // The confirmed-visit join wins on sparse histories. Above roughly one visit per
+    // three saved places, filtering names first avoids repeated lookups and sorts.
+    let scanSaved =
+      try db.rows(
+        """
+        SELECT EXISTS(SELECT 1 FROM visits WHERE status='confirmed' LIMIT 1
+          OFFSET ((SELECT count(*) FROM restaurants) / 3)) AS smaller
+        """
+      ).first?.int("smaller") == 1
+    let arguments: [SQLValue] = [.text(name), .integer(Int64(offset))]
+    if !scanSaved {
+      return try db.rows(
+        """
+        SELECT \(placeColumns),count(v.id) visitCount,max(v.startTime) lastVisit
+        FROM restaurants r JOIN visits v ON v.restaurantId=r.id AND v.status='confirmed'
+        LEFT JOIN michelin_restaurants m ON m.id=r.id
+        WHERE \(contains("r.name", query: name)) GROUP BY r.id
+        ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?2
+        """, arguments
+      ).map(JournalPlace.init)
+    }
+    let confirmed = "FROM visits v WHERE v.restaurantId=r.id AND v.status='confirmed'"
     return try db.rows(
       """
-      SELECT \(placeColumns), count(v.id) visitCount, max(v.startTime) lastVisit
-      FROM restaurants r JOIN visits v ON v.restaurantId=r.id AND v.status='confirmed'
-      LEFT JOIN michelin_restaurants m ON m.id=r.id
-      WHERE \(contains("r.name", query: name)) GROUP BY r.id
-      ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?
-      """, [.text(name), .integer(Int64(offset))]
+      WITH page AS MATERIALIZED (
+        SELECT r.id,(SELECT v.startTime \(confirmed) ORDER BY v.startTime DESC LIMIT 1) lastVisit
+        FROM restaurants r WHERE \(contains("r.name", query: name)) AND EXISTS(SELECT 1 \(confirmed))
+        ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?2
+      )
+      SELECT \(placeColumns),(SELECT count(v.id) \(confirmed)) visitCount,page.lastVisit
+      FROM page CROSS JOIN restaurants r ON r.id=page.id LEFT JOIN michelin_restaurants m ON m.id=r.id
+      ORDER BY page.lastVisit DESC,page.id
+      """, arguments
     ).map(JournalPlace.init)
   }
 

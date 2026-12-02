@@ -19,17 +19,16 @@ internal struct CalendarMatchingRegularExpression: @unchecked Sendable {
   }
 
   internal func replacingMatches(in value: String, with replacement: String = "") -> String {
-    expression.stringByReplacingMatches(
-      in: value,
-      range: NSRange(value.startIndex..<value.endIndex, in: value),
-      withTemplate: replacement
-    )
+    let range = NSRange(location: 0, length: value.utf16.count)
+    // Foundation builds a replacement string even when none of the text matched.
+    guard expression.rangeOfFirstMatch(in: value, range: range).location != NSNotFound else {
+      return value
+    }
+    return expression.stringByReplacingMatches(in: value, range: range, withTemplate: replacement)
   }
 
   internal func matches(_ value: String) -> Bool {
-    expression.firstMatch(
-      in: value,
-      range: NSRange(value.startIndex..<value.endIndex, in: value)
-    ) != nil
+    let range = NSRange(location: 0, length: value.utf16.count)
+    return expression.rangeOfFirstMatch(in: value, range: range).location != NSNotFound
   }
 }
