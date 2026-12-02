@@ -27,6 +27,7 @@
 		181A4C0D31618DB2BE06CA8B /* CalendarRestaurantNameMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEFAAF15F9C9C0BCC522F510 /* CalendarRestaurantNameMatcher.swift */; };
 		1C3939197DF2D93C06C06E47 /* PalateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2BFE5DF8031D52FB70B2D73 /* PalateStore.swift */; };
 		1F96E82D507BE6173E849842 /* JournalVisitPhotos.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE52BFED7B35DAF79D738F22 /* JournalVisitPhotos.swift */; };
+		1FE3FFDA042C427F3DFE08BF /* ReservationGuideReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11915A096D0DA67F4567261F /* ReservationGuideReader.swift */; };
 		20E4DDC58D893ABFA9912BF0 /* JournalReviewManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B1BB41AD601CD5D1F6D195 /* JournalReviewManifest.swift */; };
 		21BC80059CB14909A29860D7 /* PhotoPreheatWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5393D365C36D90126FEA317C /* PhotoPreheatWindow.swift */; };
 		2C5EC7A7217CD1272AE39508 /* PalateDatabase+export.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A6F6182A72DAB9DA7C7D50C /* PalateDatabase+export.swift */; };
@@ -172,6 +173,7 @@
 		0A9CAC06F5E2D1C26991F216 /* CalendarMatchingRuntimeConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarMatchingRuntimeConfiguration.swift; sourceTree = "<group>"; };
 		0D55E9BBE672D89619D69565 /* PhotoGalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoGalleryView.swift; sourceTree = "<group>"; };
 		0F7A2C5566CAB8E9BC246027 /* SQLiteConnection+distance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SQLiteConnection+distance.swift"; sourceTree = "<group>"; };
+		11915A096D0DA67F4567261F /* ReservationGuideReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReservationGuideReader.swift; sourceTree = "<group>"; };
 		17366538A71C5E1560BDD472 /* RestaurantGuideCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestaurantGuideCards.swift; sourceTree = "<group>"; };
 		18F38AB10BB56C14ADA0C979 /* CalendarVisitEventQueryWindowPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarVisitEventQueryWindowPlanner.swift; sourceTree = "<group>"; };
 		1C20A1CAE4056B6A67228B01 /* CalendarTitleCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarTitleCleaner.swift; sourceTree = "<group>"; };
@@ -569,6 +571,7 @@
 				AC7689BB08D0AE84DC54D80F /* ProviderReviewView.swift */,
 				30ABF15CBD9BCBFCF3757895 /* ReservationBrowser.swift */,
 				461051A731019CCE76319EFA /* ReservationFields.swift */,
+				11915A096D0DA67F4567261F /* ReservationGuideReader.swift */,
 				63D0B3626A7F67C23198F6A1 /* ReservationHistory.swift */,
 				BDFEC1AD916DCF83826DDA05 /* ReservationHTML.swift */,
 				B1C807E8B37F9427F342F2F5 /* ReservationHTTP.swift */,
@@ -895,6 +898,7 @@
 				8BE40A88B6C137D9761132CD /* ReservationFields.swift in Sources */,
 				C41A26728C30F86C9223B116 /* ReservationHTML.swift in Sources */,
 				EAF564E77AC6C921878D56ED /* ReservationHTTP.swift in Sources */,
+				1FE3FFDA042C427F3DFE08BF /* ReservationGuideReader.swift in Sources */,
 				BAFA34D7147D315CB70F1FDE /* ReservationHistory.swift in Sources */,
 				CD21AD88E0C3354A10FC0EF4 /* ReservationImport.swift in Sources */,
 				1287E0E6A01D93E6646352BB /* ReservationProvider.swift in Sources */,

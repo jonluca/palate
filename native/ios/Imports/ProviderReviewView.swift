@@ -3,6 +3,7 @@ import SwiftUI
 struct ProviderReviewView: View {
   @Environment(PalateStore.self) private var store
   let provider: ReservationProvider
+  @State private var guide = ReservationGuideReader()
   @State private var browser: ReservationBrowser?
   @State private var bookings: [ProviderBooking]?
   @State private var busy = false
@@ -279,7 +280,7 @@ struct ProviderReviewView: View {
       do {
         try await store.withDataOperation {
           let rows = try await browser.read()
-          let prepared = try await ReservationHistory.review(rows, in: store.database)
+          let prepared = try await ReservationHistory.review(rows, in: store.database, guide: guide)
           let found = prepared.rows
           try Task.checkCancellation()
           try await ReservationImport.saveReview(
@@ -314,7 +315,8 @@ struct ProviderReviewView: View {
           if !dismiss {
             let missing = rows.filter { !$0.located }
             if !missing.isEmpty {
-              let retry = try await ReservationHistory.review(missing, in: store.database)
+              let retry = try await ReservationHistory.review(
+                missing, in: store.database, guide: guide)
               let resolved = Dictionary(uniqueKeysWithValues: retry.rows.map { ($0.id, $0) })
               candidates = rows.map { resolved[$0.id] ?? $0 }
             }

@@ -50,7 +50,9 @@ enum ReservationHistory {
     }
   }
 
-  static func review(_ rows: [ProviderBooking], in database: PalateDatabase) async throws
+  static func review(
+    _ rows: [ProviderBooking], in database: PalateDatabase, guide: ReservationGuideReader
+  ) async throws
     -> Review
   {
     let first = try await database.read { db -> Review in
@@ -68,14 +70,14 @@ enum ReservationHistory {
         distinct[row.fingerprint] = row
       }
       let unlocated = Set(
-        distinct.values.filter { !$0.located }.map { normalized($0.restaurantName) })
+        distinct.values.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
       var known: [String: Place] = [:]
       var ambiguous = Set<String>()
       if !unlocated.isEmpty {
         try db.forEach("SELECT name,latitude,longitude,address FROM restaurants") { record in
           guard let name = record.string("name") else { return }
-          let key = normalized(name)
-          guard unlocated.contains(key), let lat = record.double("latitude"),
+          guard let key = placeKey(name), unlocated.contains(key),
+            let lat = record.double("latitude"),
             let lon = record.double("longitude")
           else { return }
           if let other = known[key],
@@ -89,8 +91,9 @@ enum ReservationHistory {
       }
       first.rows = try distinct.values.compactMap { row in
         var booking = row
-        let key = normalized(booking.restaurantName)
-        if !booking.located, let place = known[key], !ambiguous.contains(key) {
+        if !booking.located, let key = placeKey(booking.restaurantName), let place = known[key],
+          !ambiguous.contains(key)
+        {
           booking.latitude = place.latitude
           booking.longitude = place.longitude
           booking.address = booking.address ?? place.address
@@ -125,32 +128,14 @@ enum ReservationHistory {
       }
       return item
     }
-    return try await database.read { db in
-      let names = Set(located.filter { !$0.located }.map { normalized($0.restaurantName) })
-      var fallback: [String: [ProviderBooking.Match]] = [:]
-      if !names.isEmpty {
-        try db.forEach(
-          """
-          SELECT id,name,latitude,longitude,address,cuisine,award,0 distance FROM michelin_restaurants
-          WHERE datasetVersion IN ((SELECT value FROM app_metadata WHERE key='michelin_dataset_version'),
-            'historical-'||(SELECT value FROM app_metadata WHERE key='michelin_dataset_version'))
-          """
-        ) { row in
-          guard let name = row.string("name") else { return }
-          let key = normalized(name)
-          if names.contains(key), let match = guideMatch(row) {
-            fallback[key, default: []].append(match)
-          }
-        }
-      }
+    let finish: @Sendable (SQLiteConnection, [String: ProviderBooking.Match]) throws -> Review = {
+      db, fallback in
       var review = Review(confirmed: first.confirmed, dismissed: first.dismissed)
       review.rows = try located.compactMap { booking -> ProviderBooking? in
         var row = booking
         if row.located {
           row.match = try nearby(row, db: db)
-        } else if let candidates = fallback[normalized(row.restaurantName)], candidates.count == 1,
-          let match = candidates.first
-        {
+        } else if let key = placeKey(row.restaurantName), let match = fallback[key] {
           row.match = match
           row.latitude = match.latitude
           row.longitude = match.longitude
@@ -183,13 +168,29 @@ enum ReservationHistory {
       }.sorted { $0.startTime > $1.startTime }
       return review
     }
+    let unresolved = Set(
+      located.lazy.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
+    if unresolved.isEmpty { return try await database.read { try finish($0, [:]) } }
+    guard let url = await database.databaseURL else { throw StorageError("Journal unavailable.") }
+    return try await guide.read(
+      unresolved, from: database, url: url, finish: finish)
   }
 
   static func normalized(_ name: String) -> String {
     CalendarNameNormalizer.normalize(CalendarTitleCleaner.stripComparisonAffixes(name))
   }
 
-  private static func guideMatch(_ row: SQLRow) -> ProviderBooking.Match? {
+  // The legacy comparison alphabet excludes many writing systems. Two different names
+  // that both reduce to an empty string must never supply each other's location.
+  static func placeKey(_ name: String) -> String? {
+    let key = normalized(name)
+    if !key.isEmpty { return key }
+    let literal = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    // "=" is outside the normalized alphabet, keeping these literal keys disjoint.
+    return literal.isEmpty ? nil : "=" + literal
+  }
+
+  static func guideMatch(_ row: SQLRow) -> ProviderBooking.Match? {
     guard let id = row.string("id"), let name = row.string("name"),
       let lat = row.double("latitude"), let lon = row.double("longitude")
     else { return nil }
@@ -214,8 +215,9 @@ enum ReservationHistory {
       ORDER BY distance,m.rowid
       """, [.real(lat), .real(lon)]
     ).compactMap(guideMatch)
-    let key = normalized(booking.restaurantName)
-    if let exact = matched.first(where: { normalized($0.name) == key }) { return exact }
+    guard let key = placeKey(booking.restaurantName) else { return nil }
+    if let exact = matched.first(where: { placeKey($0.name) == key }) { return exact }
+    guard !key.hasPrefix("=") else { return nil }
     return matched.first {
       $0.distance <= 250
         && (CalendarRestaurantNameMatcher.isExactMatch(

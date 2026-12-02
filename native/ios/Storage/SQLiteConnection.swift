@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-// Used only inside synchronous closures on its owning PalateDatabase actor.
+// Confine each connection and its prepared statements to one actor or synchronous operation.
 final class SQLiteConnection {
   private let handle: OpaquePointer
   private final class Statement {
