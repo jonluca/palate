@@ -66,22 +66,8 @@ extension PalateCalendar {
       var lastByRestaurant: [String: CalendarMatchingEvent] = [:]
       var results: [CalendarCandidate] = []
       for (event, name) in prepared {
-        guard var restaurants = guide[name] else { continue }
-        guard
-          try !restaurants.contains(where: {
-            try Self.hasVisit(db, restaurant: $0.id, time: event.startDateMs)
-          })
-        else { continue }
-        let address = CalendarNameNormalizer.normalize(event.location ?? "")
-        func score(_ restaurant: CalendarCandidate.Restaurant) -> Int {
-          guard !address.isEmpty else { return 0 }
-          func includes(_ value: String) -> Bool {
-            let field = CalendarNameNormalizer.normalize(value)
-            return !field.isEmpty && (field.contains(address) || address.contains(field))
-          }
-          return (includes(restaurant.address) ? 2 : 0) + (includes(restaurant.location) ? 1 : 0)
-        }
-        restaurants.sort { score($0) > score($1) }
+        guard let matches = guide[name] else { continue }
+        let restaurants = try Self.matchingRestaurants(db, event: event, restaurants: matches)
         guard let best = restaurants.first,
           lastByRestaurant[best.id].map({ !Self.overlaps($0, event) }) ?? true
         else { continue }
@@ -189,43 +175,76 @@ extension PalateCalendar {
     return distinct.sorted { ($0.startDateMs, $0.id) < ($1.startDateMs, $1.id) }
   }
 
+  static func matchingRestaurants(
+    _ db: SQLiteConnection, event: CalendarMatchingEvent, restaurants: [CalendarCandidate.Restaurant]
+  ) throws -> [CalendarCandidate.Restaurant] {
+    let address = CalendarNameNormalizer.normalize(event.location ?? "")
+    func score(_ restaurant: CalendarCandidate.Restaurant) -> Int {
+      guard !address.isEmpty else { return 0 }
+      func includes(_ value: String) -> Bool {
+        let field = CalendarNameNormalizer.normalize(value)
+        return !field.isEmpty && (field.contains(address) || address.contains(field))
+      }
+      return (includes(restaurant.address) ? 2 : 0) + (includes(restaurant.location) ? 1 : 0)
+    }
+    let ranked = restaurants.map { (place: $0, score: score($0)) }.sorted { $0.score > $1.score }
+    var choices = [CalendarCandidate.Restaurant]()
+    for match in ranked {
+      if try hasVisit(db, restaurant: match.place.id, time: event.startDateMs) {
+        // A duplicate at the best address must not silently move to a weaker namesake.
+        // A less likely namesake should not hide an event at a different address.
+        if match.score == ranked.first?.score { return [] }
+      } else {
+        choices.append(match.place)
+      }
+    }
+    return choices
+  }
+
   private static func hasVisit(_ db: SQLiteConnection, restaurant: String, time: Double) throws
     -> Bool
   {
+    // Manual visits have no suggestion rows. A confirmed choice supersedes nearby alternatives.
     try !db.rows(
       """
-      SELECT 1 FROM visits v WHERE v.status='confirmed' AND v.startTime BETWEEN ? AND ?
-      AND EXISTS (SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?) LIMIT 1
+      SELECT 1 FROM visits v WHERE v.status='confirmed' AND v.startTime BETWEEN ?1 AND ?2
+      AND (v.restaurantId=?3 OR (v.restaurantId IS NULL AND EXISTS (
+        SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?3
+      ))) LIMIT 1
       """,
       [.real(time - 86_400_000), .real(time + 86_400_000), .text(restaurant)]
     ).isEmpty
   }
 
-  func accept(_ choices: [(CalendarCandidate, String)], store: PalateStore) async throws -> Int {
+  func accept(_ candidates: [CalendarCandidate], selections: [String: String], store: PalateStore)
+    async throws -> Int
+  {
     let count = try await store.database.write { db in
       var count = 0
-      for (candidate, selection) in choices {
+      for candidate in candidates {
         let e = candidate.event
-        guard candidate.restaurants.contains(where: { $0.id == selection }),
+        guard let selection = candidate.selectedRestaurantID(in: selections),
           try !Self.hasVisit(db, restaurant: selection, time: e.startDateMs),
           try db.rows(
             "SELECT calendarEventId FROM visits WHERE calendarEventId=? UNION SELECT calendarEventId FROM dismissed_calendar_events WHERE calendarEventId=?",
             [.text(e.id), .text(e.id)]
-          ).isEmpty
+          ).isEmpty,
+          let row = try db.rows("SELECT * FROM michelin_restaurants WHERE id=?", [.text(selection)]).first
         else { continue }
-        try db.execute(
-          "INSERT OR IGNORE INTO restaurants(id,name,latitude,longitude,address,cuisine) SELECT id,name,latitude,longitude,address,cuisine FROM michelin_restaurants WHERE id=?",
-          [.text(selection)])
+        let place = JournalPlace(row)
+        try JournalWrite.register(db, place)
+        let date = Date(timeIntervalSince1970: e.startDateMs / 1_000)
         let id = "cal-\(e.id)-\(Int(e.startDateMs / 3_600_000))"
         let inserted = try db.rows(
           """
-          INSERT OR IGNORE INTO visits(id,restaurantId,suggestedRestaurantId,status,startTime,endTime,centerLat,centerLon,calendarEventId,calendarEventTitle,calendarEventLocation,calendarEventIsAllDay,updatedAt)
-          SELECT ?,id,id,'confirmed',?,?,latitude,longitude,?,?,?,0,? FROM michelin_restaurants WHERE id=? RETURNING id
+          INSERT OR IGNORE INTO visits(id,restaurantId,suggestedRestaurantId,status,startTime,endTime,centerLat,centerLon,calendarEventId,calendarEventTitle,calendarEventLocation,calendarEventIsAllDay,updatedAt,awardAtVisit)
+          VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?,?,?,?) RETURNING id
           """,
           [
-            .text(id), .real(e.startDateMs), .real(e.endDateMs), .text(e.id), .text(e.title),
-            e.location.map(SQLValue.text) ?? .null, .real(Date.now.timeIntervalSince1970 * 1000),
-            .text(selection),
+            .text(id), .text(selection), .text(selection), .real(e.startDateMs), .real(e.endDateMs),
+            .real(place.latitude), .real(place.longitude), .text(e.id), .text(e.title),
+            e.location.map(SQLValue.text) ?? .null, .integer(e.isAllDay ? 1 : 0),
+            JournalWrite.now, JournalWrite.award(db, place: place, date: date),
           ])
         if !inserted.isEmpty {
           try db.execute(

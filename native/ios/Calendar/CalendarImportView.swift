@@ -100,7 +100,7 @@ struct CalendarImportView: View {
       ) { _ in Task { await load(refresh: true) } }
       .alert("Import All Calendar Events", isPresented: $confirmAll) {
         Button("Cancel", role: .cancel) {}
-        Button("Import All") { accept(candidates, useSelections: false) }
+        Button("Import All") { accept(candidates) }
       } message: {
         Text(
           "This will create \(candidates.count.formatted()) visits from calendar events that match Michelin restaurants."
@@ -126,6 +126,7 @@ struct CalendarImportView: View {
         Label(location, systemImage: "mappin").font(.caption)
       }
       if item.restaurants.count > 1 {
+        let selected = item.selectedRestaurantID(in: selections)
         Label(
           "\(item.restaurants.count) matching Michelin restaurants found",
           systemImage: "list.bullet"
@@ -136,7 +137,7 @@ struct CalendarImportView: View {
           } label: {
             HStack {
               Image(
-                systemName: selected(item) == restaurant.id ? "checkmark.circle.fill" : "circle"
+                systemName: selected == restaurant.id ? "checkmark.circle.fill" : "circle"
               ).foregroundStyle(.blue)
               VStack(alignment: .leading) {
                 Text(restaurant.name).font(.subheadline.weight(.medium))
@@ -148,7 +149,7 @@ struct CalendarImportView: View {
               Spacer()
             }.padding(8).contentShape(.rect)
           }.buttonStyle(.plain).accessibilityValue(
-            selected(item) == restaurant.id ? "Selected" : "Unselected")
+            selected == restaurant.id ? "Selected" : "Unselected")
         }
       } else if let restaurant = item.restaurants.first {
         NavigationLink {
@@ -189,9 +190,6 @@ struct CalendarImportView: View {
     }
   }
 
-  private func selected(_ item: CalendarCandidate) -> String {
-    selections[item.id] ?? item.restaurants.first?.id ?? ""
-  }
   private func load(refresh: Bool = false) async {
     loadGeneration += 1
     let generation = loadGeneration
@@ -206,14 +204,14 @@ struct CalendarImportView: View {
     }
     loading = false
   }
-  private func accept(_ items: [CalendarCandidate], useSelections: Bool = true) {
-    let choices = items.map { ($0, useSelections ? selected($0) : $0.restaurants.first?.id ?? "") }
+  private func accept(_ items: [CalendarCandidate]) {
+    let choices = selections
     Task {
       busy = true
       defer { busy = false }
       do {
         let count = try await store.withDataOperation {
-          try await PalateCalendar.shared.accept(choices, store: store)
+          try await PalateCalendar.shared.accept(items, selections: choices, store: store)
         }
         if count > 0 { PalateReporting.event("calendar_imported", fields: ["event_count": count]) }
         await load()

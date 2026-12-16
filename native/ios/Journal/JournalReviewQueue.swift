@@ -12,11 +12,23 @@ struct JournalReviewQueue: Sendable {
   let keys: [JournalReviewManifest.Entry]
   let exactCount: Int
   let eligibleMaps: Set<String>
+  let restoredID: String?
 
-  init(manifest: JournalReviewManifest, filter: Filter) {
+  init(manifest: JournalReviewManifest, filter: Filter, restoredID: String? = nil) {
     self.manifest = manifest
-    keys = manifest.matching(food: filter.food, restaurant: filter.restaurant)
-    exactCount = keys.prefix { $0.matchedRestaurant != nil }.count
+    var visible = manifest.matching(food: filter.food, restaurant: filter.restaurant)
+    exactCount = visible.prefix { $0.matchedRestaurant != nil }.count
+    // Undo can turn a pinned exact match into a manual choice excluded by Food.
+    // Show just that card after the exact matches without changing the user's filters.
+    if let restoredID, !visible.contains(where: { $0.id == restoredID }),
+      let restored = manifest.entries.first(where: { $0.id == restoredID })
+    {
+      visible.insert(restored, at: exactCount)
+      self.restoredID = restoredID
+    } else {
+      self.restoredID = nil
+    }
+    keys = visible
     eligibleMaps = Set(keys.dropFirst(exactCount).prefix(8).map(\.id))
   }
 
@@ -38,7 +50,14 @@ struct JournalReviewQueue: Sendable {
     for visit in visits {
       try Task.checkCancellation()
       let key = Data(visit.id.utf8)
-      rows[key] = JournalReviewRow(visit: visit, guide: places[visit.id] ?? [], exact: exact[key])
+      var guide = places[visit.id] ?? []
+      // Undo retains the saved restaurant. It may never have been a nearby suggestion.
+      if let id = visit.restaurantID ?? visit.suggestedID,
+        !guide.contains(where: { $0.id == id }), let primary = try JournalRead.place(db, id: id)
+      {
+        guide.append(primary)
+      }
+      rows[key] = JournalReviewRow(visit: visit, guide: guide, exact: exact[key])
     }
     return entries.compactMap { rows[Data($0.id.utf8)] }
   }

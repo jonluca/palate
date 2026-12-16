@@ -11,4 +11,11 @@ struct CalendarCandidate: Identifiable, Sendable {
   let event: CalendarMatchingEvent
   let restaurants: [Restaurant]
   var id: String { event.id }
+
+  func selectedRestaurantID(in selections: [String: String]) -> String? {
+    if let selected = selections[id], restaurants.contains(where: { $0.id == selected }) {
+      return selected
+    }
+    return restaurants.first?.id
+  }
 }

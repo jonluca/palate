@@ -56,11 +56,13 @@ struct JournalReviewManifest: Sendable {
     var places = [String: MatchedRestaurant]()
     var matchesForPair = [Pair: (exact: Bool, fuzzy: Bool)]()
     var suggestionRows = 0
+    // An exact calendar title cannot override a different restaurant kept by Undo.
     try db.forEach(
       """
-      SELECT v.id visitId,v.calendarEventTitle title,m.id,m.name,m.latitude,m.longitude
+      SELECT v.id visitId,v.calendarEventTitle title,m.id,m.name,m.latitude,m.longitude,m.address,m.cuisine
       FROM visits v JOIN visit_suggested_restaurants s ON s.visitId=v.id JOIN michelin_restaurants m ON m.id=s.restaurantId
-      WHERE v.status='pending' AND v.calendarEventTitle IS NOT NULL AND v.calendarEventTitle<>'' ORDER BY v.id,s.distance,m.id
+      WHERE v.status='pending' AND v.calendarEventTitle IS NOT NULL AND v.calendarEventTitle<>''
+        AND (v.restaurantId IS NULL OR v.restaurantId=m.id) ORDER BY v.id,s.distance,m.id
       """
     ) { row in
       if suggestionRows.isMultiple(of: 256) { try Task.checkCancellation() }
@@ -234,10 +236,17 @@ struct JournalReviewManifest: Sendable {
   }
 
   static func approve(_ db: SQLiteConnection, records: [Entry]) throws {
+    // The confirmation dialog may outlive a calendar edit or a second review.
+    // Recheck its matches in the same write transaction as the confirmations.
+    let current = try load(db).exact
+    let matches = Dictionary(uniqueKeysWithValues: current.map { (Data($0.id.utf8), $0) })
     for record in records {
-      if let place = record.exact {
-        try JournalWrite.confirm(db, visitID: record.id, date: record.time, place: place)
+      guard let match = matches[Data(record.id.utf8)], let place = match.exact,
+        place.id == record.exact?.id, match.startMilliseconds == record.startMilliseconds
+      else {
+        throw StorageError("The matching visits changed. Please review them again.")
       }
+      try JournalWrite.confirm(db, visitID: match.id, date: match.time, place: place)
     }
   }
 }

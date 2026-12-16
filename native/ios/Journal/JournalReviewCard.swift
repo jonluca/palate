@@ -23,9 +23,7 @@ struct JournalReviewCard: View {
     let request = MapRequest(
       snapshot: ObjectIdentifier(row), enabled: searchMaps && exact == nil)
     let options = nearby.flatMap { $0.request == request ? $0.options : nil } ?? row.options
-    let choice =
-      exact ?? options.places.first { $0.id == selectedID } ?? options.recommended
-      ?? options.places.first
+    let choice = row.choice(in: options, selectedID: selectedID)
     VStack(alignment: .leading, spacing: 0) {
       JournalPhotoStrip(
         ids: visit.preview, height: 160, cornerRadius: 0, spacing: 0,
@@ -125,6 +123,7 @@ struct JournalReviewCard: View {
         // A quick Undo can reuse the departing cell for a fresh copy of the same visit.
         if loadingAction == nil && swipe.isLeaving { swipe = ReviewSwipeState() }
       }
+      .onChange(of: visit.restaurantID) { selectedID = nil }
       .task(id: request) {
         guard request.enabled,
           let places = try? await JournalNearby.shared.places(

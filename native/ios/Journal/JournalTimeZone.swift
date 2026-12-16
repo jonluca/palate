@@ -35,6 +35,44 @@ enum JournalTimeZone {
     return nil
   }
 
+  static func calendar(latitude: Double, longitude: Double) -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = find(latitude: latitude, longitude: longitude) ?? .current
+    return calendar
+  }
+
+  // A date entered after a trip must still be the same day at the restaurant.
+  static func visitDate(
+    daysAgo: Int?, input: String, calendar: Calendar, now: Date = .now, deviceZone: TimeZone = .current
+  ) -> Date? {
+    if let daysAgo { return calendar.date(byAdding: .day, value: -daysAgo, to: now) }
+    let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    let format: String
+    if value.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil {
+      format = "yyyy-MM-dd"
+    } else if value.wholeMatch(of: /[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4}/) != nil {
+      format = "M/d/yyyy"
+    } else {
+      return nil
+    }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = calendar
+    formatter.timeZone = calendar.timeZone
+    formatter.dateFormat = format
+    formatter.isLenient = false
+    guard let day = formatter.date(from: value), day <= now else { return nil }
+    // Stats groups by device-local day. Keep device midnight when it also falls
+    // on the requested day at the venue, otherwise use the venue's midnight.
+    var device = calendar
+    device.timeZone = deviceZone
+    let parts = calendar.dateComponents([.year, .month, .day], from: day)
+    if let local = device.date(from: parts), local <= now, calendar.isDate(local, inSameDayAs: day) {
+      return local
+    }
+    return day
+  }
+
   static func date(_ visit: JournalVisit, long: Bool = false, range: Bool = false) -> String {
     var day = Date.FormatStyle(
       date: long ? .complete : .abbreviated, time: visit.allDay ? .omitted : .shortened)

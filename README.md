@@ -99,7 +99,9 @@ The refresh command verifies the new release’s hash, byte count and SQLite int
 
 App code lives in `native/ios`. Shared Swift photo and calendar components are declared in `Package.swift`. Run `swift test --configuration release` to exercise them on macOS. After changing Xcode source membership, run `xcodegen generate` from `native/ios` and keep the generated project with the change.
 
-Run `./scripts/test-journal-visits.sh` on macOS to check journal pagination, review decisions, and photo assignments against a temporary SQLite database.
+Run `./scripts/test-journal-visits.sh` on macOS to check journal pagination, review decisions, visit dates, merges, photo assignments and Stats against a temporary SQLite database.
+
+Run `./scripts/test-imports.sh` on macOS to check reservation retries, calendar selections, duplicate detection and historical awards with synthetic reservations and calendar events.
 
 Run `./scripts/test-photo-refresh.sh` on macOS to check scan progress, checkpoint recovery, cancellation and unresponsive photo reads using a simulated library and temporary SQLite journal.
 

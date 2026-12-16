@@ -11,6 +11,15 @@ final class JournalReviewRow: Identifiable, Sendable {
   var id: String { visit.id }
   var preview: [String] { visit.preview }
 
+  func choice(in options: JournalNearby.Options, selectedID: String?) -> JournalPlace? {
+    if let exact { return exact }
+    if let selectedID, let selected = options.places.first(where: { $0.id == selectedID }) {
+      return selected
+    }
+    if let savedID = visit.restaurantID { return options.places.first { $0.id == savedID } }
+    return options.recommended ?? options.places.first
+  }
+
   @concurrent func includingNearby(_ places: [JournalPlace]) async -> JournalNearby.Options {
     JournalNearby.options(guide: guide, maps: places, visit: visit)
   }

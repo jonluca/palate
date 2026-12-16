@@ -1,9 +1,17 @@
 import Foundation
 
 extension JournalStats {
+  static func countLabel(_ value: Int, _ singular: String, _ plural: String) -> String {
+    "\(value.formatted()) \(value == 1 ? singular : plural)"
+  }
+
+  static func visitCount(_ value: Int) -> String {
+    countLabel(value, "visit", "visits")
+  }
+
   func averagePerMonth(year: Int) -> String {
     guard let start else { return "—" }
-    let calendar = Calendar.current
+    let calendar = Calendar(identifier: .gregorian)
     let end =
       year > 0 && year < calendar.component(.year, from: .now)
       ? calendar.date(from: .init(year: year, month: 12, day: 31)) ?? .now : .now
@@ -17,29 +25,20 @@ extension JournalStats {
     if countries.count > 1 { return ("Countries", countries.count.formatted(), "globe") }
     if stars > 0 { return ("Michelin Stars", stars.formatted(), "star.fill") }
     if photos > 0 { return ("Photos", photos.formatted(), "camera.fill") }
-    if !cuisines.isEmpty { return ("Cuisines", min(cuisines.count, 5).formatted(), "fork.knife") }
+    if !cuisines.isEmpty { return ("Cuisines", cuisines.count.formatted(), "fork.knife") }
     if streak > 1 { return ("Day Streak", streak.formatted(), "flame.fill") }
     return ("Per Month", averagePerMonth(year: year), "calendar")
   }
   var topCountries: ArraySlice<Ranked> {
-    var totals = [String: Int]()
-    var order = [String]()
-    for city in topCities {
-      let fields = city.label.components(separatedBy: ", ")
-      if fields.count > 1, let country = fields.last {
-        if totals[country] == nil { order.append(country) }
-        totals[country, default: 0] += city.count
-      }
-    }
-    return order.map { Ranked(label: $0, count: totals[$0] ?? 0) }.sorted { $0.count > $1.count }
-      .prefix(5)
+    Self.ranking(countries).prefix(5)
   }
 
   var seasonTotals: [Ranked] {
+    let calendar = Calendar(identifier: .gregorian)
     let names = ["Winter", "Spring", "Summer", "Fall"]
     var totals = [Int](repeating: 0, count: 4)
     for (date, n) in months {
-      totals[(Calendar.current.component(.month, from: date) % 12) / 3] += n
+      totals[(calendar.component(.month, from: date) % 12) / 3] += n
     }
     return zip(names, totals).map { Ranked(label: $0.0, count: $0.1) }
   }
@@ -75,33 +74,33 @@ extension JournalStats {
     if spots > 0 {
       cards.append(
         .init(
-          "Avg visits per spot", ratio(count, spots), "\(spots.formatted()) restaurants",
+          "Avg visits per spot", ratio(count, spots), Self.countLabel(spots, "restaurant", "restaurants"),
           "fork.knife"))
     }
     cards.append(
       .init(
         "Revisit rate", ratio(returning, count, percent: true),
-        "\(returning.formatted()) visits to favorites",
+        Self.visitCount(returning) + " to favorites",
         "arrow.triangle.2.circlepath"))
     if spots > 0 {
       cards.append(
         .init(
-          "Discovery rate", ratio(spots, count, percent: true), "\(spots.formatted()) new spots",
+          "Discovery rate", ratio(spots, count, percent: true), Self.countLabel(spots, "new spot", "new spots"),
           "safari.fill")
       )
     }
     cards.append(
       .init(
         "Michelin Guide share", ratio(guideVisits, count, percent: true),
-        "\(guideVisits.formatted()) guide visits", "star.fill"))
+        Self.countLabel(guideVisits, "guide visit", "guide visits"), "star.fill"))
     if starred > 0 {
       cards.append(
         .init(
-          "Avg star rating", ratio(stars, starred), "\(starred.formatted()) starred visits",
+          "Avg star rating", ratio(stars, starred), Self.countLabel(starred, "starred visit", "starred visits"),
           "sparkles"))
     }
     cards.append(
-      .init("Photos per visit", ratio(photos, count), "\(photos.formatted()) photos", "camera.fill")
+      .init("Photos per visit", ratio(photos, count), Self.countLabel(photos, "photo", "photos"), "camera.fill")
     )
     if let top = favorite {
       cards.append(
@@ -115,14 +114,14 @@ extension JournalStats {
     if !cities.isEmpty && spots > 0 {
       cards.append(
         .init(
-          "Restaurants per city", ratio(spots, cities.count), "\(cities.count.formatted()) cities",
+          "Restaurants per city", ratio(spots, cities.count), Self.countLabel(cities.count, "city", "cities"),
           "building.2.fill"))
     }
     if !cards.count.isMultiple(of: 2) {
       cards.append(
         .init(
           "Visits per active month", ratio(count, months.count),
-          "\(months.count.formatted()) active months" + period, "calendar"))
+          Self.countLabel(months.count, "active month", "active months") + period, "calendar"))
     }
     return cards
   }

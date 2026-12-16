@@ -4,22 +4,23 @@ struct JournalAddVisitView: View {
   @Environment(PalateStore.self) private var store
   @Environment(\.dismiss) private var dismiss
   let place: JournalPlace
-  @State private var date = Date()
+  @State private var daysAgo: Int? = 0
   @State private var notes = ""
   @State private var saving = false
   @State private var error: String?
-  @State private var other = false
   @State private var input = ""
   private let days = [0, 1, 2, 7]
   private let labels = ["Today", "Yesterday", "2 days ago", "Last week"]
-  private var displayDate: String {
-    if Calendar.current.isDateInToday(date) { return "Today" }
-    if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
-    let format = Date.FormatStyle().weekday(.abbreviated).month(.abbreviated).day()
+  private func displayDate(_ date: Date, in calendar: Calendar) -> String {
+    if calendar.isDateInToday(date) { return "Today" }
+    if calendar.isDateInYesterday(date) { return "Yesterday" }
+    let format = Date.FormatStyle(timeZone: calendar.timeZone).weekday(.abbreviated).month(.abbreviated).day()
     return date.formatted(
-      Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) ? format : format.year())
+      calendar.isDate(date, equalTo: .now, toGranularity: .year) ? format : format.year())
   }
   var body: some View {
+    let calendar = JournalTimeZone.calendar(latitude: place.latitude, longitude: place.longitude)
+    let date = JournalTimeZone.visitDate(daysAgo: daysAgo, input: input, calendar: calendar)
     VStack(spacing: 0) {
       ZStack {
         Text("Add Visit").font(.subheadline.weight(.semibold))
@@ -41,34 +42,32 @@ struct JournalAddVisitView: View {
           section("When did you visit?") {
             PalateWrapLayout {
               ForEach(days.indices, id: \.self) { index in
-                let option =
-                  Calendar.current.date(byAdding: .day, value: -days[index], to: Date()) ?? .now
-                chip(
-                  labels[index],
-                  selected: !other && Calendar.current.isDate(option, inSameDayAs: date)
-                ) {
-                  other = false
+                chip(labels[index], selected: daysAgo == days[index]) {
+                  daysAgo = days[index]
                   input = ""
-                  date = option
                 }
               }
-              chip("Other...", selected: other) { other = true }
+              chip("Other...", selected: daysAgo == nil) { daysAgo = nil }
             }
-            if other {
+            if daysAgo == nil {
               Text("Enter date (YYYY-MM-DD)").font(.footnote).foregroundStyle(
                 PalateStyle.secondaryText)
               TextField("2024-01-15", text: $input).keyboardType(.numbersAndPunctuation)
                 .padding(12).background(PalateStyle.surface, in: .rect(cornerRadius: 8))
-                .onChange(of: input) { _, value in if let day = parse(value) { date = day } }
             }
             HStack(spacing: 12) {
-              symbol("calendar", .green)
+              symbol("calendar", date == nil ? .orange : .green)
               VStack(alignment: .leading) {
                 Text("Visit date").font(.footnote).foregroundStyle(PalateStyle.muted)
-                Text(displayDate).foregroundStyle(.green).fontWeight(.medium)
+                if let date {
+                  Text(displayDate(date, in: calendar)).foregroundStyle(.green).fontWeight(.medium)
+                } else {
+                  Text("Enter a valid date on or before today.").foregroundStyle(.orange)
+                }
               }
               Spacer()
-            }.padding(16).background(.green.opacity(0.10), in: .rect(cornerRadius: 12))
+            }.padding(16).background(
+              (date == nil ? Color.orange : .green).opacity(0.10), in: .rect(cornerRadius: 12))
           }
           section("Notes (optional)") {
             TextField("What did you have? How was it?", text: $notes, axis: .vertical).lineLimit(
@@ -77,7 +76,9 @@ struct JournalAddVisitView: View {
             .padding(12).frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
             .background(PalateStyle.surface, in: .rect(cornerRadius: 8))
           }
-          Button(action: save) {
+          Button {
+            if let date { save(date) }
+          } label: {
             Group {
               if saving {
                 ProgressView().tint(.white)
@@ -87,27 +88,10 @@ struct JournalAddVisitView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 50).background(
               PalateStyle.blue, in: .rect(cornerRadius: 14))
-          }.disabled(saving).padding(.top, 8)
+          }.disabled(saving || date == nil).opacity(date == nil ? 0.5 : 1).padding(.top, 8)
         }.padding(16)
       }.scrollDismissesKeyboard(.interactively)
     }.buttonStyle(.plain).background(Color.black).modifier(JournalErrorModifier(message: $error))
-  }
-  private func parse(_ input: String) -> Date? {
-    let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    let format: String
-    if value.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil {
-      format = "yyyy-MM-dd"
-    } else if value.wholeMatch(of: /[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4}/) != nil {
-      format = "M/d/yyyy"
-    } else {
-      return nil
-    }
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.dateFormat = format
-    formatter.isLenient = false
-    guard let day = formatter.date(from: value), day <= .now else { return nil }
-    return day
   }
   private func section<Content: View>(_ label: String, @ViewBuilder _ items: () -> Content)
     -> some View
@@ -130,14 +114,14 @@ struct JournalAddVisitView: View {
         selected ? PalateStyle.blue : PalateStyle.surface, in: .capsule)
     }.accessibilityAddTraits(selected ? .isSelected : [])
   }
-  private func save() {
+  private func save(_ date: Date) {
     guard !saving else { return }
     saving = true
-    let (p, d, n) = (place, date, notes.trimmingCharacters(in: .whitespacesAndNewlines))
+    let (p, n) = (place, notes.trimmingCharacters(in: .whitespacesAndNewlines))
     Task {
       defer { saving = false }
       do {
-        try await store.database.write { try JournalWrite.manual($0, place: p, date: d, notes: n) }
+        try await store.database.write { try JournalWrite.manual($0, place: p, date: date, notes: n) }
         store.changed()
         dismiss()
       } catch { self.error = error.localizedDescription }

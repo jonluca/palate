@@ -34,8 +34,6 @@ actor PhotoFoodAnalyzer {
     var isFood: Bool { confidence > 0 }
   }
 
-  private lazy var pipeline = PhotoAssetClassificationPipeline()
-
   func analyze(
     database: PalateDatabase, scope: Scope,
     progress: @Sendable (Int, Int) async -> Void
@@ -49,6 +47,8 @@ actor PhotoFoodAnalyzer {
     }
     let options = try PhotoAssetClassificationOptions(
       confidenceThreshold: 0.3, maximumLabelCount: 50)
+    // Shutting down one paused scan must leave the next scan usable.
+    lazy var pipeline = PhotoAssetClassificationPipeline()
     let automatic = if case .automatic = scope { true } else { false }
     let started = ContinuousClock.now
     var processed = 0
@@ -94,19 +94,19 @@ actor PhotoFoodAnalyzer {
         }
       }
       let ids = page.map(\.id)
-      let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
-      var assets: [PHAsset] = []
-      assets.reserveCapacity(fetch.count)
-      fetch.enumerateObjects { asset, _, _ in assets.append(asset) }
-      let outcomes: [PhotoAssetClassificationOutcome] = await withCheckedContinuation {
-        continuation in
+      let assets = try await PhotoLibraryReader.read {
+        let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        return fetch.objects(at: IndexSet(integersIn: 0..<fetch.count))
+      }
+      let outcomes = try await classifyPage { complete in
         guard !assets.isEmpty else {
-          continuation.resume(returning: [])
+          complete([])
           return
         }
-        pipeline.classify(assets: assets, options: options) { continuation.resume(returning: $0) }
+        pipeline.classify(assets: assets, options: options, completion: complete)
+      } cancel: {
+        pipeline.shutdown()
       }
-      try Task.checkCancellation()
       let detections = try outcomes.compactMap { result -> Detection? in
         guard case .success(let classification) = result else { return nil }
         let labels = classification.labels.map {
@@ -124,6 +124,7 @@ actor PhotoFoodAnalyzer {
       let success = Set(detections.map(\.id))
       let misses = ids.filter { !success.contains($0) }
       let retryIDs: Set<String> = try await database.write { db in
+        try Task.checkCancellation()
         for result in detections {
           try db.execute(
             """
@@ -177,6 +178,27 @@ actor PhotoFoodAnalyzer {
       await progress(min(total, processed + failed), total)
     }
     return Result(analyzed: processed, failed: failed, food: food)
+  }
+
+  // Shutdown suppresses the pipeline's completion, so Pause must unblock the
+  // caller independently. A late result can only reach this page's stream.
+  func classifyPage(
+    start: (@escaping @Sendable ([PhotoAssetClassificationOutcome]) -> Void) -> Void,
+    cancel: () -> Void
+  ) async throws -> [PhotoAssetClassificationOutcome] {
+    try Task.checkCancellation()
+    let (stream, result) = AsyncStream<[PhotoAssetClassificationOutcome]>.makeStream()
+    start {
+      result.yield($0)
+      result.finish()
+    }
+    var iterator = stream.makeAsyncIterator()
+    guard let outcomes = await iterator.next() else {
+      cancel()
+      throw CancellationError()
+    }
+    try Task.checkCancellation()
+    return outcomes
   }
 
   private static func samplePlan(_ database: PalateDatabase) async throws -> [Candidate] {

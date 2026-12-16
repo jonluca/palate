@@ -155,8 +155,6 @@ enum ReservationImport {
       let now = SQLValue.real(Date.now.timeIntervalSince1970 * 1000)
       var processed = Set<String>()
       for booking in bookings where booking.sourceName == provider.source {
-        try db.execute(
-          "DELETE FROM app_metadata WHERE key=?", [.text(reviewPrefix(provider) + booking.id)])
         if dismiss {
           try db.execute(
             "INSERT OR IGNORE INTO dismissed_reservation_import_sources(sourceEventId,dismissedAt) VALUES (?,?)",
@@ -182,6 +180,10 @@ enum ReservationImport {
           ])
         processed.insert(booking.id)
       }
+      for id in processed {
+        try db.execute(
+          "DELETE FROM app_metadata WHERE key=?", [.text(reviewPrefix(provider) + id)])
+      }
       return processed
     }
   }
@@ -199,16 +201,8 @@ enum ReservationImport {
     let visit = existing?.string("id") ?? b.id
     let award: SQLValue
     if let id = b.match?.id {
-      let year = Calendar.current.component(.year, from: b.date)
-      let history = try db.rows(
-        """
-        SELECT NULLIF(CASE WHEN green_star=1 THEN
-          CASE WHEN distinction='' THEN 'Green Star' ELSE distinction||', Green Star' END ELSE distinction END,'') AS award
-        FROM catalog.restaurant_awards WHERE restaurant_id=CAST(substr(?1,10) AS INTEGER)
-        ORDER BY year<=?2 DESC, CASE WHEN year<=?2 THEN -year ELSE year END LIMIT 1
-        """, [.text(id), .integer(Int64(year))]
-      ).first?.string("award")
-      award = history.map(SQLValue.text) ?? .null
+      award = try JournalWrite.award(
+        db, restaurantID: id, date: b.date, latitude: lat, longitude: lon)
     } else {
       award = .null
     }

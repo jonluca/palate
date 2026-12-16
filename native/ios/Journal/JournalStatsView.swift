@@ -211,9 +211,9 @@ struct JournalStatsView: View {
       }.font(.caption)
       ProgressView(value: ratio).tint(.purple)
       HStack {
-        Text("\(s.newRestaurants) unique")
+        Text("\(s.uniqueRestaurants) unique")
         Spacer()
-        Text("\(s.returningVisits) revisits")
+        Text(JournalStats.countLabel(s.returningVisits, "revisit", "revisits"))
       }.font(.caption).foregroundStyle(.secondary)
     }
   }
@@ -223,7 +223,7 @@ struct JournalStatsView: View {
         $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
       }).first, let date = Calendar.current.date(from: .init(hour: hour.key)) {
         fact(
-          "Peak Dining Hour", date.formatted(.dateTime.hour()), "\(hour.value) visits at this time",
+          "Peak Dining Hour", date.formatted(.dateTime.hour()), JournalStats.visitCount(hour.value) + " at this time",
           "clock.fill", .cyan)
       }
       if let month = s.months.sorted(by: {
@@ -231,25 +231,25 @@ struct JournalStatsView: View {
       }).first {
         fact(
           "Busiest Month", month.key.formatted(.dateTime.month(.wide).year()),
-          "\(month.value) visits", "calendar", .pink)
+          JournalStats.visitCount(month.value), "calendar", .pink)
       }
       if let day = s.days.sorted(by: {
         $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
       }).first, (1...7).contains(day.key) {
         fact(
-          "Favorite Day", Calendar.current.weekdaySymbols[day.key - 1], "\(day.value) visits",
+          "Favorite Day", Calendar.current.weekdaySymbols[day.key - 1], JournalStats.visitCount(day.value),
           "sun.max.fill", .blue)
       }
       if let c = JournalStats.ranking(s.cuisines).first {
-        fact("Signature Cuisine", c.label, "\(c.count) visits", "fork.knife", .pink)
+        fact("Signature Cuisine", c.label, JournalStats.visitCount(c.count), "fork.knife", .pink)
       }
       if let c = s.topCities.first {
         fact(
           "Top Dining City", c.label.components(separatedBy: ", ").first ?? c.label,
-          "\(c.count) visits", "building.2.fill", .mint)
+          JournalStats.visitCount(c.count), "building.2.fill", .mint)
       }
       if let top = s.favorite {
-        fact("Your Favorite Spot", top.name, "\(top.count) visits", "heart.fill", .purple)
+        fact("Your Favorite Spot", top.name, JournalStats.visitCount(top.count), "heart.fill", .purple)
       }
       if s.streak > 1, let first = s.streakStart, let last = s.streakEnd {
         fact(

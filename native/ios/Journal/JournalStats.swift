@@ -16,7 +16,6 @@ struct JournalStats: Sendable {
   var restaurants = [String: Destination]()
   var pinCount = 0
   private(set) var uniqueRestaurants = 0
-  private(set) var newRestaurants = 0
   private(set) var returningVisits = 0
   private(set) var favorite: Destination?
 
@@ -26,14 +25,14 @@ struct JournalStats: Sendable {
     let topVisitCount: Int
   }
   private(set) var years = [Int: Year]()
-  var cities = [String: Int](), countries = Set<String>(), cuisines = [String: Int]()
+  var cities = [String: Int](), countries = [String: Int](), cuisines = [String: Int]()
   var topCities = [Ranked]()
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
   var weekends = 0, photos = 0, maxPhotos = 0, streak = 0, stars = 0, green = 0
   var mostPhotographed = "", start: Date?, streakStart: Date?, streakEnd: Date?
   var guideVisits = 0
-  var awards = [String: [String: Int]](), distinctAwards = [String: Int]()
-  var accumulatedDistinctStars = 0, starredRestaurants = 0
+  var awards = [String: [String: Int]]()
+  private(set) var guideRestaurants = 0
 
   private struct Locality {
     let display, key: String
@@ -52,7 +51,7 @@ struct JournalStats: Sendable {
   private struct Award {
     let stars: Int
     let bucket: String?
-    let isStarred, isGreen: Bool
+    let isGreen: Bool
 
     init(_ award: String) {
       stars = JournalPlace.stars(award)
@@ -65,7 +64,6 @@ struct JournalStats: Sendable {
       } else {
         bucket = nil
       }
-      isStarred = award.localizedCaseInsensitiveContains("star")
       isGreen = award.localizedCaseInsensitiveContains("Green Star")
     }
   }
@@ -96,7 +94,8 @@ struct JournalStats: Sendable {
     var awardsByRestaurant = [String: [String: Int]]()
     try db.forEach(
       """
-      SELECT v.startTime,v.photoCount,v.restaurantId restaurantID,r.name,r.latitude,r.longitude,m.cuisine,m.location,
+      SELECT v.startTime,v.photoCount,v.restaurantId restaurantID,r.name,r.latitude,r.longitude,
+             coalesce(nullif(r.cuisine,''),m.cuisine) cuisine,m.location,
              CASE WHEN m.id IS NOT NULL THEN coalesce(v.awardAtVisit,m.award) END award
       FROM visits v LEFT JOIN restaurants r ON v.restaurantId=r.id LEFT JOIN michelin_restaurants m ON m.id=v.restaurantId
       WHERE v.status='confirmed' \(period) ORDER BY v.startTime,v.id
@@ -188,11 +187,9 @@ struct JournalStats: Sendable {
         topRestaurantID: favorite?.key, topVisitCount: favorite?.value ?? 0)
     }
     result.uniqueRestaurants = result.restaurants.count + missingRestaurantVisits.count
-    result.newRestaurants =
-      result.restaurants.values.count { $0.count == 1 }
-      + missingRestaurantVisits.values.count { $0 == 1 }
+    // The first visit to each restaurant in the selected period is a discovery.
     result.returningVisits =
-      result.years.values.reduce(0) { $0 + $1.visits } - result.newRestaurants
+      result.years.values.reduce(0) { $0 + $1.visits } - result.uniqueRestaurants
     result.favorite = result.restaurants.values.lazy.filter { $0.count > 1 }.min {
       $0.count == $1.count
         ? $1.id.utf8.lexicographicallyPrecedes($0.id.utf8) : $0.count > $1.count
@@ -217,6 +214,7 @@ struct JournalStats: Sendable {
       groups[key] = (name, (old?.count ?? 0) + total)
     }
     var names = [String: String]()
+    var countryNames = [String: String]()
     var order = [String]()
     for group in groups.sorted(by: {
       $0.value.count == $1.value.count
@@ -227,30 +225,33 @@ struct JournalStats: Sendable {
       if names[locality.key] == nil {
         names[locality.key] = display
         order.append(display)
-        if let country = locality.country { result.countries.insert(country.lowercased()) }
+      }
+      if let country = locality.country {
+        let key = country.lowercased()
+        let name = countryNames[key] ?? country
+        countryNames[key] = name
+        result.countries[name, default: 0] += group.value.count
       }
       result.cities[display, default: 0] += group.value.count
     }
     result.topCities = Array(
       order.map { Ranked(label: $0, count: result.cities[$0] ?? 0) }
         .sorted { $0.count > $1.count }.prefix(10))
+    result.guideRestaurants = awardsByRestaurant.count
     var awardTypes = [String: Award]()
     for (id, visits) in awardsByRestaurant {
-      var isStarred = false
+      var isGreen = false
       for (award, count) in visits {
         result.guideVisits += count
         let category = awardTypes[award] ?? Award(award)
         awardTypes[award] = category
         if let bucket = category.bucket {
           result.awards[bucket, default: [:]][id, default: 0] += count
-          result.distinctAwards[bucket, default: 0] += 1
         }
-        if category.isStarred { isStarred = true }
-        if category.isGreen { result.green += count }
+        if category.isGreen { isGreen = true }
         result.stars += category.stars * count
-        result.accumulatedDistinctStars += category.stars
       }
-      if isStarred { result.starredRestaurants += 1 }
+      if isGreen { result.green += 1 }
     }
     return result
   }

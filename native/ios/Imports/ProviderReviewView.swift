@@ -325,14 +325,13 @@ struct ProviderReviewView: View {
             candidates, provider: provider, dismiss: dismiss, database: store.database)
           return (completed, candidates.filter { !$0.located && !completed.contains($0.id) }.count)
         }
-        store.changed()
-        let reviewed = Set(rows.map(\.id))
-        bookings?.removeAll { reviewed.contains($0.id) }
+        if !completed.isEmpty { store.changed() }
+        bookings?.removeAll { completed.contains($0.id) }
         message =
           dismiss ? "Dismissed \(completed.count)." : "Processed \(completed.count) reservations."
         if !dismiss && unavailable > 0 {
           message =
-            "\(completed.count) processed. \(unavailable) skipped because a location could not be found."
+            "\(completed.count) processed. Location unavailable for \(unavailable). Try approving again later."
         }
       } catch { self.error = error.localizedDescription }
     }

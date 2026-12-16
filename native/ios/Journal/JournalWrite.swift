@@ -7,15 +7,25 @@ enum JournalWrite {
 
   static func register(_ db: SQLiteConnection, _ place: JournalPlace) throws {
     try db.execute(
-      "INSERT OR IGNORE INTO restaurants(id,name,latitude,longitude) VALUES(?,?,?,?)",
-      [.text(place.id), .text(place.name), .real(place.latitude), .real(place.longitude)])
+      """
+      INSERT INTO restaurants(id,name,latitude,longitude,address,cuisine,phone,website,priceLevel,notes)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING
+      """,
+      [
+        .text(place.id), .text(place.name), .real(place.latitude), .real(place.longitude),
+        optional(place.address), optional(place.cuisine), optional(place.phone), optional(place.website),
+        place.price.map { .integer(Int64($0)) } ?? .null, optional(place.notes),
+      ])
   }
 
-  static func award(_ db: SQLiteConnection, restaurantID: String, date: Date) throws -> SQLValue {
+  static func award(
+    _ db: SQLiteConnection, restaurantID: String, date: Date, latitude: Double, longitude: Double
+  ) throws -> SQLValue {
     guard restaurantID.hasPrefix("michelin-"), let id = Int64(restaurantID.dropFirst(9)) else {
       return .null
     }
-    let year = SQLValue.integer(Int64(Calendar.current.component(.year, from: date)))
+    let calendar = JournalTimeZone.calendar(latitude: latitude, longitude: longitude)
+    let year = SQLValue.integer(Int64(calendar.component(.year, from: date)))
     let row = try db.rows(
       """
       SELECT distinction,green_star FROM catalog.restaurant_awards WHERE restaurant_id=?
@@ -27,16 +37,23 @@ enum JournalWrite {
     return optional(labels.joined(separator: ", "))
   }
 
+  static func award(_ db: SQLiteConnection, place: JournalPlace, date: Date) -> SQLValue {
+    // A missing historical catalog must not prevent saving a visit.
+    (try? award(
+      db, restaurantID: place.id, date: date, latitude: place.latitude, longitude: place.longitude
+    )) ?? .null
+  }
+
   static func confirm(_ db: SQLiteConnection, visitID: String, date: Date, place: JournalPlace)
     throws
   {
     try register(db, place)
     try db.execute(
-      "UPDATE visits SET restaurantId=?,status='confirmed',awardAtVisit=?,updatedAt=? WHERE id=? AND status='pending'",
-      [
-        .text(place.id), (try? award(db, restaurantID: place.id, date: date)) ?? .null, now,
-        .text(visitID),
-      ])
+      """
+      UPDATE visits SET restaurantId=?1,status='confirmed',
+        awardAtVisit=CASE WHEN restaurantId=?1 THEN coalesce(awardAtVisit,?2) ELSE ?2 END,
+        updatedAt=?3 WHERE id=?4 AND status='pending'
+      """, [.text(place.id), award(db, place: place, date: date), now, .text(visitID)])
   }
 
   static func manual(_ db: SQLiteConnection, place: JournalPlace, date: Date, notes: String) throws
@@ -51,7 +68,7 @@ enum JournalWrite {
       [
         .text("manual-\(UUID().uuidString)"), .text(place.id), .text(place.id), .integer(ms),
         .integer(ms + 3_600_000), .real(place.latitude), .real(place.longitude), optional(notes),
-        (try? award(db, restaurantID: place.id, date: date)) ?? .null, now,
+        award(db, place: place, date: date), now,
       ])
   }
 
@@ -73,11 +90,36 @@ enum JournalWrite {
       """
       UPDATE visits AS t SET startTime=min(t.startTime,s.startTime),endTime=max(t.endTime,s.endTime),
       centerLat=coalesce(p.lat,t.centerLat),centerLon=coalesce(p.lon,t.centerLon),photoCount=p.n,
+      notes=CASE WHEN coalesce(s.notes,'')='' OR t.notes=s.notes THEN t.notes
+                 WHEN coalesce(t.notes,'')='' THEN s.notes ELSE t.notes||char(10,10)||s.notes END,
       foodProbable=max(s.foodProbable,t.foodProbable,coalesce(p.food,0)),updatedAt=?
       FROM visits s,(SELECT count(*) n,avg(CASE WHEN longitude IS NOT NULL THEN latitude END) lat,
         avg(CASE WHEN latitude IS NOT NULL THEN longitude END) lon,max(foodDetected) food FROM photos WHERE visitId=?) p
       WHERE t.id=? AND s.id=?
       """, [now, .text(target)] + ids)
+    // Keep the event and its export receipt together. Never mark an unrelated event as ours.
+    try db.execute(
+      """
+      UPDATE visits AS t SET calendarEventId=s.calendarEventId,
+        calendarEventTitle=coalesce(s.calendarEventTitle,t.calendarEventTitle),
+        calendarEventLocation=coalesce(s.calendarEventLocation,t.calendarEventLocation),
+        calendarEventIsAllDay=coalesce(s.calendarEventIsAllDay,t.calendarEventIsAllDay),
+        exportedToCalendarId=s.exportedToCalendarId
+      FROM visits s WHERE t.id=? AND s.id=? AND s.calendarEventId IS NOT NULL
+        AND (t.calendarEventId IS NULL OR (t.calendarEventId=s.calendarEventId
+          AND t.exportedToCalendarId IS NULL AND s.exportedToCalendarId IS NOT NULL))
+      """, ids)
+    // If both visits have different events, retain the second export for Remove Exported Events.
+    // Use the same receipt as PalateCalendar.ExportIntent for a visit that disappeared during export.
+    try db.execute(
+      """
+      INSERT OR IGNORE INTO app_metadata(key,value)
+      SELECT 'calendar_export_intent:'||s.id, json_object(
+        'visitID',s.id,'calendarID',s.exportedToCalendarId,'title',coalesce(s.calendarEventTitle,''),
+        'startMs',s.startTime,'eventID',s.calendarEventId)
+      FROM visits t JOIN visits s ON s.id=?2 WHERE t.id=?1
+        AND s.exportedToCalendarId IS NOT NULL AND s.calendarEventId<>t.calendarEventId
+      """, ids)
     try db.execute(
       "INSERT OR IGNORE INTO visit_suggested_restaurants SELECT ?,restaurantId,distance FROM visit_suggested_restaurants WHERE visitId=?",
       ids)

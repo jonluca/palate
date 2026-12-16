@@ -70,9 +70,12 @@ import SwiftUI
   }
 
   var monthly: some View {
-    let months = Calendar.current.shortMonthSymbols
+    // Stats stores Gregorian months and the chart has exactly twelve columns.
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.locale = .current
+    let months = calendar.shortMonthSymbols
     let totals = stats.months.reduce(into: [Int](repeating: 0, count: 12)) { values, pair in
-      values[Calendar.current.component(.month, from: pair.key) - 1] += pair.value
+      values[calendar.component(.month, from: pair.key) - 1] += pair.value
     }
     let maximum = max(1, totals.max() ?? 1)
     return Self.panel("Monthly Visits", "chart.bar.fill", Self.amber) {
@@ -99,7 +102,7 @@ import SwiftUI
               ).lineLimit(1)
                 .minimumScaleFactor(0.65)
             }.frame(maxWidth: .infinity).accessibilityElement(children: .ignore).accessibilityLabel(
-              "\(months[i]), \(totals[i]) visits")
+              "\(months[i]), \(JournalStats.visitCount(totals[i]))")
           }
         }.padding(.vertical, 4)
         Divider()
@@ -123,7 +126,7 @@ import SwiftUI
               Text(stats.stars.formatted()).font(.title2.bold()).foregroundStyle(Self.amber)
               Self.caption("stars earned")
             }
-            Text(stats.starredRestaurants.formatted()).font(.title3.bold())
+            Text(stats.guideRestaurants.formatted()).font(.title3.bold())
             Self.caption("restaurants")
           }
         }.padding(16).background(
@@ -134,12 +137,9 @@ import SwiftUI
           ForEach(Self.awards, id: \.self) { name in
             if let places = stats.awards[name] {
               if interactive {
-                JournalStatsAwardRow(
-                  name: name, places: places, unique: stats.distinctAwards[name] ?? 0, year: year)
+                JournalStatsAwardRow(name: name, places: places, year: year)
               } else {
-                JournalStatsAwardRow.label(
-                  name, places, stats.distinctAwards[name] ?? places.count, false, nil
-                ).padding(.vertical, 8)
+                JournalStatsAwardRow.label(name, places, false, nil).padding(.vertical, 8)
               }
               Divider()
             }
@@ -180,7 +180,7 @@ import SwiftUI
         VStack(spacing: 5) {
           LabeledContent(
             item.label.components(separatedBy: ", ").first ?? item.label,
-            value: visitCount(item.count)
+            value: JournalStats.visitCount(item.count)
           ).font(.subheadline)
           ProgressView(value: Double(item.count), total: Double(max(1, cities.first?.count ?? 1)))
             .tint(.mint)
@@ -198,9 +198,6 @@ import SwiftUI
   private func tag(_ item: JournalStats.Ranked) -> some View {
     Text("\(item.label)  \(item.count)").font(.subheadline.weight(.medium)).padding(.horizontal, 9)
       .padding(.vertical, 7).background(.pink.opacity(0.12), in: .capsule)
-  }
-  func visitCount(_ value: Int) -> String {
-    "\(value.formatted()) \(value == 1 ? "visit" : "visits")"
   }
   var diningTimes: some View {
     let total = max(1, stats.meals.values.reduce(0, +))
@@ -253,7 +250,7 @@ import SwiftUI
       .frame(width: 84, height: 84).foregroundStyle(color).background(
         color.opacity(0.15), in: .circle)
       Text(label).font(.subheadline.weight(.semibold))
-      Text(visitCount(n)).font(.caption).foregroundStyle(.secondary)
+      Text(JournalStats.visitCount(n)).font(.caption).foregroundStyle(.secondary)
     }.frame(maxWidth: .infinity)
   }
   var photography: some View {
@@ -269,7 +266,7 @@ import SwiftUI
       if stats.maxPhotos > 0 {
         Label("Most Photographed", systemImage: "camera.fill").font(.caption).foregroundStyle(
           .secondary)
-        LabeledContent(stats.mostPhotographed, value: "\(stats.maxPhotos) photos")
+        LabeledContent(stats.mostPhotographed, value: JournalStats.countLabel(stats.maxPhotos, "photo", "photos"))
       }
     }
   }
@@ -356,7 +353,7 @@ import SwiftUI
 
 private struct JournalStatsAwardRow: View {
   @Environment(PalateStore.self) private var store
-  let name: String, places: [String: Int], unique: Int, year: Int
+  let name: String, places: [String: Int], year: Int
   @State private var rows: [JournalPlace] = []
   @State private var error: String?
   @State private var expanded = false
@@ -366,7 +363,7 @@ private struct JournalStatsAwardRow: View {
       Button {
         withAnimation { expanded.toggle() }
       } label: {
-        Self.label(name, places, unique, true, expanded)
+        Self.label(name, places, true, expanded)
       }.buttonStyle(.plain)
       if expanded {
         ScrollView {
@@ -409,11 +406,12 @@ private struct JournalStatsAwardRow: View {
     }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error))
   }
   static func label(
-    _ name: String, _ places: [String: Int], _ unique: Int, _ interactive: Bool, _ expanded: Bool?
+    _ name: String, _ places: [String: Int], _ interactive: Bool, _ expanded: Bool?
   )
     -> some View
   {
     let visits = places.values.reduce(0, +)
+    let unique = places.count
     return HStack {
       Image(
         systemName: name.contains("Star")

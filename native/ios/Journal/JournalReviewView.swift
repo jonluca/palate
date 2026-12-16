@@ -27,7 +27,7 @@ struct JournalReviewView: View {
   @State private var ahead = JournalPreviewWindow()
   private var exactCount: Int { queue?.exactCount ?? 0 }
   private var manifest: JournalReviewManifest? { queue?.manifest }
-  @State private var approve = false
+  @State private var approvalTargets: [JournalReviewManifest.Entry]?
   @State private var pending = false
   @State private var rowActions = [String: Bool]()
   @State private var error: String?
@@ -139,10 +139,14 @@ struct JournalReviewView: View {
     .modifier(PhotoPreheatWindow(window: ahead, scope: "journal.review"))
     .modifier(JournalPageTask(request: { request }) { await load($0) })
     .refreshable { await retry() }
-    .alert("Approve All Exact Matches", isPresented: $approve) {
+    .alert(
+      "Approve All Exact Matches",
+      isPresented: Binding(
+        get: { approvalTargets != nil }, set: { if !$0 { approvalTargets = nil } }),
+      presenting: approvalTargets
+    ) { records in
       Button("Cancel", role: .cancel) {}
       Button("Approve All") {
-        let records = manifest?.exact ?? []
         run(
           message:
             "Confirmed \(records.count.formatted()) \(records.count == 1 ? "visit" : "visits").",
@@ -151,9 +155,9 @@ struct JournalReviewView: View {
           try JournalReviewManifest.approve($0, records: records)
         }
       }
-    } message: {
+    } message: { records in
       Text(
-        "This will confirm \(exactCount.formatted()) \(exactCount == 1 ? "visit" : "visits") where the calendar event name matches a Michelin restaurant."
+        "This will confirm \(records.count.formatted()) \(records.count == 1 ? "visit" : "visits") where the calendar event name matches a Michelin restaurant."
       )
     }
     .modifier(JournalErrorModifier(message: $error))
@@ -167,7 +171,7 @@ struct JournalReviewView: View {
       }
       if exactCount > 1 {
         Button {
-          approve = true
+          approvalTargets = manifest?.exact
         } label: {
           Label(
             "Approve All Exact Matches (\(exactCount.formatted()))",
@@ -374,7 +378,8 @@ struct JournalReviewView: View {
     rows.removeAll { removing.contains($0.id) }
     if canPatch, let queue {
       let remaining = queue.manifest.removing(removing)
-      self.queue = JournalReviewQueue(manifest: remaining, filter: request.filter)
+      self.queue = JournalReviewQueue(
+        manifest: remaining, filter: request.filter, restoredID: queue.restoredID)
       loadedKeys -= queue.keys.prefix(loadedKeys).count { removing.contains($0.id) }
       // A large bulk approval can remove the entire loaded range. Let the
       // screen task refill it even when there is no visible row to prefetch.
@@ -405,6 +410,7 @@ struct JournalReviewView: View {
     let previous = reuse && !append ? Array(rows.prefix(64)) : []
     let offset = append ? loadedKeys : 0
     let restored = append ? nil : feedback.restoredID
+    let keepVisible = restored ?? (pages.displayed?.filter == key.filter ? queue?.restoredID : nil)
     do {
       let (list, page, end) = try await store.database.read { db in
         try Task.checkCancellation()
@@ -413,7 +419,7 @@ struct JournalReviewView: View {
           list = cached
         } else {
           let manifest = try cached?.manifest ?? JournalReviewManifest.load(db)
-          list = JournalReviewQueue(manifest: manifest, filter: key.filter)
+          list = JournalReviewQueue(manifest: manifest, filter: key.filter, restoredID: keepVisible)
         }
         let restoreIndex = restored.flatMap { id in list.keys.firstIndex { $0.id == id } }
         let end = min(list.keys.count, max(key.count, (restoreIndex ?? -1) + 1))

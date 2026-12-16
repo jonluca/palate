@@ -50,7 +50,38 @@ enum JournalPagingTests {
     let food = JournalReviewQueue(manifest: all, filter: .init(food: true, restaurant: true))
     let reused = try food.page(db, range: food.keys.indices, previous: firstRows)
     precondition(reused.map(\.id) == food.keys.map(\.id) && reused.first?.exact?.id == "A")
-    precondition(reused.dropFirst().allSatisfy { $0.options.recommended?.id == "A" })
+    precondition(
+      reused.dropFirst().allSatisfy { $0.options.recommended?.id == ($0.visit.restaurantID ?? "A") })
+    // Undo kept B on this visit. Review must offer it even though the only suggestion was A.
+    let restored = reused.first { $0.id == "v001" }!
+    precondition(restored.options.places.contains { $0.id == "B" }, "Saved B missing after Undo")
+    try db.execute("UPDATE visits SET calendarEventTitle='Guide A' WHERE id='v001'")
+    try db.execute("DELETE FROM visit_suggested_restaurants WHERE visitId='v010'")
+    let current = try JournalReviewManifest.load(db)
+    precondition(current.exact.map(\.id) == ["v007"], "Bulk approval would replace saved B with A")
+    let refreshed = JournalReviewQueue(
+      manifest: current, filter: .init(food: false, restaurant: false))
+    let cards = try refreshed.page(db, range: refreshed.keys.indices, previous: [])
+    let conflicting = cards.first { $0.id == "v001" }!
+    precondition(conflicting.options.recommended?.id == "A")
+    precondition(conflicting.choice(in: conflicting.options, selectedID: nil)?.id == "B")
+    precondition(conflicting.choice(in: conflicting.options, selectedID: "A")?.id == "A")
+    let primaryOnly = cards.first { $0.id == "v010" }!
+    precondition(primaryOnly.choice(in: primaryOnly.options, selectedID: nil)?.id == "A")
+
+    // The user can return a visit to Review while an older approval prompt is open.
+    try db.execute("UPDATE visits SET restaurantId='B' WHERE id='v007'")
+    do {
+      try db.transaction { try JournalReviewManifest.approve(db, records: current.exact) }
+      preconditionFailure("Stale approval replaced a newer restaurant selection")
+    } catch is StorageError {}
+    let pending = try JournalVisitDetails.load(db, id: "v007")!
+    precondition(pending.visit.status == "pending" && pending.visit.restaurantID == "B")
+    let afterUndo = try JournalReviewManifest.load(db)
+    let restoredQueue = JournalReviewQueue(
+      manifest: afterUndo, filter: .init(food: true, restaurant: true), restoredID: "v007")
+    precondition(restoredQueue.exactCount == 0 && restoredQueue.keys.first?.id == "v007")
+    precondition(restoredQueue.keys.dropFirst().allSatisfy(\.food))
     precondition(JournalNearby.nameKey("東京") != JournalNearby.nameKey("寿司"))
     print("Passed page retries, stale reads, refresh depth and Review filtering")
   }

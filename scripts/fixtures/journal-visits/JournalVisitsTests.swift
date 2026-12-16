@@ -12,6 +12,7 @@ struct JournalVisitsTests {
     try db.script(
       """
       ALTER TABLE visits ADD COLUMN awardAtVisit TEXT;
+      ALTER TABLE visits ADD COLUMN exportedToCalendarId TEXT;
       ALTER TABLE photos ADD COLUMN mediaType TEXT;
       ALTER TABLE photos ADD COLUMN duration REAL;
       ALTER TABLE photos ADD COLUMN allLabels TEXT;
@@ -91,6 +92,8 @@ struct JournalVisitsTests {
     precondition(nearby.choice(selectedID: "C")?.id == "C")
     try JournalPagingTests.run(db)
     try JournalPhotoTests.run(db)
+    try JournalMutationTests.run(db)
+    try JournalStatsTests.run(db)
     print("Passed visit paging, venue time, media, restaurant selection, Undo and award checks")
   }
 }

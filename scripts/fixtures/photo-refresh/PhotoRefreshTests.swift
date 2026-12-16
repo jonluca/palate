@@ -1,3 +1,4 @@
+import BatchAssetInfoCore
 import Foundation
 
 @main
@@ -81,5 +82,40 @@ struct PhotoRefreshTests {
     let next = try await PhotoLibraryReader.read { 43 }
     precondition(next == 43)
     print("Passed unresponsive read deadline, late result isolation and retry")
+
+    let analyzer = PhotoFoodAnalyzer()
+    typealias Callback = @Sendable ([PhotoAssetClassificationOutcome]) -> Void
+    let (callbacks, pendingPage) = AsyncStream<Callback>.makeStream()
+    let (cancellations, cancelled) = AsyncStream<Void>.makeStream()
+    let analysis = Task {
+      try await analyzer.classifyPage { @Sendable complete in
+        pendingPage.yield(complete)
+      } cancel: { @Sendable in
+        cancelled.yield()
+      }
+    }
+    var pages = callbacks.makeAsyncIterator()
+    let finishLate = await pages.next()!
+    analysis.cancel()
+    do {
+      _ = try await PhotoLibraryReader.read(timeout: .seconds(2)) { try await analysis.value }
+      preconditionFailure("Cancelling analysis must release the caller without a completion")
+    } catch is CancellationError {
+    } catch PhotoScanError.libraryUnresponsive {
+      finishLate([])
+      preconditionFailure("Pause still waits for the classification callback")
+    }
+    cancelled.finish()
+    var stops = cancellations.makeAsyncIterator()
+    let stopped = await stops.next() != nil
+    precondition(stopped)
+    let retried = try await analyzer.classifyPage { @Sendable complete in
+      finishLate([.failure(assetId: "late", message: "cancelled")])
+      complete([.failure(assetId: "new", message: "unavailable")])
+    } cancel: { @Sendable in
+      preconditionFailure("Completed analysis was cancelled")
+    }
+    precondition(retried.map(\.assetId) == ["new"])
+    print("Passed cancellation during food analysis, late result isolation and retry")
   }
 }

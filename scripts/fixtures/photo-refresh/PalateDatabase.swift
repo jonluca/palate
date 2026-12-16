@@ -11,6 +11,10 @@ actor PalateDatabase {
     try db.execute("INSERT INTO app_metadata VALUES('photo_library_change_checkpoint','broken')")
   }
 
+  func read<T: Sendable>(_ body: @Sendable (SQLiteConnection) throws -> T) throws -> T {
+    try body(db)
+  }
+
   func write<T: Sendable>(_ body: @Sendable (SQLiteConnection) throws -> T) throws -> T {
     try db.transaction { try body(db) }
   }
