@@ -17,6 +17,8 @@ struct JournalReviewView: View {
   @AppStorage("reviewRestaurantMatchesFilter") private var match = "on"
   @AppStorage("reviewFiltersCollapsed") private var collapsed = true
   @AppStorage("hideUndoBar") private var hideUndo = false
+  @AppStorage("fastAnimations") private var fast = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private typealias Pages = JournalPageWindow<JournalReviewQueue.Filter>
   @State private var pages = Pages()
   @State private var queue: JournalReviewQueue?
@@ -72,14 +74,18 @@ struct JournalReviewView: View {
             row: item.value,
             searchMaps: queue?.eligibleMaps.contains(visit.id) == true,
             loadingAction: rowActions[visit.id],
+            motion: ReviewMotion(fast: fast, reduceMotion: reduceMotion),
             visible: { size in
               ahead.update(rows: rows, at: item.index, size: size, preview: \.preview)
             }, openVisit: { visitDetail = JournalReviewRoute(visit.id) },
             openPhoto: { visitDetail = JournalReviewRoute(visit.id, asset: $0) },
             openRestaurant: { restaurantDetail = $0 },
             find: { searchVisit = item.value },
-            apply: { confirm, place in update(visit, confirm: confirm, place: place) }
+            apply: { confirm, place, swipe in
+              update(visit, confirm: confirm, place: place, swipe: swipe)
+            }
           ).onAppear { requestNextPage(near: item.index) }
+            .disabled(pending || placeholder)
             .journalListCard()
         }
         if pages.hasFailed(request) && more {
@@ -97,12 +103,16 @@ struct JournalReviewView: View {
         .environment(\.defaultMinListRowHeight, 0)
         .onChange(of: exactCount) { previous, current in
           if previous > 0 && current == 0 {
-            withAnimation { proxy.scrollTo("review.header", anchor: .top) }
+            withAnimation(fast || reduceMotion ? nil : .default) {
+              proxy.scrollTo("review.header", anchor: .top)
+            }
           }
         }
         .onChange(of: scrollTarget) { _, id in
           if let id {
-            withAnimation { proxy.scrollTo(id, anchor: .init(x: 0.5, y: 0.3)) }
+            withAnimation(fast || reduceMotion ? nil : .default) {
+              proxy.scrollTo(id, anchor: .init(x: 0.5, y: 0.3))
+            }
             scrollTarget = nil
           }
         }
@@ -172,7 +182,9 @@ struct JournalReviewView: View {
         VStack(alignment: .leading, spacing: 0) {
           Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            withAnimation(.easeInOut(duration: 0.2)) { collapsed.toggle() }
+            withAnimation(fast || reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+              collapsed.toggle()
+            }
           } label: {
             HStack {
               Label(
@@ -273,11 +285,17 @@ struct JournalReviewView: View {
     }
   }
 
-  private func update(_ v: JournalVisit, confirm: Bool, place: JournalPlace?) {
-    guard !confirm || place != nil else { return }
+  private func update(
+    _ v: JournalVisit, confirm: Bool, place: JournalPlace?, swipe: ReviewSwipeState? = nil
+  ) {
+    guard !confirm || place != nil else {
+      swipe?.restore()
+      return
+    }
     run(
       undoVisit: v, message: place.map { "Confirmed \($0.name)" } ?? "Visit skipped",
-      confirm: confirm, removing: [v.id], event: confirm ? "visit_confirmed" : "visit_rejected"
+      confirm: confirm, removing: [v.id], event: confirm ? "visit_confirmed" : "visit_rejected",
+      swipe: swipe
     ) {
       db in
       if confirm, let place {
@@ -294,12 +312,18 @@ struct JournalReviewView: View {
   }
   private func run(
     undoVisit: JournalVisit? = nil, message: String = "", confirm: Bool? = nil,
-    removing: Set<String> = [], event: String? = nil,
+    removing: Set<String> = [], event: String? = nil, swipe: ReviewSwipeState? = nil,
     _ body: @escaping @Sendable (SQLiteConnection) throws -> Void
   ) {
-    guard !pending else { return }
+    guard !pending else {
+      swipe?.restore()
+      return
+    }
     if let id = undoVisit?.id, let confirm {
-      guard rowActions[id] == nil else { return }
+      guard rowActions[id] == nil else {
+        swipe?.restore()
+        return
+      }
       rowActions[id] = confirm
     } else {
       guard rowActions.isEmpty else { return }
@@ -311,11 +335,17 @@ struct JournalReviewView: View {
         if let id = undoVisit?.id { rowActions.removeValue(forKey: id) } else { pending = false }
       }
       do {
-        let stamp = try await store.database.write { db -> Int? in
+        // Save during the exit. Keep the card displaced until both have finished.
+        async let saved = store.database.write { db -> Int? in
           try body(db)
           guard let undoVisit else { return nil }
           return try db.rows("SELECT updatedAt FROM visits WHERE id=?", [.text(undoVisit.id)])
             .first?.int("updatedAt")
+        }
+        await swipe?.finishExit()
+        let stamp = try await saved
+        withAnimation(swipe?.removal) {
+          removeReviewed(removing, revision: previous)
         }
         if undoVisit == nil {
           toasts.show(message)
@@ -323,24 +353,9 @@ struct JournalReviewView: View {
           feedback.notice = ReviewNotice(
             text: message, confirm: confirm ?? true, visit: undoVisit, stamp: stamp)
         }
-        let canPatch =
-          !removing.isEmpty && store.revision == previous && pages.displayed == request
-        store.changed()
-        if canPatch, let queue {
-          let remaining = queue.manifest.removing(removing)
-          self.queue = JournalReviewQueue(manifest: remaining, filter: request.filter)
-          rows.removeAll { removing.contains($0.id) }
-          loadedKeys -= queue.keys.prefix(loadedKeys).count { removing.contains($0.id) }
-          // A large bulk approval can remove the entire loaded range. Let the
-          // screen task refill it even when there is no visible row to prefetch.
-          if !more || loadedKeys >= 8 {
-            var patched = request
-            patched.count = max(64, loadedKeys)
-            pages.succeed(patched)
-          }
-        }
         if let event { PalateReporting.event(event) }
       } catch {
+        swipe?.restore()
         if undoVisit == nil {
           toasts.show("Failed to confirm visits. Please try again.", failed: true)
         } else {
@@ -349,6 +364,28 @@ struct JournalReviewView: View {
       }
     }
   }
+
+  private func removeReviewed(_ removing: Set<String>, revision: Int) {
+    let canPatch =
+      !removing.isEmpty && store.revision == revision && pages.displayed == request
+    store.changed()
+    // A refresh or a second save may have invalidated the page. A successful
+    // decision still leaves the visible list, even if the next read fails.
+    rows.removeAll { removing.contains($0.id) }
+    if canPatch, let queue {
+      let remaining = queue.manifest.removing(removing)
+      self.queue = JournalReviewQueue(manifest: remaining, filter: request.filter)
+      loadedKeys -= queue.keys.prefix(loadedKeys).count { removing.contains($0.id) }
+      // A large bulk approval can remove the entire loaded range. Let the
+      // screen task refill it even when there is no visible row to prefetch.
+      if !more || loadedKeys >= 8 {
+        var patched = request
+        patched.count = max(64, loadedKeys)
+        pages.succeed(patched)
+      }
+    }
+  }
+
   private func requestNextPage(near index: Int) {
     guard more else { return }
     pages.advance(near: index, loadedCount: loadedKeys, request: request)

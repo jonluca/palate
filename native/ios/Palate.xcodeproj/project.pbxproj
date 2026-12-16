@@ -92,6 +92,7 @@
 		7CB7FD34162F407C3DB8F617 /* JournalRead.swift in Sources */ = {isa = PBXBuildFile; fileRef = 564F1B3741ED3F4008FEAE8E /* JournalRead.swift */; };
 		7EE1D9EE644478410162E6CA /* CalendarVisitEventQueryWindowPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18F38AB10BB56C14ADA0C979 /* CalendarVisitEventQueryWindowPlanner.swift */; };
 		7FA2DD14DF4FCE8F821373F1 /* OnboardingCalendars.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A63CD2191314D9332C6E15E /* OnboardingCalendars.swift */; };
+		7FB3E94F2ABBA8AC20E56B20 /* ReviewSwipe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 483572C1A6B7CD3F31E86F8F /* ReviewSwipe.swift */; };
 		805036A22526506B3F19BB6D /* CalendarDeleteMutation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 445CEFB2FC72568542B33175 /* CalendarDeleteMutation.swift */; };
 		82872C31BE8AB2908D92DF17 /* CalendarEventKitMutationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FFDFF52460C99CA05AA7B8D /* CalendarEventKitMutationError.swift */; };
 		83718DFD1F3FEA6EF2A58665 /* CalendarMatchingRegularExpression.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD9DF076B85B75CEEFA9666 /* CalendarMatchingRegularExpression.swift */; };
@@ -141,6 +142,7 @@
 		C706ED4B4199EE352DB46DB7 /* JournalStats+insights.swift in Sources */ = {isa = PBXBuildFile; fileRef = B22615E91B4F60C7D88D74B0 /* JournalStats+insights.swift */; };
 		CA4BD8A572D8576DBC852F9F /* GuideUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1584B385E761025C49F5CFC /* GuideUpdates.swift */; };
 		CC883D83FFD6741954118829 /* PalateDatabase+migration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A288C5FD96A31EC35EF59F69 /* PalateDatabase+migration.swift */; };
+		CCD8A822AC8D4D63B5637AEB /* ReviewSwipeState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1739F2CE44D711AAF772F6C9 /* ReviewSwipeState.swift */; };
 		CD21AD88E0C3354A10FC0EF4 /* ReservationImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E42092837FDED4F3DD2FADB4 /* ReservationImport.swift */; };
 		CF0F989A77B18CF1AD289B4E /* JournalQuickActionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0A94C0EB525D3549F922284 /* JournalQuickActionsView.swift */; };
 		D1356B1BA0F5E8CD81197810 /* JournalPhotoStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70A1BFD3864FFE054B0D8EFE /* JournalPhotoStrip.swift */; };
@@ -152,8 +154,10 @@
 		D9577388B0996D7A5D00B6EF /* JournalReviewQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD6358DF374F8F9160A74618 /* JournalReviewQueue.swift */; };
 		DA64C0B092F55746B2A84197 /* CalendarImportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F88CA3B8E31D09E07660B1FF /* CalendarImportView.swift */; };
 		DD27AAB204E8CA6CE9FC6DB0 /* RestaurantGuideCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17366538A71C5E1560BDD472 /* RestaurantGuideCards.swift */; };
+		DDCF2F285AA552F789CDB88D /* ReviewMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AD799C9981E35667E46C656 /* ReviewMotion.swift */; };
 		DE6045597F313794036997EA /* JournalPlaceRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 570705EA9067E4DF250E78EB /* JournalPlaceRow.swift */; };
 		DFAEEA67323906CFE2759518 /* CalendarDeleteMutationOutcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3495DAE82DD7897A8F423E9F /* CalendarDeleteMutationOutcome.swift */; };
+		E0352BCE81B9408C9AF40BA8 /* ReviewSwipeTrack.swift in Sources */ = {isa = PBXBuildFile; fileRef = A097CCD1DDE8F1015A5FE941 /* ReviewSwipeTrack.swift */; };
 		E4CBC1154A83708F736BFC95 /* JournalRestaurantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39D5150056B9D293BC95FBBA /* JournalRestaurantView.swift */; };
 		E513A9E8DCF5C1D3442B98C1 /* CalendarMatchingEventEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 872F25472D4192DAE75C1113 /* CalendarMatchingEventEvaluator.swift */; };
 		E66DB3001366AE1708BC1C3D /* JournalHostingController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8757ACC9832D250B3E1743CC /* JournalHostingController.swift */; };
@@ -189,6 +193,7 @@
 		11915A096D0DA67F4567261F /* ReservationGuideReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReservationGuideReader.swift; sourceTree = "<group>"; };
 		1449683840625B7C26CB276C /* JournalWrite+photos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "JournalWrite+photos.swift"; sourceTree = "<group>"; };
 		17366538A71C5E1560BDD472 /* RestaurantGuideCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestaurantGuideCards.swift; sourceTree = "<group>"; };
+		1739F2CE44D711AAF772F6C9 /* ReviewSwipeState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewSwipeState.swift; sourceTree = "<group>"; };
 		18F38AB10BB56C14ADA0C979 /* CalendarVisitEventQueryWindowPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarVisitEventQueryWindowPlanner.swift; sourceTree = "<group>"; };
 		1C20A1CAE4056B6A67228B01 /* CalendarTitleCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarTitleCleaner.swift; sourceTree = "<group>"; };
 		1D4178E918E830C6F098F273 /* PalateWrapLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PalateWrapLayout.swift; sourceTree = "<group>"; };
@@ -213,6 +218,7 @@
 		461051A731019CCE76319EFA /* ReservationFields.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReservationFields.swift; sourceTree = "<group>"; };
 		46670C89A14497D5459876B2 /* CalendarExportMutation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarExportMutation.swift; sourceTree = "<group>"; };
 		47E60EBD666BB67AC47942A9 /* PalateStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PalateStyle.swift; sourceTree = "<group>"; };
+		483572C1A6B7CD3F31E86F8F /* ReviewSwipe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewSwipe.swift; sourceTree = "<group>"; };
 		4B1B23E62E48C9EC02172F66 /* CalendarJavaScriptWhitespace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarJavaScriptWhitespace.swift; sourceTree = "<group>"; };
 		4B4C8E97118AB30E2610E201 /* SettingsMergeCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsMergeCard.swift; sourceTree = "<group>"; };
 		4CC347BBD67A0C811C1218DD /* JournalWrite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalWrite.swift; sourceTree = "<group>"; };
@@ -225,6 +231,7 @@
 		564F1B3741ED3F4008FEAE8E /* JournalRead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalRead.swift; sourceTree = "<group>"; };
 		570705EA9067E4DF250E78EB /* JournalPlaceRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalPlaceRow.swift; sourceTree = "<group>"; };
 		5A6F6182A72DAB9DA7C7D50C /* PalateDatabase+export.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PalateDatabase+export.swift"; sourceTree = "<group>"; };
+		5AD799C9981E35667E46C656 /* ReviewMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewMotion.swift; sourceTree = "<group>"; };
 		5BD7D09271CE2EB98C829C09 /* SettingsGoogleKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsGoogleKey.swift; sourceTree = "<group>"; };
 		5C312A8AEF6B48CCE3AE11B5 /* ReservationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReservationProvider.swift; sourceTree = "<group>"; };
 		5C52B68F9C35A4B406CDF6C5 /* PalateDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PalateDatabase.swift; sourceTree = "<group>"; };
@@ -275,6 +282,7 @@
 		93F81ED67FCB22AB57F166B6 /* TockReservations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TockReservations.swift; sourceTree = "<group>"; };
 		95E8ABDF8673D0A7A9F91B41 /* ProviderBooking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderBooking.swift; sourceTree = "<group>"; };
 		9A4E4CCE94ED099CC84C85C1 /* GuideDescriptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuideDescriptions.swift; sourceTree = "<group>"; };
+		A097CCD1DDE8F1015A5FE941 /* ReviewSwipeTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewSwipeTrack.swift; sourceTree = "<group>"; };
 		A20B371B6037EDF763844884 /* PalateCalendar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PalateCalendar.swift; sourceTree = "<group>"; };
 		A288C5FD96A31EC35EF59F69 /* PalateDatabase+migration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PalateDatabase+migration.swift"; sourceTree = "<group>"; };
 		A42C5EC15584B4E761CB8A04 /* JournalPlace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalPlace.swift; sourceTree = "<group>"; };
@@ -442,6 +450,10 @@
 				B572049014ACD96C6F1EE87A /* PreparedReviewName.swift */,
 				17366538A71C5E1560BDD472 /* RestaurantGuideCards.swift */,
 				F4285584742A754ACF57E032 /* RestaurantInfoCard.swift */,
+				5AD799C9981E35667E46C656 /* ReviewMotion.swift */,
+				483572C1A6B7CD3F31E86F8F /* ReviewSwipe.swift */,
+				1739F2CE44D711AAF772F6C9 /* ReviewSwipeState.swift */,
+				A097CCD1DDE8F1015A5FE941 /* ReviewSwipeTrack.swift */,
 				93F2912B27390FD31EE01649 /* View+journalListCard.swift */,
 			);
 			path = Journal;
@@ -956,6 +968,10 @@
 				DD27AAB204E8CA6CE9FC6DB0 /* RestaurantGuideCards.swift in Sources */,
 				E9DB099F492F61EA3AB3C296 /* RestaurantInfoCard.swift in Sources */,
 				C2333EAF9E11F4AD2C253299 /* ResyReservations.swift in Sources */,
+				DDCF2F285AA552F789CDB88D /* ReviewMotion.swift in Sources */,
+				7FB3E94F2ABBA8AC20E56B20 /* ReviewSwipe.swift in Sources */,
+				CCD8A822AC8D4D63B5637AEB /* ReviewSwipeState.swift in Sources */,
+				E0352BCE81B9408C9AF40BA8 /* ReviewSwipeTrack.swift in Sources */,
 				57EAC90898D15BF7C2AB764D /* SQLRow.swift in Sources */,
 				13D5C28E463C362B8BA8240B /* SQLValue.swift in Sources */,
 				D26DD4D9477A5EF1538E6ED0 /* SQLiteConnection+distance.swift in Sources */,
@@ -1026,7 +1042,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 96;
+				CURRENT_PROJECT_VERSION = 97;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = F35YQQ5672;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -1103,7 +1119,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 96;
+				CURRENT_PROJECT_VERSION = 97;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = F35YQQ5672;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

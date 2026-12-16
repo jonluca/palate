@@ -21,6 +21,8 @@ struct PalateRootView: View {
   }
   var body: some View {
     @Bindable var selection = navigation
+    // Review controls its own timings so a drag can settle even in fast mode.
+    let skipAnimations = fastAnimations && navigation.tab != .review
     ZStack {
       if !session.ready {
         if let problem = session.error {
@@ -100,7 +102,7 @@ struct PalateRootView: View {
     .modifier(JournalReviewFeedbackOverlay())
     .environment(navigation)
     .transaction {
-      if fastAnimations {
+      if skipAnimations {
         $0.disablesAnimations = true
         $0.animation = nil
       }

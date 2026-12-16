@@ -7,12 +7,13 @@ struct JournalReviewCard: View {
   private var exact: JournalPlace? { row.exact }
   let searchMaps: Bool
   let loadingAction: Bool?
+  let motion: ReviewMotion
   let visible: (CGSize) -> Void
   let openVisit: () -> Void
   let openPhoto: (String) -> Void
   let openRestaurant: (String) -> Void
   let find: () -> Void
-  let apply: (Bool, JournalPlace?) -> Void
+  let apply: (Bool, JournalPlace?, ReviewSwipeState?) -> Void
   @State private var nearby: (request: MapRequest, options: JournalNearby.Options)?
   @State private var selectedID: String?
   @State private var expanded = false
@@ -86,7 +87,7 @@ struct JournalReviewCard: View {
         HStack(spacing: 8) {
           action("Skip", symbol: "xmark", color: .red, loading: loadingAction == false) {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            apply(false, nil)
+            apply(false, nil, nil)
           }
           Spacer(minLength: 0)
           if let choice {
@@ -100,7 +101,7 @@ struct JournalReviewCard: View {
             }.buttonStyle(.plain)
             action("Confirm", symbol: "checkmark", color: .green, loading: loadingAction == true) {
               UINotificationFeedbackGenerator().notificationOccurred(.success)
-              apply(true, choice)
+              apply(true, choice, nil)
             }
           } else {
             action("Find Restaurant", symbol: "magnifyingglass", color: .orange, loading: false) {
@@ -112,12 +113,18 @@ struct JournalReviewCard: View {
       }.padding(16)
     }.palateCard()
       .modifier(
-        ReviewSwipe(state: swipe, enabled: loadingAction == nil, canConfirm: choice != nil) {
+        ReviewSwipe(
+          state: swipe, motion: motion, enabled: loadingAction == nil, choiceID: choice?.id
+        ) {
           confirm in
           UINotificationFeedbackGenerator().notificationOccurred(confirm ? .success : .warning)
-          apply(confirm, confirm ? choice : nil)
+          apply(confirm, confirm ? choice : nil, swipe)
         }
       )
+      .onChange(of: request.snapshot, initial: true) {
+        // A quick Undo can reuse the departing cell for a fresh copy of the same visit.
+        if loadingAction == nil && swipe.isLeaving { swipe = ReviewSwipeState() }
+      }
       .task(id: request) {
         guard request.enabled,
           let places = try? await JournalNearby.shared.places(
@@ -250,68 +257,16 @@ struct JournalReviewCard: View {
   ) -> some View {
     Button(action: { if !swipe.blocksTap { perform() } }) {
       Group {
-        if loading { ProgressView().controlSize(.small) } else { Label(title, systemImage: symbol) }
+        if loading && !swipe.isLeaving {
+          ProgressView().controlSize(.small)
+        } else {
+          Label(title, systemImage: symbol)
+        }
       }
       .font(.subheadline.weight(.medium)).foregroundStyle(color).padding(.horizontal, 14).padding(
         .vertical, 8
       )
       .background(color.opacity(color == .red ? 0.10 : 0.18), in: .capsule)
     }.buttonStyle(.plain)
-  }
-}
-
-/// Review commits at a quarter of the screen width. Keep the drag state off the suggestion rows.
-@MainActor private final class ReviewSwipeState {
-  private var lastDrag: ContinuousClock.Instant?
-  var blocksTap: Bool { lastDrag.map { $0.duration(to: .now) < .milliseconds(250) } ?? false }
-  func dragged() { lastDrag = .now }
-}
-private struct ReviewSwipe: ViewModifier {
-  let state: ReviewSwipeState
-  let enabled: Bool
-  let canConfirm: Bool
-  let commit: (Bool) -> Void
-  @GestureState private var drag: CGFloat = 0
-  @State private var width: CGFloat = 0
-
-  func body(content: Content) -> some View {
-    content.offset(x: drag)
-      .background {
-        if drag != 0 {
-          let confirm = drag > 0
-          HStack {
-            if !confirm { Spacer() }
-            Label(confirm ? "Confirm" : "Skip", systemImage: confirm ? "checkmark" : "xmark")
-              .font(.subheadline.bold()).foregroundStyle(.white)
-            if confirm { Spacer() }
-          }.padding(.horizontal, 20).frame(maxHeight: .infinity)
-            .background(confirm ? Color.green : Color.red)
-            .accessibilityHidden(true)
-        }
-      }.clipShape(.rect(cornerRadius: 16))
-      .onGeometryChange(for: CGFloat.self) {
-        $0.size.width
-      } action: {
-        width = $0
-      }
-      .contentShape(.rect)
-      .simultaneousGesture(
-        DragGesture(minimumDistance: 16, coordinateSpace: .global)
-          .updating($drag) { value, position, _ in
-            let movement = value.translation
-            guard enabled, abs(movement.width) > abs(movement.height) * 1.4 else { return }
-            state.dragged()
-            position = canConfirm ? movement.width : min(0, movement.width)
-          }
-          .onEnded { value in
-            let movement = value.translation
-            guard enabled, width > 0, abs(movement.width) > (width + 32) * 0.25,
-              abs(movement.width) > abs(movement.height) * 1.4,
-              movement.width < 0 || canConfirm
-            else { return }
-            state.dragged()
-            commit(movement.width > 0)
-          }
-      )
   }
 }

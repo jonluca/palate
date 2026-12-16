@@ -3,6 +3,7 @@ import Foundation
 @main
 struct JournalVisitsTests {
   static func main() async throws {
+    JournalSwipeTests.run()
     let root = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let db = try SQLiteConnection(url: root.appendingPathComponent("fixture.db"))
     try db.execute("PRAGMA foreign_keys=ON")
