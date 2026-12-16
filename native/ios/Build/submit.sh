@@ -26,5 +26,7 @@ fi
 xcodebuild -project native/ios/Palate.xcodeproj -scheme Palate -configuration Release \
   "$@" -destination 'generic/platform=iOS' -allowProvisioningUpdates -archivePath "$archive" archive
 if [ -n "${PALATE_SENTRY_DSN:-}" ]; then sentry-cli debug-files upload "$archive/dSYMs"; fi
+# Xcode's rsync starts a second rsync via PATH. Both must support Apple extended attributes.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" \
 xcodebuild -exportArchive -archivePath "$archive" -exportPath "$archive_dir/export" \
   -allowProvisioningUpdates -exportOptionsPlist native/ios/Build/Upload.plist
