@@ -48,64 +48,19 @@ struct JournalVisitPhotos: View {
         }
       }.buttonStyle(.bordered).controlSize(.regular).font(.footnote).disabled(busy)
       if !ids.isEmpty {
-        ScrollView {
-          LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6
-          ) {
-            ForEach(ids.indices, id: \.self) { index in
-              let id = ids[index]
-              Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                PhotoThumbnail(assetID: id)
-              }.clipShape(.rect(cornerRadius: 8)).opacity(
-                editing && !selection.contains(id) ? 0.5 : 1
-              )
-              .overlay(alignment: .bottomLeading) {
-                if let seconds = videos[id] {
-                  Label(
-                    Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)),
-                    systemImage: "play.fill"
-                  ).font(.caption2.bold()).foregroundStyle(.white).padding(3).background(
-                    .black.opacity(0.6), in: .capsule)
-                }
+        Group {
+          if ids.count <= 9 {
+            grid
+          } else {
+            ScrollView { grid }
+              .frame(height: 3.5 * ((gridWidth - 12) / 3 + 6))
+              .onGeometryChange(for: CGFloat.self) {
+                $0.size.width
+              } action: { width in
+                if width > 0 { gridWidth = width }
               }
-              .overlay(alignment: .topTrailing) {
-                if editing {
-                  Image(systemName: selection.contains(id) ? "checkmark.circle.fill" : "circle")
-                    .symbolRenderingMode(.palette).foregroundStyle(.white, .blue).shadow(
-                      radius: 2)
-                }
-              }
-              .contentShape(.rect)
-              .gesture(
-                LongPressGesture(minimumDuration: 0.3).exclusively(before: TapGesture()).onEnded {
-                  gesture in
-                  guard !busy else { return }
-                  switch gesture {
-                  case .first:
-                    editing = true
-                    selection.insert(id)
-                  case .second: tapPhoto(id)
-                  }
-                }
-              )
-              .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
-              .accessibilityLabel(videos[id] == nil ? "Photo \(index+1)" : "Video \(index+1)")
-              .accessibilityAction { tapPhoto(id) }
-              .accessibilityAction(named: "Select") {
-                editing = true
-                selection.insert(id)
-              }
-            }
           }
-        }.frame(height: min(CGFloat((ids.count + 2) / 3), 3.5) * ((gridWidth - 12) / 3 + 6))
-          .background(
-            GeometryReader { proxy in
-              Color.clear.onChange(of: proxy.size.width, initial: true) { _, w in
-                if w > 0 { gridWidth = w }
-              }
-            }
-          )
-          .padding(6).palateCard()
+        }.padding(6).palateCard()
       }
       if editing {
         Text("Tap photos to select, then remove them from this visit").font(.caption2)
@@ -150,6 +105,57 @@ struct JournalVisitPhotos: View {
     .modifier(JournalErrorModifier(message: $error))
   }
 
+  private var grid: some View {
+    LazyVGrid(
+      columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6
+    ) {
+      ForEach(ids.indices, id: \.self) { index in
+        let id = ids[index]
+        Color.clear.aspectRatio(1, contentMode: .fit).overlay {
+          PhotoThumbnail(assetID: id)
+        }.clipShape(.rect(cornerRadius: 8)).opacity(
+          editing && !selection.contains(id) ? 0.5 : 1
+        )
+        .overlay(alignment: .bottomLeading) {
+          if let seconds = videos[id] {
+            Label(
+              Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)),
+              systemImage: "play.fill"
+            ).font(.caption2.bold()).foregroundStyle(.white).padding(3).background(
+              .black.opacity(0.6), in: .capsule)
+          }
+        }
+        .overlay(alignment: .topTrailing) {
+          if editing {
+            Image(systemName: selection.contains(id) ? "checkmark.circle.fill" : "circle")
+              .symbolRenderingMode(.palette).foregroundStyle(.white, .blue).shadow(
+                radius: 2)
+          }
+        }
+        .contentShape(.rect)
+        .gesture(
+          LongPressGesture(minimumDuration: 0.3).exclusively(before: TapGesture()).onEnded {
+            gesture in
+            guard !busy else { return }
+            switch gesture {
+            case .first:
+              editing = true
+              selection.insert(id)
+            case .second: tapPhoto(id)
+            }
+          }
+        )
+        .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
+        .accessibilityLabel(videos[id] == nil ? "Photo \(index+1)" : "Video \(index+1)")
+        .accessibilityAction { tapPhoto(id) }
+        .accessibilityAction(named: "Select") {
+          editing = true
+          selection.insert(id)
+        }
+      }
+    }
+  }
+
   private func tapPhoto(_ id: String) {
     if editing { if !selection.insert(id).inserted { selection.remove(id) } } else { openPhoto(id) }
   }
@@ -161,42 +167,20 @@ struct JournalVisitPhotos: View {
     Task {
       defer { busy = false }
       do {
-        let (count, sourceCount) = try await store.database.write { db in
-          let data = SQLValue.text(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
-          let matches = try db.rows(
-            "SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?))", [data])
-          let changed =
-            add ? matches.count : matches.filter { $0.string("visitId") == target }.count
-          var affected = Set(matches.compactMap { $0.string("visitId") })
-          guard changed > 0 else { return (0, 0) }
-          if add {
-            try db.execute(
-              "UPDATE photos SET visitId=? WHERE id IN (SELECT value FROM json_each(?))",
-              [.text(target), data])
-          } else {
-            affected = []
-            try db.execute(
-              "UPDATE photos SET visitId=NULL WHERE visitId=? AND id IN (SELECT value FROM json_each(?))",
-              [.text(target), data])
-          }
-          affected.insert(target)
-          for id in affected {
-            try db.execute(
-              """
-              UPDATE visits SET photoCount=p.n,foodProbable=coalesce(p.food,0),
-               startTime=CASE WHEN id=? THEN coalesce(p.start,startTime) ELSE startTime END,
-               endTime=CASE WHEN id=? THEN coalesce(p.end,endTime) ELSE endTime END
-              FROM (SELECT count(*) n,max(foodDetected) food,min(creationTime) start,max(creationTime) end FROM photos WHERE visitId=?) p WHERE id=?
-              """, [.text(target), .text(target), .text(id), .text(id)])
-          }
-          return (changed, affected.count - 1)
+        let result = try await store.database.write { db in
+          try JournalWrite.changePhotos(db, visit: target, ids: ids, add: add)
         }
-        if count == 0 {
+        switch result {
+        case .alreadyLinked:
+          feedback(
+            ids.count == 1
+              ? "This photo is already in this visit." : "These photos are already in this visit.")
+        case .unavailable:
           error =
             add
             ? "Photos must be scanned before they can be linked to a visit."
             : "These photos are no longer linked to this visit."
-        } else {
+        case .changed(let count, let sourceCount):
           let photos = "\(count.formatted()) photo\(count == 1 ? "" : "s")"
           if !add {
             feedback("Removed \(photos) from this visit")

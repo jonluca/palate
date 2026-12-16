@@ -6,22 +6,21 @@ struct JournalVisitsView: View {
   @Environment(PhotoScanCoordinator.self) private var scan
   @AppStorage("visitsFilter") private var filter = "all"
   @State private var visits: [JournalVisitSummary] = []
-  @State private var countsRevision: Int?
   @State private var counts: [String: Int] = [:]
-  @State private var more = false
+  @State private var pages = JournalPageWindow<String>()
   @State private var ahead = JournalPreviewWindow()
-  @State private var loaded = false
-  @State private var displayed = [String]()
   @State private var detail: JournalReviewRoute?
   @State private var rescan = false
-  @State private var loadFailed = false
-  @State private var pageFailed = false
-  @State private var readID = 0
-  private var placeholder: Bool { loaded && displayedFilter != filter && !loadFailed }
-  private var request: [String] { [filter, String(store.revision)] }
-  private var displayedFilter: String { displayed.first ?? filter }
+
+  private var request: JournalPageWindow<String>.Request {
+    pages.request(filter: filter, revision: store.revision)
+  }
+  private var displayedFilter: String { pages.displayed?.filter ?? filter }
+  private var more: Bool { visits.count < counts[displayedFilter, default: 0] }
 
   var body: some View {
+    let loadFailed = pages.hasFailed(request)
+    let placeholder = displayedFilter != filter && !loadFailed
     ScrollViewReader { proxy in
       List {
         VStack(alignment: .leading, spacing: 24) {
@@ -41,7 +40,7 @@ struct JournalVisitsView: View {
             PalateFilterPills(
               options: options,
               selection: Binding(
-                get: { displayedFilter },
+                get: { filter },
                 set: { value in
                   proxy.scrollTo("visits.header", anchor: .top)
                   filter = value
@@ -62,12 +61,13 @@ struct JournalVisitsView: View {
                 PalateStyle.secondaryText)
             }
           }
-          if loadFailed && !visits.isEmpty {
+          if loadFailed && !visits.isEmpty && !pages.isAppend(request) {
             VStack(alignment: .leading, spacing: 12) {
               Text("Couldn’t refresh visits. Your previously loaded visits are still shown.").font(
                 .subheadline
               ).foregroundStyle(PalateStyle.secondaryText)
-              Button("Try again") { Task { await load(append: false) } }.buttonStyle(.bordered)
+              Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(
+                .bordered)
             }
           }
         }.padding(.top, 16).id("visits.header")
@@ -79,9 +79,7 @@ struct JournalVisitsView: View {
               ids: item.value.preview, height: 160, cornerRadius: 0, spacing: 0,
               openPhoto: { detail = .init(item.id, asset: $0) },
               visible: { size in
-                ahead = JournalPreviewWindow(
-                  rows: visits, after: item.index, count: item.value.preview.count, size: size,
-                  preview: \.preview)
+                ahead.update(rows: visits, at: item.index, size: size, preview: \.preview)
               })
             Button {
               detail = .init(item.id)
@@ -90,9 +88,8 @@ struct JournalVisitsView: View {
             }
             .buttonStyle(.plain)
           }.palateCard()
-            .listRowInsets(.init(top: 0, leading: 16, bottom: 24, trailing: 16)).listRowSeparator(
-              .hidden
-            ).listRowBackground(Color.clear)
+            .journalListCard(bottomSpacing: 24)
+            .onAppear { requestNextPage(near: item.index) }
         }
         if visits.isEmpty && loadFailed {
           ContentUnavailableView {
@@ -100,17 +97,23 @@ struct JournalVisitsView: View {
           } description: {
             Text("Try again to load your visit history.")
           } actions: {
-            Button("Try again") { Task { await load(append: false) } }.buttonStyle(
+            Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(
               .borderedProminent)
           }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-        } else if !loaded || (visits.isEmpty && placeholder) {
+        } else if pages.displayed == nil || (visits.isEmpty && placeholder) {
           JournalVisitSkeletonCards(count: 4).listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-        } else if more && !pageFailed {
-          ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear).listRowSeparator(
-            .hidden
-          )
-          .task(id: visits.last?.id) { await load(append: true) }
+        } else if more {
+          if loadFailed {
+            Button("Retry loading visits") {
+              Task { await load(request, refresh: pages.displayed == request) }
+            }.frame(maxWidth: .infinity).listRowBackground(Color.clear).listRowSeparator(.hidden)
+          } else {
+            ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+              .listRowSeparator(.hidden).task(id: pages.displayed) {
+                requestNextPage(near: visits.count)
+              }
+          }
         } else if visits.isEmpty && displayedFilter != "all" && counts["all", default: 0] > 0 {
           ContentUnavailableView {
             Text("No \(displayedFilter) visits")
@@ -137,53 +140,40 @@ struct JournalVisitsView: View {
     .toolbar(.hidden, for: .navigationBar, .tabBar)
     .navigationDestination(item: $detail) { JournalVisitView(id: $0.id, initialAssetID: $0.asset) }
     .navigationDestination(isPresented: $rescan) { PhotoScanView() }
-    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.visits"))
-    .task(id: request) { await load(append: false) }.refreshable {
-      await load(append: false, refresh: true)
-    }
-    .overlay(alignment: .bottom) {
-      if pageFailed && !visits.isEmpty {
-        HStack {
-          Text("Couldn’t load more visits.").font(.subheadline)
-          Spacer()
-          Button("Try again") { Task { await load(append: true) } }.buttonStyle(.bordered)
-        }.padding(12).palateCard().padding(16)
-      }
-    }
+    .modifier(PhotoPreheatWindow(window: ahead, scope: "journal.visits"))
+    .modifier(JournalPageTask(request: { request }) { await load($0) })
+    .refreshable { await load(request, refresh: true) }
   }
 
-  private func load(append: Bool, refresh: Bool = false) async {
-    let (key, mode, after) = (request, filter.capitalized, append ? visits.last : nil)
-    let revision = store.revision
-    let needsCounts = !append && (refresh || countsRevision != revision)
-    if append && displayed != key { return }
-    if !append { readID += 1 }
-    let token = readID
+  private func requestNextPage(near index: Int) {
+    guard more else { return }
+    pages.advance(near: index, loadedCount: visits.count, request: request)
+  }
+
+  private func load(_ key: JournalPageWindow<String>.Request, refresh: Bool = false) async {
+    guard !Task.isCancelled, key == request, let token = pages.begin(key, refresh: refresh) else {
+      return
+    }
+    let needsCounts = refresh || pages.displayed?.revision != key.revision
+    let append = !refresh && pages.isAppend(key)
+    let after = append ? visits.last : nil
+    let limit = key.count - (append ? visits.count : 0)
     do {
-      let (page, stats, hasMore) = try await store.database.read { db in
+      let (page, stats) = try await store.database.read { db in
+        try Task.checkCancellation()
         let counts = needsCounts ? try JournalRead.historyCounts(db) : nil
-        let rows = try JournalRead.history(db, filter: mode, after: after, limit: 65)
-        return (Array(rows.prefix(64)), counts, rows.count > 64)
+        let rows = try JournalRead.history(
+          db, filter: key.filter.capitalized, after: after, limit: limit)
+        return (rows, counts)
       }
       try Task.checkCancellation()
-      guard token == readID, key == request, !append || visits.last?.id == after?.id else { return }
-      if append {
-        visits += page
-      } else {
-        visits = page
-        if let stats {
-          counts = stats
-          countsRevision = revision
-        }
-        displayed = key
-      }
-      loadFailed = false
-      pageFailed = false
-      loaded = true
-      more = hasMore
+      guard pages.accepts(token), key == request else { return }
+      if append { visits += page } else { visits = page }
+      if let stats { counts = stats }
+      pages.succeed(key)
     } catch {
-      guard !Task.isCancelled, token == readID, key == request else { return }
-      if append { pageFailed = true } else { loadFailed = true }
+      guard !Task.isCancelled, pages.accepts(token), key == request else { return }
+      pages.fail(key)
     }
   }
 }

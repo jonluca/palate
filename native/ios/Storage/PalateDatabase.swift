@@ -41,6 +41,7 @@ actor PalateDatabase {
       PRAGMA mmap_size = 67108864;
       """)
     try Self.migrate(db)
+    try db.execute(PalateSchema.photoExclusions)
     try prepareCatalog(db)
     try db.execute(
       "ATTACH DATABASE ? AS descriptions",

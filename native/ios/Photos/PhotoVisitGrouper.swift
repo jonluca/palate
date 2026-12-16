@@ -24,8 +24,8 @@ enum PhotoVisitGrouper {
       let page: [Sample] = try await database.read { db in
         try db.rows(
           """
-          SELECT id,creationTime,latitude,longitude FROM photos
-          WHERE visitId IS NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180
+          SELECT id,creationTime,latitude,longitude FROM photos p
+          WHERE \(PalateSchema.availableForGrouping)
               AND (creationTime,id)>(?,?) ORDER BY creationTime,id LIMIT ?
           """, [.integer(Int64(cursorTime)), .text(cursorID), .integer(Int64(pageSize))]
         ).compactMap { row in
@@ -62,7 +62,7 @@ enum PhotoVisitGrouper {
               """
               SELECT 1 FROM json_each(?) candidate
               LEFT JOIN photos p ON p.id=candidate.value
-              WHERE p.id IS NULL OR p.visitId IS NOT NULL LIMIT 1
+              WHERE p.id IS NULL OR (\(PalateSchema.availableForGrouping)) IS NOT TRUE LIMIT 1
               """, [.text(ids)]
             ).isEmpty
           else { return false }

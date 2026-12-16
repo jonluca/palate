@@ -12,28 +12,19 @@ struct JournalHomeView: View {
   @State private var filters = false
   @State private var visited: [JournalPlace] = []
   @State private var guide: [JournalPlace] = []
-  private struct Filter: Equatable {
+  private struct Filter: Equatable, Sendable {
     var query = "", sort = "Recent", stars = "All"
   }
-  private struct PageRequest: Equatable {
-    let filter: Filter
-    let revision: Int
-    var count = 64
-  }
-  @State private var pageFilter = Filter()
-  @State private var requestedCount = 64
-  @State private var loaded: PageRequest?
-  @State private var failedPage: PageRequest?
-  @State private var readGeneration = 0
+  private typealias PageRequest = JournalPageWindow<Filter>.Request
+  @State private var pages = JournalPageWindow<Filter>()
   @State private var ahead = JournalPreviewWindow()
   @State private var ready = false
   @State private var guideUnavailable = false
   @State private var detail: String?
   @State private var showMap = false
+  private var currentFilter: Filter { Filter(query: query, sort: sort, stars: stars) }
   private var request: PageRequest {
-    let filter = Filter(query: query, sort: sort, stars: stars)
-    return PageRequest(
-      filter: filter, revision: store.revision, count: pageFilter == filter ? requestedCount : 64)
+    pages.request(filter: currentFilter, revision: store.revision)
   }
   private var more: Bool { visited.count < (visited.first?.matchCount ?? 0) }
 
@@ -111,10 +102,10 @@ struct JournalHomeView: View {
             options: ["All", "1 star", "2 stars", "3 stars", "Lost Stars", "Gained Stars"],
             selection: $stars)
         }
-        if failedPage == request || guideUnavailable {
+        if pages.hasFailed(request) || guideUnavailable {
           VStack(alignment: .leading, spacing: 8) {
             Text(
-              failedPage == request
+              pages.hasFailed(request)
                 ? "Couldn't load your saved restaurants." : "Couldn't search the Michelin Guide.")
             Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(
               .bordered)
@@ -138,31 +129,29 @@ struct JournalHomeView: View {
           if !visited.isEmpty {
             ForEach(JournalIndexedRows(values: visited)) { item in
               card(item.value) { size in
-                ahead = JournalPreviewWindow(
-                  rows: visited, after: item.index, count: item.value.preview.count, size: size,
-                  preview: \.preview)
+                ahead.update(rows: visited, at: item.index, size: size, preview: \.preview)
               }
               .onAppear { requestNextPage(near: item.index) }
             }
             if more {
-              if failedPage == request {
+              if pages.hasFailed(request) {
                 Button("Retry loading restaurants") {
-                  Task { await load(request, refresh: loaded == request) }
+                  Task { await load(request, refresh: pages.displayed == request) }
                 }.frame(maxWidth: .infinity)
               } else {
                 ProgressView().frame(maxWidth: .infinity)
-                  .onAppear { requestNextPage(near: visited.count) }
+                  .task(id: pages.displayed) { requestNextPage(near: visited.count) }
               }
             }
           }
           if !guide.isEmpty {
-            heading("Michelin Guide (\(guide.count))").listRowInsets(
+            heading("Michelin Guide (\(guide.count))").id("guide.header").listRowInsets(
               .init(top: 0, leading: 16, bottom: 8, trailing: 16)
             ).listRowSeparator(.hidden).listRowBackground(Color.clear)
             ForEach(guide) { place in card(place, guideResult: true) }
           }
           if ready && guide.isEmpty && visited.isEmpty && !searching && !guideUnavailable
-            && failedPage != request
+            && !pages.hasFailed(request)
           {
             VStack(spacing: filteringResults ? 12 : 20) {
               if filteringResults {
@@ -216,9 +205,12 @@ struct JournalHomeView: View {
           \.defaultMinListRowHeight, 0
         )
         .refreshable { await load(request, refresh: true) }
-        .onChange(of: loaded?.filter) { before, after in
-          if before != nil, before != after, let first = visited.first ?? guide.first {
+        .onChange(of: pages.displayed?.filter) { before, after in
+          guard before != nil, before != after else { return }
+          if let first = visited.first {
             scroller.scrollTo(first.id, anchor: .top)
+          } else if !guide.isEmpty {
+            scroller.scrollTo("guide.header", anchor: .top)
           }
         }
       }
@@ -227,14 +219,15 @@ struct JournalHomeView: View {
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: $showMap) { JournalMapView() }
     .navigationDestination(item: $detail) { id in JournalRestaurantView(id: id) }
-    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.home"))
-    .task(id: request) {
-      let key = request
-      if session.consumeInitialPage(), ready, key.filter == Filter(), key.revision == 0 {
-        loaded = PageRequest(filter: key.filter, revision: 0)
+    .modifier(PhotoPreheatWindow(window: ahead, scope: "journal.home"))
+    .modifier(
+      JournalPageTask(request: { request }) { key in
+        if session.consumeInitialPage(), ready, key.filter == Filter(), key.revision == 0 {
+          pages.succeed(key)
+        }
+        await load(key)
       }
-      await load(key)
-    }
+    )
     .onChange(of: focused) { _, active in if active { filters = false } }
   }
 
@@ -242,8 +235,8 @@ struct JournalHomeView: View {
   private var filteringResults: Bool { !trimmedQuery.isEmpty || stars != "All" }
   private var activeFilters: Bool { sort != "Recent" || stars != "All" }
   private var searching: Bool {
-    !trimmedQuery.isEmpty && stars == "All" && loaded?.filter != request.filter
-      && failedPage != request
+    !trimmedQuery.isEmpty && stars == "All" && pages.displayed?.filter != currentFilter
+      && !pages.hasFailed(request)
   }
   private var emptyResults: String {
     if stars == "All" { return "No restaurants match \"\(trimmedQuery)\"." }
@@ -276,45 +269,33 @@ struct JournalHomeView: View {
       detail = place.id
     } label: {
       JournalHomeCard(place: place, guideResult: guideResult, visible: visible)
-    }.buttonStyle(.plain).accessibilityAddTraits(.isLink).id(place.id)
-      .listRowBackground(Color.clear).listRowSeparator(.hidden)
-      .listRowInsets(.init(top: 0, leading: 16, bottom: 16, trailing: 16))
+    }.buttonStyle(.plain).accessibilityAddTraits(.isLink)
+      .journalListCard()
   }
   private func requestNextPage(near index: Int) {
-    guard more, index >= visited.count - 8, request.count <= visited.count,
-      loaded?.filter == request.filter
-    else { return }
-    pageFilter = request.filter
-    requestedCount = visited.count + 64
+    guard more else { return }
+    pages.advance(near: index, loadedCount: visited.count, request: request)
   }
 
   private func load(_ key: PageRequest, refresh: Bool = false) async {
-    guard !Task.isCancelled, key == request, refresh || loaded != key else { return }
-    failedPage = nil
-    if pageFilter != key.filter {
-      pageFilter = key.filter
-      requestedCount = key.count
-    }
-    // The screen owns the request, so recycling the footer cannot cancel an in-flight page.
-    // On a journal revision, replace the requested window in one snapshot to retain scroll position.
-    let append =
-      !refresh && loaded?.filter == key.filter && loaded?.revision == key.revision
-      && key.count > visited.count
+    guard !Task.isCancelled, key == request,
+      let generation = pages.begin(key, refresh: refresh)
+    else { return }
+    let append = !refresh && pages.isAppend(key)
     let offset = append ? visited.count : 0
     let search = key.filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
     let previousGuide: JournalRead.GuideSearchPage?
-    if !refresh, !guideUnavailable, let loaded,
-      loaded.filter.stars == "All"
+    if !refresh, !guideUnavailable, let displayed = pages.displayed,
+      displayed.filter.stars == "All"
     {
       previousGuide = .init(
-        revision: loaded.revision, query: loaded.filter.query.trimmingCharacters(in: .whitespacesAndNewlines),
+        revision: displayed.revision,
+        query: displayed.filter.query.trimmingCharacters(in: .whitespacesAndNewlines),
         unvisited: true, results: guide)
     } else {
       previousGuide = nil
     }
     let (order, award) = (key.filter.sort, key.filter.stars)
-    readGeneration += 1
-    let generation = readGeneration
     do {
       let state = store.signposter.beginInterval(
         "Restaurant page", id: store.signposter.makeSignpostID())
@@ -337,7 +318,7 @@ struct JournalHomeView: View {
         return (rows, [], false)
       }
       try Task.checkCancellation()
-      guard key == request, generation == readGeneration else { return }
+      guard key == request, pages.accepts(generation) else { return }
       if append {
         visited += page
       } else {
@@ -345,11 +326,11 @@ struct JournalHomeView: View {
         guide = matches
         guideUnavailable = unavailable
       }
-      loaded = key
+      pages.succeed(key)
       ready = true
     } catch {
-      guard !Task.isCancelled, key == request, generation == readGeneration else { return }
-      failedPage = key
+      guard !Task.isCancelled, key == request, pages.accepts(generation) else { return }
+      pages.fail(key)
       ready = true
     }
   }

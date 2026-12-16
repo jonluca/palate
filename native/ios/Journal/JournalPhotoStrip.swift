@@ -16,10 +16,13 @@ struct JournalPhotoStrip: View {
   var body: some View {
     if !ids.isEmpty && maximumPhotos > 0 {
       GeometryReader { proxy in
-        let visibleCount = minimumThumbnailWidth.map { max(2, Int(proxy.size.width / $0)) } ?? maximumPhotos
+        let stripSize = CGSize(width: proxy.size.width, height: height)
+        let visibleCount =
+          minimumThumbnailWidth.map { max(2, Int(stripSize.width / $0)) } ?? maximumPhotos
         let slots = min(visibleCount, maximumPhotos, ids.count)
         let size = CGSize(
-          width: (proxy.size.width - CGFloat(slots - 1) * spacing) / CGFloat(slots), height: height)
+          width: max(0, stripSize.width - CGFloat(slots - 1) * spacing) / CGFloat(slots),
+          height: height)
         HStack(spacing: spacing) {
           ForEach(ids.prefix(slots), id: \.self) { id in
             if let openPhoto {
@@ -44,14 +47,14 @@ struct JournalPhotoStrip: View {
             }
           }
         }
-        .onAppear { visible?(size) }
-        .onChange(of: size) { _, size in visible?(size) }
+        .onAppear { visible?(stripSize) }
+        .onChange(of: stripSize) { _, next in visible?(next) }
       }.frame(height: height).clipShape(.rect(cornerRadius: cornerRadius))
     }
   }
 
   private func tile(_ id: String, size: CGSize) -> some View {
-    PhotoThumbnail(assetID: id).frame(width: size.width, height: size.height)
+    PhotoThumbnail(assetID: id, requestSize: size).frame(width: size.width, height: size.height)
       .overlay(alignment: .bottomLeading) {
         if let duration = videos[id] {
           HStack(spacing: 3) {

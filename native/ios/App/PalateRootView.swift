@@ -90,7 +90,7 @@ struct PalateRootView: View {
                 .environment(\.symbolVariants, .none)
             }
           }.tag(PalateNavigation.Tab.settings)
-        }.modifier(PalateTabBehavior()).tint(PalateStyle.blue).onChange(
+        }.tint(PalateStyle.blue).onChange(
           of: navigation.tab
         ) { _, selected in PalateReporting.screen(selected.rawValue) }
         .onAppear { PalateReporting.screen(navigation.tab.rawValue) }
@@ -178,11 +178,5 @@ struct PalateRootView: View {
     case "opentable-import": ProviderReviewView(provider: .openTable)
     default: ProviderImportsView()
     }
-  }
-}
-
-private struct PalateTabBehavior: ViewModifier {
-  @ViewBuilder func body(content: Content) -> some View {
-    if #available(iOS 26, *) { content.tabBarMinimizeBehavior(.onScrollDown) } else { content }
   }
 }

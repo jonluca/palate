@@ -210,7 +210,7 @@ enum JournalRead {
     _ db: SQLiteConnection, filter: String, after: JournalVisitSummary?, limit: Int
   ) throws -> [JournalVisitSummary] {
     let projection = """
-      SELECT v.id,v.status,v.startTime,v.photoCount,v.foodProbable,v.calendarEventTitle,v.calendarEventIsAllDay,
+      SELECT v.id,v.status,v.startTime,v.centerLat,v.centerLon,v.photoCount,v.foodProbable,v.calendarEventTitle,v.calendarEventIsAllDay,
         COALESCE(r.name,m.name) name,\(previewSelection(count: 3))
       """
     return try visitPage(
@@ -262,9 +262,10 @@ enum JournalRead {
 /// The visit-history list only retains values it presents or needs for pagination.
 struct JournalVisitSummary: Identifiable, Sendable {
   let id, status: String
-  let name, event: String?
+  let name, eventTitle: String?
   let startMilliseconds: Double
   var start: Date { Date(timeIntervalSince1970: startMilliseconds / 1_000) }
+  let timeZone: TimeZone?
   let photoCount: Int
   let food, allDay: Bool
   let preview: [String]
@@ -273,8 +274,14 @@ struct JournalVisitSummary: Identifiable, Sendable {
     id = row.string("id") ?? ""
     status = row.string("status") ?? "pending"
     name = row.string("name")
-    event = row.string("calendarEventTitle")
+    // Clean once on the database actor when the page is read.
+    eventTitle = row.string("calendarEventTitle").map(CalendarTitleCleaner.cleanEventTitle)
     startMilliseconds = row.double("startTime") ?? 0
+    if let latitude = row.double("centerLat"), let longitude = row.double("centerLon") {
+      timeZone = JournalTimeZone.find(latitude: latitude, longitude: longitude)
+    } else {
+      timeZone = nil
+    }
     photoCount = row.int("photoCount") ?? 0
     food = row.int("foodProbable") == 1
     allDay = row.int("calendarEventIsAllDay") == 1

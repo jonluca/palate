@@ -12,8 +12,20 @@ struct JournalReviewRoute: Hashable {
 struct JournalVisitRow: View {
   let visit: JournalVisitSummary
   // Intl used the default language's date and hour conventions independently of system clock overrides.
-  static var displayLocale: Locale {
-    Locale(identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
+  static let displayLocale = Locale(
+    identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
+
+  static func time(_ date: Date, in zone: TimeZone?) -> String {
+    date.formatted(
+      Date.FormatStyle(
+        date: .omitted, time: .shortened, locale: displayLocale, timeZone: zone ?? .current))
+  }
+
+  private var dateLabel: String {
+    let date = Date.FormatStyle(
+      date: .abbreviated, time: .omitted, locale: Self.displayLocale,
+      timeZone: visit.timeZone ?? .current)
+    return "\(visit.start.formatted(date)) at \(Self.time(visit.start, in: visit.timeZone))"
   }
 
   private var statusColor: Color {
@@ -25,10 +37,7 @@ struct JournalVisitRow: View {
       HStack(alignment: .top, spacing: 8) {
         VStack(alignment: .leading, spacing: 4) {
           Text(visit.name ?? "Unknown Location").font(.headline).lineLimit(1)
-          Text(
-            "\(visit.start.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: Self.displayLocale))) at \(visit.start.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: Self.displayLocale)))"
-          )
-          .font(.footnote).foregroundStyle(PalateStyle.muted)
+          Text(dateLabel).font(.footnote).foregroundStyle(PalateStyle.muted)
         }
         Spacer(minLength: 0)
         HStack(spacing: 4) {
@@ -57,15 +66,12 @@ struct JournalVisitRow: View {
       )
       .background(.orange.opacity(0.1), in: .capsule)
     }
-    if let event = visit.event {
-      let title = CalendarTitleCleaner.cleanEventTitle(event)
-      if !title.isEmpty {
-        Label((visit.allDay ? "📅 " : "") + title, systemImage: "calendar").lineLimit(1)
-          .font(.caption2).foregroundStyle(PalateStyle.blue).padding(.horizontal, 7).padding(
-            .vertical, 3
-          )
-          .background(PalateStyle.blue.opacity(0.12), in: .capsule)
-      }
+    if let title = visit.eventTitle, !title.isEmpty {
+      Label((visit.allDay ? "📅 " : "") + title, systemImage: "calendar").lineLimit(1)
+        .font(.caption2).foregroundStyle(PalateStyle.blue).padding(.horizontal, 7).padding(
+          .vertical, 3
+        )
+        .background(PalateStyle.blue.opacity(0.12), in: .capsule)
     }
   }
 }

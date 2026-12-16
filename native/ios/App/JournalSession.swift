@@ -42,9 +42,11 @@ import SwiftUI
   }
 
   func journalController() -> UIViewController {
-    UIHostingController(
+    let controller = JournalHostingController(
       rootView: PalateRootView()
         .environment(self).environment(store).environment(PhotoScanCoordinator())
         .preferredColorScheme(.dark).tint(Color(uiColor: .systemBlue)))
+    controller.session = self
+    return controller
   }
 }

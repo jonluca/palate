@@ -2,9 +2,9 @@ import CoreLocation
 import SwiftUI
 
 struct JournalReviewCard: View {
-  let visit: JournalVisit
-  let guide: [JournalPlace]
-  let exact: JournalPlace?
+  let row: JournalReviewRow
+  private var visit: JournalVisit { row.visit }
+  private var exact: JournalPlace? { row.exact }
   let searchMaps: Bool
   let loadingAction: Bool?
   let visible: (CGSize) -> Void
@@ -13,12 +13,15 @@ struct JournalReviewCard: View {
   let openRestaurant: (String) -> Void
   let find: () -> Void
   let apply: (Bool, JournalPlace?) -> Void
-  @State private var nearby: [JournalPlace] = []
+  @State private var nearby: (request: MapRequest, options: JournalNearby.Options)?
   @State private var selectedID: String?
+  @State private var expanded = false
   @State private var swipe = ReviewSwipeState()
 
   var body: some View {
-    let options = JournalNearby.options(guide: guide, maps: nearby, visit: visit)
+    let request = MapRequest(
+      snapshot: ObjectIdentifier(row), enabled: searchMaps && exact == nil)
+    let options = nearby.flatMap { $0.request == request ? $0.options : nil } ?? row.options
     let choice =
       exact ?? options.places.first { $0.id == selectedID } ?? options.recommended
       ?? options.places.first
@@ -50,7 +53,7 @@ struct JournalReviewCard: View {
               Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(
                 PalateStyle.muted)
             }
-            let event = visit.event.map(CalendarTitleCleaner.cleanEventTitle) ?? ""
+            let event = row.event
             if !event.isEmpty || exact != nil {
               HStack(spacing: 8) {
                 if !event.isEmpty { badge(event, symbol: "calendar", color: PalateStyle.blue) }
@@ -59,15 +62,26 @@ struct JournalReviewCard: View {
                 }
               }
             }
-            if let exact { exactMatch(guide.first { $0.id == exact.id } ?? exact) }
+            if let exact { exactMatch(row.guide.first { $0.id == exact.id } ?? exact) }
           }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
         }.buttonStyle(.plain).accessibilityHint("Open visit details")
-        if exact == nil, !options.places.isEmpty {
-          // The compact selector scrolls independently after 200pt, leaving actions within reach.
-          ViewThatFits(in: .vertical) {
-            choices(options.places, current: choice)
-            ScrollView { choices(options.places, current: choice) }.scrollIndicators(.hidden)
-          }.frame(maxHeight: 200)
+        if exact == nil, let choice {
+          // Keep vertical drags on the journal. The selected place must stay
+          // visible even when its distance puts it below the first two results.
+          let places = options.places
+          choices(visiblePlaces(places, choice: choice), current: choice)
+          if places.count > 2 {
+            Button {
+              guard !swipe.blocksTap else { return }
+              expanded.toggle()
+            } label: {
+              Label(
+                expanded ? "Show fewer restaurants" : "Show \(places.count - 2) more",
+                systemImage: expanded ? "chevron.up" : "chevron.down"
+              ).font(.footnote.weight(.medium)).frame(maxWidth: .infinity, minHeight: 32)
+                .foregroundStyle(PalateStyle.blue).contentShape(.rect)
+            }.buttonStyle(.plain)
+          }
         }
         HStack(spacing: 8) {
           action("Skip", symbol: "xmark", color: .red, loading: loadingAction == false) {
@@ -104,24 +118,20 @@ struct JournalReviewCard: View {
           apply(confirm, confirm ? choice : nil)
         }
       )
-      .task(
-        id: MapRequest(
-          latitude: visit.latitude, longitude: visit.longitude, enabled: searchMaps && exact == nil)
-      ) {
-        nearby = []
-        guard searchMaps && exact == nil else { return }
-        if let places = try? await JournalNearby.shared.places(
-          latitude: visit.latitude, longitude: visit.longitude),
-          !Task.isCancelled
-        {
-          nearby = places
-        }
+      .task(id: request) {
+        guard request.enabled,
+          let places = try? await JournalNearby.shared.places(
+            latitude: visit.latitude, longitude: visit.longitude),
+          !Task.isCancelled, !places.isEmpty
+        else { return }
+        let options = await row.includingNearby(places)
+        guard !Task.isCancelled else { return }
+        nearby = (request, options)
       }
   }
 
   private struct MapRequest: Equatable {
-    let latitude: Double
-    let longitude: Double
+    let snapshot: ObjectIdentifier
     let enabled: Bool
   }
 
@@ -162,10 +172,16 @@ struct JournalReviewCard: View {
       .green.opacity(0.11), in: .rect(cornerRadius: 12))
   }
 
-  private func choices(_ places: [JournalPlace], current: JournalPlace?) -> some View {
+  private func visiblePlaces(_ places: [JournalPlace], choice: JournalPlace) -> [JournalPlace] {
+    guard !expanded, places.count > 2 else { return places }
+    let first = places[0]
+    return [first, first.id == choice.id ? places[1] : choice]
+  }
+
+  private func choices(_ places: [JournalPlace], current: JournalPlace) -> some View {
     VStack(spacing: 4) {
       ForEach(places) { place in
-        let selected = current?.id == place.id
+        let selected = current.id == place.id
         let maps = place.id.hasPrefix("mapkit-")
         Button {
           guard !swipe.blocksTap else { return }

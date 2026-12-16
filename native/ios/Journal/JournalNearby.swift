@@ -55,32 +55,44 @@ import MapKit
     return try await MKLocalSearch(request: request).start()
   }
 
-  struct Options {
+  struct Options: Sendable {
     let places: [JournalPlace]
     let recommended: JournalPlace?
   }
 
-  static func options(guide: [JournalPlace], maps: [JournalPlace], visit: JournalVisit) -> Options {
+  // Names written entirely in scripts the matcher strips still have distinct identities.
+  nonisolated static func nameKey(_ name: String) -> String {
+    let normalized = PreparedReviewName.restaurant(name).fuzzy
+    return normalized.isEmpty ? "literal:" + name.lowercased() : "normalized:" + normalized
+  }
+
+  nonisolated static func options(guide: [JournalPlace], maps: [JournalPlace], visit: JournalVisit)
+    -> Options
+  {
+    guard !guide.isEmpty || !maps.isEmpty else { return Options(places: [], recommended: nil) }
     let center = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
     let guideIDs = Set(guide.map(\.id))
-    let guideNames = Set(guide.map { CalendarNameNormalizer.normalize($0.name) })
+    let guideNames = maps.isEmpty ? [] : Set(guide.map { nameKey($0.name) })
     let extra = maps.filter { item in
-      !guideNames.contains(CalendarNameNormalizer.normalize(item.name))
+      !guideNames.contains(nameKey(item.name))
         && !guide.contains { place in
           let dy = (place.latitude - item.latitude) * 111_000
           let dx = (place.longitude - item.longitude) * 111_000 * cos(place.latitude * .pi / 180)
           return hypot(dx, dy) < 30
         }
     }
-    let event = visit.event
-    let cleaned = event.map(CalendarTitleCleaner.cleanEventTitle) ?? ""
+    let event = visit.event.flatMap { $0.isEmpty ? nil : PreparedReviewName.event($0) }
     let ranked = (guide + extra).map { place in
-      let exact =
-        event.map {
-          CalendarRestaurantNameMatcher.isExactMatch(calendarTitle: $0, restaurantName: place.name)
-        } ?? false
-      let fuzzy =
-        !cleaned.isEmpty && CalendarRestaurantNameMatcher.isFuzzyMatch(place.name, cleaned)
+      var exact = false
+      var fuzzy = false
+      if let event {
+        let name = PreparedReviewName.restaurant(place.name)
+        exact = CalendarRestaurantNameMatcher.isExactMatch(
+          normalizedCalendar: event.exact, cleanedRestaurant: name.stripped,
+          normalizedRestaurant: name.exact)
+        fuzzy = CalendarRestaurantNameMatcher.isFuzzyMatch(
+          normalizedFirst: name.fuzzy, normalizedSecond: event.fuzzy)
+      }
       return (
         place: place, exact: exact, fuzzy: fuzzy, guide: guideIDs.contains(place.id),
         distance: place.suggestedDistance ?? center.distance(from: place.mapLocation)
@@ -90,7 +102,7 @@ import MapKit
       if lhs.fuzzy && lhs.guide != rhs.guide { return lhs.guide }
       return lhs.distance < rhs.distance
     }
-    let exact = ranked.filter { $0.exact }.min { $0.distance < $1.distance }
+    let exact = ranked.lazy.filter { $0.exact }.min { $0.distance < $1.distance }
     let recommended =
       exact?.place ?? ranked.first(where: { $0.fuzzy })?.place
       ?? ranked.first(where: { $0.place.id == visit.suggestedID })?.place

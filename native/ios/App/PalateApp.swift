@@ -39,15 +39,7 @@ final class PalateApp: UIResponder, UIApplicationDelegate {
     opening = Task {
       await session.prepare()
       guard !Task.isCancelled else { return }
-      CATransaction.begin()
-      CATransaction.setCompletionBlock {
-        Task { @MainActor in
-          session.presented = true
-          PalateReporting.startAnalytics()
-        }
-      }
       window.rootViewController = session.journalController()
-      CATransaction.commit()
     }
   }
 

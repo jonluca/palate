@@ -192,34 +192,6 @@ struct JournalReviewManifest: Sendable {
     return result
   }
 
-  /// A filter change can keep many of the same cards, especially the pinned calendar matches.
-  /// Reuse only the preceding first page and only when the caller has checked the journal revision.
-  static func page(
-    _ db: SQLiteConnection, ids: [String], reusing previous: [JournalVisit] = [],
-    suggestions previousSuggestions: [String: [JournalPlace]] = [:]
-  ) throws -> (visits: [JournalVisit], suggestions: [String: [JournalPlace]]) {
-    func fresh() throws -> ([JournalVisit], [String: [JournalPlace]]) {
-      (try hydrate(db, ids: ids), try suggestions(db, ids: ids))
-    }
-    guard !previous.isEmpty else { return try fresh() }
-    // SQLite identifies visits by their bytes. Swift treats some different byte sequences
-    // as equal strings; reread such a page to preserve the database's original ordering.
-    var byID = [String: JournalVisit]()
-    for visit in previous {
-      guard byID.updateValue(visit, forKey: visit.id) == nil else { return try fresh() }
-    }
-    guard Set(ids).count == ids.count,
-      ids.allSatisfy({ id in byID[id]?.id.utf8.elementsEqual(id.utf8) ?? true })
-    else { return try fresh() }
-    let missing = ids.filter { byID[$0] == nil }
-    var places = try suggestions(db, ids: missing)
-    for id in ids where byID[id] != nil {
-      places[id] = previousSuggestions[id]
-    }
-    for visit in try hydrate(db, ids: missing) { byID[visit.id] = visit }
-    return (ids.compactMap { byID[$0] }, places)
-  }
-
   static func hydrate(_ db: SQLiteConnection, ids: [String]) throws -> [JournalVisit] {
     guard !ids.isEmpty else { return [] }
     let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
@@ -268,44 +240,4 @@ struct JournalReviewManifest: Sendable {
       }
     }
   }
-}
-
-// Only cache immutable, input-derived normalizations. A renamed restaurant or edited event
-// gets a different key, while new generations can reuse the expensive affix/Unicode work.
-private final class PreparedReviewName: Sendable {
-  let stripped, exact, fuzzy: String
-  private init(_ value: String) {
-    stripped = CalendarTitleCleaner.stripComparisonAffixes(value)
-    fuzzy = CalendarNameNormalizer.normalize(value)
-    exact = value == stripped ? fuzzy : CalendarNameNormalizer.normalize(stripped)
-  }
-
-  private final class Cache: @unchecked Sendable {
-    // NSCache synchronizes access and can discard these entries under memory pressure.
-    let events = NSCache<NSString, PreparedReviewName>()
-    let restaurants = NSCache<NSString, PreparedReviewName>()
-    init() {
-      events.countLimit = 1024
-      restaurants.countLimit = 2048
-      events.totalCostLimit = 512 * 1024
-      restaurants.totalCostLimit = 512 * 1024
-    }
-  }
-  private static let cache = Cache()
-
-  static func restaurant(_ name: String) -> PreparedReviewName {
-    let key = name as NSString
-    if let value = cache.restaurants.object(forKey: key) { return value }
-    let value = PreparedReviewName(name)
-    cache.restaurants.setObject(value, forKey: key, cost: name.utf8.count + value.cost)
-    return value
-  }
-  static func event(_ title: String) -> PreparedReviewName {
-    let key = title as NSString
-    if let value = cache.events.object(forKey: key) { return value }
-    let value = restaurant(CalendarTitleCleaner.cleanEventTitle(title))
-    cache.events.setObject(value, forKey: key, cost: title.utf8.count + value.cost)
-    return value
-  }
-  private var cost: Int { stripped.utf8.count + exact.utf8.count + fuzzy.utf8.count }
 }

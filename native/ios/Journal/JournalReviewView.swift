@@ -17,45 +17,43 @@ struct JournalReviewView: View {
   @AppStorage("reviewRestaurantMatchesFilter") private var match = "on"
   @AppStorage("reviewFiltersCollapsed") private var collapsed = true
   @AppStorage("hideUndoBar") private var hideUndo = false
-  @State private var loadFailed = false
-  @State private var pageFailed = false
-  @State private var manifest: JournalReviewManifest?
-  @State private var visits: [JournalVisit] = []
+  private typealias Pages = JournalPageWindow<JournalReviewQueue.Filter>
+  @State private var pages = Pages()
+  @State private var queue: JournalReviewQueue?
+  @State private var rows: [JournalReviewRow] = []
   @State private var loadedKeys = 0
-  @State private var readID = 0
-  @State private var keys: [JournalReviewManifest.Entry] = []
-  @State private var exact: [String: JournalPlace] = [:]
   @State private var ahead = JournalPreviewWindow()
-  @State private var eligibleMaps = Set<String>()
-  private var exactCount: Int { exact.count }
-  @State private var generation = -1
+  private var exactCount: Int { queue?.exactCount ?? 0 }
+  private var manifest: JournalReviewManifest? { queue?.manifest }
   @State private var approve = false
   @State private var pending = false
   @State private var rowActions = [String: Bool]()
-  @State private var suggestions = [String: [JournalPlace]]()
-  @State private var displayedRequest = [String]()
   @State private var error: String?
   @State private var visitDetail: JournalReviewRoute?
   @State private var restaurantDetail: String?
-  @State private var searchVisit: JournalVisit?
+  @State private var searchVisit: JournalReviewRow?
   @State private var scrollTarget: String?
-  private var request: [String] { [String(store.revision), food, match] }
+  private var currentFilter: JournalReviewQueue.Filter {
+    .init(food: food == "on", restaurant: match == "on")
+  }
+  private var request: Pages.Request {
+    pages.request(filter: currentFilter, revision: store.revision)
+  }
+  private var displayedFilter: JournalReviewQueue.Filter {
+    pages.displayed?.filter ?? currentFilter
+  }
+  private var activeFilters: Int { displayedFilter.activeCount }
+  private var placeholder: Bool { !loadFailed && displayedFilter != currentFilter }
+  private var more: Bool { loadedKeys < (queue?.keys.count ?? 0) }
+  private var pageFailed: Bool { pages.hasFailed(request) && pages.isAppend(request) }
+  private var loadFailed: Bool { pages.hasFailed(request) && !pageFailed }
 
-  private var placeholder: Bool {
-    !loadFailed && displayedRequest.count == 3
-      && (displayedRequest[1] != food || displayedRequest[2] != match)
-  }
-  private var activeFilters: Int {
-    let values =
-      displayedRequest.count == 3 ? [displayedRequest[1], displayedRequest[2]] : [food, match]
-    return values.filter { $0 == "on" }.count
-  }
   private var summary: String {
     if manifest == nil {
       return loadFailed ? "Your review queue could not be loaded" : "Loading visits…"
     }
     if manifest?.entries.isEmpty == true { return "No visits pending review" }
-    let count = max(0, keys.count - exactCount)
+    let count = max(0, (queue?.keys.count ?? 0) - exactCount)
     let manual = "\(count.formatted()) \(count == 1 ? "visit needs" : "visits need") manual review"
     guard exactCount > 0 else { return manual }
     return "\(exactCount.formatted()) exact \(exactCount == 1 ? "match" : "matches") shown first"
@@ -68,33 +66,30 @@ struct JournalReviewView: View {
         header { proxy.scrollTo("review.header", anchor: .top) }
           .id("review.header").listRowInsets(.init(top: 0, leading: 16, bottom: 12, trailing: 16))
           .listRowSeparator(.hidden).listRowBackground(Color.clear)
-        ForEach(JournalIndexedRows(values: visits)) { item in
-          let visit = item.value
+        ForEach(JournalIndexedRows(values: rows)) { item in
+          let visit = item.value.visit
           JournalReviewCard(
-            visit: visit, guide: suggestions[visit.id] ?? [], exact: exact[visit.id],
-            searchMaps: eligibleMaps.contains(visit.id),
+            row: item.value,
+            searchMaps: queue?.eligibleMaps.contains(visit.id) == true,
             loadingAction: rowActions[visit.id],
             visible: { size in
-              ahead = JournalPreviewWindow(
-                rows: visits, after: item.index, count: visit.preview.count, size: size,
-                preview: \.preview)
+              ahead.update(rows: rows, at: item.index, size: size, preview: \.preview)
             }, openVisit: { visitDetail = JournalReviewRoute(visit.id) },
             openPhoto: { visitDetail = JournalReviewRoute(visit.id, asset: $0) },
             openRestaurant: { restaurantDetail = $0 },
-            find: { searchVisit = visit },
+            find: { searchVisit = item.value },
             apply: { confirm, place in update(visit, confirm: confirm, place: place) }
-          ).id(visit.id)
-            .listRowInsets(.init(top: 0, leading: 16, bottom: 16, trailing: 16))
-            .listRowSeparator(.hidden).listRowBackground(Color.clear)
+          ).onAppear { requestNextPage(near: item.index) }
+            .journalListCard()
         }
-        if pageFailed {
-          Button("Try again") { Task { await load(append: true) } }
+        if pages.hasFailed(request) && more {
+          Button("Try again") { Task { await load(request, refresh: !pageFailed) } }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
-        } else if loadedKeys < keys.count {
+        } else if more {
           ProgressView().frame(maxWidth: .infinity)
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
-            .task(id: loadedKeys) { await load(append: true) }
-        } else if visits.isEmpty {
+            .task(id: pages.displayed) { requestNextPage(near: loadedKeys) }
+        } else if rows.isEmpty {
           empty.listRowInsets(.init(top: 0, leading: 16, bottom: 12, trailing: 16))
             .listRowSeparator(.hidden).listRowBackground(Color.clear)
         }
@@ -120,18 +115,19 @@ struct JournalReviewView: View {
     .navigationDestination(item: $restaurantDetail) {
       JournalRestaurantView(id: $0).toolbar(.hidden, for: .tabBar)
     }
-    .sheet(item: $searchVisit) { visit in
+    .sheet(item: $searchVisit) { row in
+      let visit = row.visit
       JournalPlacePicker(
         latitude: visit.latitude, longitude: visit.longitude, calendarTitle: visit.event,
-        suggested: suggestions[visit.id] ?? []
+        suggested: row.guide
       ) { place in
         searchVisit = nil
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         update(visit, confirm: true, place: place)
       }
     }
-    .modifier(PhotoPreheatWindow(window: $ahead, scope: "journal.review"))
-    .task(id: request) { await load(append: false) }
+    .modifier(PhotoPreheatWindow(window: ahead, scope: "journal.review"))
+    .modifier(JournalPageTask(request: { request }) { await load($0) })
     .refreshable { await retry() }
     .alert("Approve All Exact Matches", isPresented: $approve) {
       Button("Cancel", role: .cancel) {}
@@ -191,14 +187,14 @@ struct JournalReviewView: View {
           if !collapsed {
             HStack(spacing: 8) {
               chip(
-                "Food", on: displayedRequest.count == 3 ? displayedRequest[1] == "on" : food == "on"
+                "Food", on: displayedFilter.food
               ) {
                 scroll()
                 food = food == "on" ? "off" : "on"
               }
               chip(
                 "Restaurant Match",
-                on: displayedRequest.count == 3 ? displayedRequest[2] == "on" : match == "on"
+                on: displayedFilter.restaurant
               ) {
                 scroll()
                 match = match == "on" ? "off" : "on"
@@ -207,7 +203,7 @@ struct JournalReviewView: View {
           }
         }.padding(.horizontal, 12).palateCard()
       }
-      if loadFailed && !visits.isEmpty {
+      if loadFailed && !rows.isEmpty {
         Button("Try again to load your review queue") { Task { await retry() } }
           .font(.footnote)
       } else if placeholder {
@@ -328,21 +324,20 @@ struct JournalReviewView: View {
             text: message, confirm: confirm ?? true, visit: undoVisit, stamp: stamp)
         }
         let canPatch =
-          !removing.isEmpty && generation == previous && store.revision == previous
-          && displayedRequest == request
+          !removing.isEmpty && store.revision == previous && pages.displayed == request
         store.changed()
-        if canPatch, let manifest {
-          self.manifest = manifest.removing(removing)
-          visits.removeAll { removing.contains($0.id) }
-          loadedKeys -= keys.prefix(loadedKeys).count { removing.contains($0.id) }
-          keys.removeAll { removing.contains($0.id) }
-          for id in removing {
-            exact.removeValue(forKey: id)
-            suggestions.removeValue(forKey: id)
+        if canPatch, let queue {
+          let remaining = queue.manifest.removing(removing)
+          self.queue = JournalReviewQueue(manifest: remaining, filter: request.filter)
+          rows.removeAll { removing.contains($0.id) }
+          loadedKeys -= queue.keys.prefix(loadedKeys).count { removing.contains($0.id) }
+          // A large bulk approval can remove the entire loaded range. Let the
+          // screen task refill it even when there is no visible row to prefetch.
+          if !more || loadedKeys >= 8 {
+            var patched = request
+            patched.count = max(64, loadedKeys)
+            pages.succeed(patched)
           }
-          eligibleMaps = Set(keys.lazy.filter { $0.matchedRestaurant == nil }.prefix(8).map(\.id))
-          generation = store.revision
-          displayedRequest = request
         }
         if let event { PalateReporting.event(event) }
       } catch {
@@ -354,72 +349,59 @@ struct JournalReviewView: View {
       }
     }
   }
-  private func retry() async {
-    await load(append: false, refresh: true)
+  private func requestNextPage(near index: Int) {
+    guard more else { return }
+    pages.advance(near: index, loadedCount: loadedKeys, request: request)
   }
 
-  private func load(append: Bool, refresh: Bool = false) async {
-    let (key, revision, wantFood, wantMatch) = (
-      request, store.revision, food == "on", match == "on"
-    )
-    if !append && !refresh && displayedRequest == key { return }
-    if append && displayedRequest != key { return }
-    if !append {
-      readID += 1
-      loadFailed = false
+  private func retry() async {
+    await load(request, refresh: true)
+  }
+
+  private func load(_ key: Pages.Request, refresh: Bool = false) async {
+    guard !Task.isCancelled, key == request, let token = pages.begin(key, refresh: refresh) else {
+      return
     }
-    let token = readID
+    let append = !refresh && pages.isAppend(key)
+    let reuse = !refresh && pages.displayed?.revision == key.revision
+    let cached = reuse ? queue : nil
+    let previous = reuse && !append ? Array(rows.prefix(64)) : []
+    let offset = append ? loadedKeys : 0
+    let restored = append ? nil : feedback.restoredID
     do {
-      let list: JournalReviewManifest
-      if let manifest, generation == revision, !refresh {
-        list = manifest
-      } else {
-        list = try await store.database.read { try JournalReviewManifest.load($0) }
-      }
-      let ordered =
-        append
-        ? keys
-        : list.matching(food: wantFood, restaurant: wantMatch)
-      let offset = append ? loadedKeys : 0
-      let restoreIndex =
-        !append ? feedback.restoredID.flatMap { id in ordered.firstIndex { $0.id == id } } : nil
-      let ids = ordered.dropFirst(offset).prefix(max(64, (restoreIndex ?? -1) + 1)).map(\.id)
-      let reuse = !append && !refresh && generation == revision
-      let previous = reuse ? Array(visits.prefix(64)) : []
-      let previousPlaces = reuse ? suggestions : [:]
-      let (page, places) = try await store.database.read { db in
-        try JournalReviewManifest.page(db, ids: ids, reusing: previous, suggestions: previousPlaces)
+      let (list, page, end) = try await store.database.read { db in
+        try Task.checkCancellation()
+        let list: JournalReviewQueue
+        if append, let cached {
+          list = cached
+        } else {
+          let manifest = try cached?.manifest ?? JournalReviewManifest.load(db)
+          list = JournalReviewQueue(manifest: manifest, filter: key.filter)
+        }
+        let restoreIndex = restored.flatMap { id in list.keys.firstIndex { $0.id == id } }
+        let end = min(list.keys.count, max(key.count, (restoreIndex ?? -1) + 1))
+        let page = try list.page(db, range: offset..<end, previous: previous)
+        return (list, page, end)
       }
       try Task.checkCancellation()
-      guard token == readID, key == request, !append || loadedKeys == offset else { return }
-      loadedKeys = offset + ids.count
-      loadFailed = false
-      pageFailed = false
-      if !append {
-        manifest = list
-        keys = ordered
-        visits = page
-        suggestions = places
-        displayedRequest = key
-        if generation != revision || refresh {
-          exact = Dictionary(
-            uniqueKeysWithValues: list.entries.compactMap { entry in
-              entry.exact.map { (entry.id, $0) }
-            })
-          generation = revision
-        }
-        eligibleMaps = Set(ordered.lazy.filter { $0.matchedRestaurant == nil }.prefix(8).map(\.id))
+      guard pages.accepts(token), key == request else { return }
+      loadedKeys = end
+      if append {
+        rows += page
       } else {
-        visits += page
-        suggestions.merge(places) { _, new in new }
+        queue = list
+        rows = page
       }
-      if let restoredVisit = feedback.restoredID, !append {
+      var displayed = key
+      displayed.count = max(key.count, end)
+      pages.succeed(displayed)
+      if let restored, feedback.restoredID == restored {
         feedback.restoredID = nil
-        if page.contains(where: { $0.id == restoredVisit }) { scrollTarget = restoredVisit }
+        if page.contains(where: { $0.id == restored }) { scrollTarget = restored }
       }
     } catch {
-      guard !Task.isCancelled, token == readID, request == key else { return }
-      if append { pageFailed = true } else { loadFailed = true }
+      guard !Task.isCancelled, pages.accepts(token), key == request else { return }
+      pages.fail(key)
     }
   }
 }

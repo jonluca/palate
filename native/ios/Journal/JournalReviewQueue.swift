@@ -1,0 +1,45 @@
+import Foundation
+
+/// The manifest contains every pending ID. Only the requested rows hold full cards.
+struct JournalReviewQueue: Sendable {
+  struct Filter: Equatable, Sendable {
+    let food: Bool
+    let restaurant: Bool
+    var activeCount: Int { (food ? 1 : 0) + (restaurant ? 1 : 0) }
+  }
+
+  let manifest: JournalReviewManifest
+  let keys: [JournalReviewManifest.Entry]
+  let exactCount: Int
+  let eligibleMaps: Set<String>
+
+  init(manifest: JournalReviewManifest, filter: Filter) {
+    self.manifest = manifest
+    keys = manifest.matching(food: filter.food, restaurant: filter.restaurant)
+    exactCount = keys.prefix { $0.matchedRestaurant != nil }.count
+    eligibleMaps = Set(keys.dropFirst(exactCount).prefix(8).map(\.id))
+  }
+
+  func page(
+    _ db: SQLiteConnection, range: Range<Int>, previous: [JournalReviewRow]
+  ) throws -> [JournalReviewRow] {
+    let entries = keys[range]
+    // SQLite keys compare byte-for-byte. Using the UTF-8 bytes avoids reusing
+    // a different visit whose ID has a canonically equivalent spelling.
+    var rows = Dictionary(uniqueKeysWithValues: previous.map { (Data($0.id.utf8), $0) })
+    let missing = entries.filter { rows[Data($0.id.utf8)] == nil }
+    let ids = missing.map(\.id)
+    let visits = try JournalReviewManifest.hydrate(db, ids: ids)
+    let places = try JournalReviewManifest.suggestions(db, ids: ids)
+    let exact = Dictionary(
+      uniqueKeysWithValues: missing.compactMap { entry in
+        entry.exact.map { (Data(entry.id.utf8), $0) }
+      })
+    for visit in visits {
+      try Task.checkCancellation()
+      let key = Data(visit.id.utf8)
+      rows[key] = JournalReviewRow(visit: visit, guide: places[visit.id] ?? [], exact: exact[key])
+    }
+    return entries.compactMap { rows[Data($0.id.utf8)] }
+  }
+}

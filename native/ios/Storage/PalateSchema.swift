@@ -1,5 +1,16 @@
 // The native store opens the same schema as the Expo app in place.
 enum PalateSchema {
+  // This additive table leaves the original photo rows readable by older clients.
+  static let photoExclusions = """
+    CREATE TABLE IF NOT EXISTS manually_unlinked_photos (
+      assetId TEXT PRIMARY KEY NOT NULL REFERENCES photos(id) ON DELETE CASCADE
+    )
+    """
+  static let availableForGrouping = """
+    p.visitId IS NULL AND p.latitude BETWEEN -90 AND 90 AND p.longitude BETWEEN -180 AND 180
+      AND NOT EXISTS (SELECT 1 FROM manually_unlinked_photos e WHERE e.assetId=p.id)
+    """
+
   static let tables = """
     -- Michelin reference data (read-only, ~15k restaurants)
         CREATE TABLE IF NOT EXISTS michelin_restaurants (

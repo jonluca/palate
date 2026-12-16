@@ -12,10 +12,8 @@ struct PhotoGalleryView: View {
   @State private var videoRequest: PHImageRequestID?
   @State private var generation = UUID()
   @State private var labels: [PhotoFoodAnalyzer.Label] = []
-  @State private var magnification: CGFloat = 1
-  @State private var committedScale: CGFloat = 1
-  @State private var offset: CGSize = .zero
-  @State private var originalOffset: CGSize = .zero
+  @State private var direction = 1
+  @State private var zoomed = false
   @State private var preheatOwner = UUID()
   @Environment(PalateStore.self) private var store
   @Environment(\.dismiss) private var dismiss
@@ -35,38 +33,16 @@ struct PhotoGalleryView: View {
             if let player, playerID == id {
               VideoPlayer(player: player).tag(id)
             } else {
-              PhotoThumbnail(
-                assetID: id, contentMode: .fit,
-                resolutionScale: id == selected ? ceil(committedScale) : 1
-              )
-              .contentShape(.rect)
-              .scaleEffect(id == selected ? magnification : 1)
-              .offset(id == selected ? offset : .zero)
-              .gesture(
-                MagnifyGesture()
-                  .onChanged { magnification = min(5, max(1, committedScale * $0.magnification)) }
-                  .onEnded { _ in
-                    committedScale = magnification
-                    if magnification == 1 {
-                      offset = .zero
-                      originalOffset = .zero
-                    }
-                  }
-              )
-              .simultaneousGesture(id == selected && magnification > 1 ? pan : nil)
-              .onTapGesture(count: 2) {
-                magnification = magnification > 1 ? 1 : 2.5
-                committedScale = magnification
-                offset = .zero
-                originalOffset = .zero
+              PhotoGalleryPage(assetID: id, viewport: geometry.size, selected: id == selected) {
+                zoomed = $0
               }.tag(id)
             }
           }
         }.tabViewStyle(.page(indexDisplayMode: .never))
           .simultaneousGesture(
             DragGesture().onEnded { motion in
-              if magnification == 1 && playerID != selected && motion.translation.height > 120
-                && abs(motion.translation.width) < 100
+              if !zoomed, playerID != selected, motion.translation.height > 120,
+                abs(motion.translation.width) < 100
               {
                 dismiss()
               }
@@ -105,6 +81,23 @@ struct PhotoGalleryView: View {
           }
         }.padding().foregroundStyle(.white)
       }
+      .onChange(of: selected) { old, new in
+        zoomed = false
+        if let start = assetIDs.firstIndex(of: old), let end = assetIDs.firstIndex(of: new) {
+          direction = end < start ? -1 : 1
+        }
+        preheat(size: geometry.size)
+      }
+      .onChange(of: assetIDs) { _, ids in
+        if ids.isEmpty {
+          dismiss()
+        } else if !ids.contains(selected) {
+          selected = ids[0]
+        } else {
+          preheat(size: geometry.size)
+        }
+      }
+      .onAppear { preheat(size: geometry.size) }
       .onChange(of: geometry.size) { _, size in preheat(size: size) }
       .onReceive(
         NotificationCenter.default.publisher(
@@ -113,13 +106,8 @@ struct PhotoGalleryView: View {
         preheat(size: geometry.size)
       }
       .task(id: selected) {
-        committedScale = 1
-        magnification = 1
-        offset = .zero
-        originalOffset = .zero
         stopVideo()
         labels = []
-        preheat(size: geometry.size)
         await loadMedia(selected)
       }
     }
@@ -129,19 +117,18 @@ struct PhotoGalleryView: View {
     }
   }
 
-  private var pan: some Gesture {
-    DragGesture().onChanged { value in
-      offset = CGSize(
-        width: originalOffset.width + value.translation.width,
-        height: originalOffset.height + value.translation.height)
-    }.onEnded { _ in originalOffset = offset }
-  }
-
   private func preheat(size: CGSize) {
-    guard let i = assetIDs.firstIndex(of: selected) else { return }
-    let window = assetIDs[max(0, i - 2)..<min(assetIDs.count, i + 3)]
-    let keys = window.compactMap {
-      PhotoThumbnail.key($0, size: size, scale: displayScale, fill: false)
+    guard let i = assetIDs.firstIndex(of: selected), assetIDs.count > 1 else {
+      PhotoAssetThumbnailStore.shared.endPreheat(ownerID: preheatOwner)
+      return
+    }
+    // A full-screen target can consume most of the preheater's pixel budget.
+    // The selected image is already requested, so favor the next page in swipe order.
+    let keys = [direction, -direction, 2 * direction, -2 * direction].compactMap {
+      step -> PhotoAssetThumbnailRequestKey? in
+      let index = i + step
+      guard assetIDs.indices.contains(index) else { return nil }
+      return PhotoThumbnail.key(assetIDs[index], size: size, scale: displayScale, fill: false)
     }
     PhotoAssetThumbnailStore.shared.updatePreheat(
       ownerID: preheatOwner, scopeID: "gallery", candidates: keys)
@@ -151,21 +138,22 @@ struct PhotoGalleryView: View {
     guard
       let row = try? await store.database.read({ db in
         try db.rows("SELECT mediaType,foodLabels FROM photos WHERE id=?", [.text(id)]).first
-      }), !Task.isCancelled
+      }), !Task.isCancelled, selected == id
     else { return }
     if row.string("mediaType") == "video" {
       let asset = await Task.detached(priority: .userInitiated) {
         PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
       }.value
-      guard let asset, !Task.isCancelled else { return }
+      guard let asset, !Task.isCancelled, selected == id else { return }
       let options = PHVideoRequestOptions()
       options.isNetworkAccessAllowed = true
       let token = generation
       videoRequest = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) {
         item, _ in
         Task { @MainActor in
-          guard let item, generation == token, selected == id else { return }
+          guard generation == token, selected == id else { return }
           videoRequest = nil
+          guard let item else { return }
           playerID = id
           let playback = AVQueuePlayer()
           loop = AVPlayerLooper(player: playback, templateItem: item)

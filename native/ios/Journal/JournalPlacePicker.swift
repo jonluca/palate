@@ -10,18 +10,31 @@ struct JournalPlacePicker: View {
   var calendarTitle: String?
   var suggested: [JournalPlace]?
   let select: (JournalPlace) -> Void
-  @State private var query = ""
-  @State private var visited: [JournalPlace] = []
-  @State private var moreVisited = false
-  @State private var guide: [JournalPlace] = []
-  @State private var maps: [JournalPlace] = []
-  @State private var error: String?
-  @State private var searching = false
-  @AppStorage("googleMapsApiKey") private var googleKey = ""
-  @State private var google: [JournalGooglePlaces.Place] = []
-  @State private var googleBusy = false
   private enum Source { case nearby, apple, google }
-  @State private var source = Source.nearby
+  private struct Search: Equatable {
+    var text = ""
+    // An explicit provider or Back tap takes priority over automatic Apple Maps results.
+    var provider: Source?
+    var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  }
+  private struct Result: Identifiable, Sendable {
+    let place: JournalPlace
+    let score: Double
+    var id: String { place.id }
+  }
+  @State private var search = Search()
+  @State private var visited: [Result] = []
+  @State private var moreVisited = false
+  @State private var paging = false
+  @State private var guide: [Result] = []
+  @State private var remote: [Result] = []
+  @State private var localError: String?
+  @State private var remoteError: String?
+  @State private var loadingNearby = false
+  @State private var loadingProvider = false
+  @AppStorage("googleMapsApiKey") private var googleKey = ""
+  @State private var google = [String: JournalGooglePlaces.Place]()
+  private var source: Source { search.provider ?? .nearby }
 
   var body: some View {
     NavigationStack {
@@ -33,42 +46,36 @@ struct JournalPlacePicker: View {
         if source == .nearby {
           if !visited.isEmpty {
             Section("Your Restaurants") {
-              ForEach(ranked(visited)) { place in row(place) }
-              if moreVisited { Button("Show More") { Task { await nextVisitedPage() } } }
+              ForEach(visited) { result in row(result) }
+              if moreVisited {
+                Button("Show More") { Task { await nextVisitedPage() } }.disabled(paging)
+              }
             }
           }
-          if !guide.isEmpty || !searching {
+          if !guide.isEmpty || !loadingNearby {
             Section("Nearby Restaurants") {
-              ForEach(ranked(guide)) { place in row(place) }
-              if !searching && guide.isEmpty {
+              ForEach(guide) { result in row(result) }
+              if !loadingNearby && guide.isEmpty && localError == nil {
                 Text("No restaurants found nearby").foregroundStyle(.secondary)
               }
             }
           }
-        } else if source == .apple {
-          Section {
-            if searching { ProgressView("Searching Apple Maps...") }
-            ForEach(ranked(maps)) { place in row(place) }
-            if !searching && maps.isEmpty {
-              Text("No restaurants found nearby").foregroundStyle(.secondary)
-            }
-          } header: {
-            providerHeader("Apple Maps Results")
-          }
         } else {
+          let provider = source == .apple ? "Apple Maps" : "Google Maps"
           Section {
-            if googleBusy { ProgressView() }
-            ForEach(ranked(preferGuide(google.map(JournalPlace.init(google:))))) { place in
-              row(place)
+            if loadingProvider {
+              ProgressView("Searching \(provider)…")
+            } else if remote.isEmpty && remoteError == nil {
+              Text("No matching restaurants found.").foregroundStyle(.secondary)
             }
-            if !googleBusy && google.isEmpty {
-              Text("No restaurants found nearby").foregroundStyle(.secondary)
-            }
+            ForEach(remote) { result in row(result) }
           } header: {
-            providerHeader("Google Maps Results")
+            providerHeader("\(provider) Results")
           }
         }
-        if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+        if let error = source == .nearby ? localError : remoteError {
+          Text(error).font(.footnote).foregroundStyle(.secondary)
+        }
       }
       .safeAreaInset(edge: .bottom) {
         if source == .nearby {
@@ -76,15 +83,19 @@ struct JournalPlacePicker: View {
             Text("Set a Google Maps API key in Settings to search Google Maps").font(.footnote)
               .foregroundStyle(.secondary).padding().frame(maxWidth: .infinity).background(.bar)
           } else {
-            Button(googleBusy ? "Searching..." : "Search Google Maps Instead") { googleSearch() }
-              .buttonStyle(.bordered).disabled(googleBusy).padding().frame(maxWidth: .infinity)
+            Button("Search Google Maps Instead") { search.provider = .google }
+              .buttonStyle(.bordered).padding().frame(maxWidth: .infinity)
               .background(.bar)
           }
         }
       }
       .navigationTitle("Select Restaurant").navigationBarTitleDisplayMode(.inline)
       .searchable(
-        text: $query, placement: .navigationBarDrawer(displayMode: .always),
+        text: Binding(
+          get: { search.text },
+          set: { value in
+            if search.text != value { search = Search(text: value) }
+          }), placement: .navigationBarDrawer(displayMode: .always),
         prompt: "Search restaurants..."
       )
       .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -93,27 +104,33 @@ struct JournalPlacePicker: View {
           Button("Close", systemImage: "xmark.circle.fill") { dismiss() }
         }
       }
-      .onAppear { query = initialQuery }
-      .task(id: query) { await search() }
+      .onAppear {
+        if !initialQuery.isEmpty && search.text.isEmpty { search = Search(text: initialQuery) }
+      }
+      .task(id: search.text) { await searchNearby() }
+      .task(id: search) { [search] in await searchProvider(search) }
     }
   }
 
   private func providerHeader(_ title: String) -> some View {
     HStack {
-      Button("Back to nearby restaurants", systemImage: "chevron.left") { source = .nearby }
-        .labelStyle(.iconOnly)
+      Button("Back to nearby restaurants", systemImage: "chevron.left") {
+        search.provider = .nearby
+      }
+      .labelStyle(.iconOnly)
       Text(title)
       if !sortTerm.isEmpty { Text("(sorted by match)").font(.caption) }
     }
   }
   private var sortTerm: String {
-    let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = search.trimmed
     return CalendarNameNormalizer.normalize(text.isEmpty ? calendarTitle ?? "" : text)
   }
   private func preferGuide(_ results: [JournalPlace]) -> [JournalPlace] {
     var preferred = [String: JournalPlace]()
-    for place in (visited + guide) where place.id.hasPrefix("michelin-") {
-      let name = CalendarNameNormalizer.normalize(place.name)
+    for result in (visited + guide) where result.id.hasPrefix("michelin-") {
+      let place = result.place
+      let name = JournalNearby.nameKey(place.name)
       if preferred[name] == nil
         || (place.suggestedDistance ?? .infinity)
           < (preferred[name]?.suggestedDistance ?? .infinity)
@@ -123,24 +140,24 @@ struct JournalPlacePicker: View {
     }
     var seen = Set<String>()
     return results.compactMap { place in
-      let chosen = preferred[CalendarNameNormalizer.normalize(place.name)] ?? place
+      let chosen = preferred[JournalNearby.nameKey(place.name)] ?? place
       return seen.insert(chosen.id).inserted ? chosen : nil
     }
   }
-  private func row(_ result: JournalPlace) -> some View {
+  private func row(_ result: Result) -> some View {
     Button {
-      select(result)
+      select(result.place)
     } label: {
-      rowLabel(result)
+      rowLabel(result.place, match: result.score > 0.5)
     }.buttonStyle(.plain)
   }
 
-  private func rowLabel(_ place: JournalPlace) -> some View {
+  private func rowLabel(_ place: JournalPlace, match: Bool) -> some View {
     HStack {
       VStack(alignment: .leading, spacing: 4) {
         HStack {
           Text(place.name).font(.headline)
-          if !sortTerm.isEmpty && similarity(place.name, term: sortTerm) > 0.5 {
+          if match {
             Text("Match").font(.caption2.bold()).foregroundStyle(.green)
           }
         }
@@ -151,7 +168,7 @@ struct JournalPlacePicker: View {
               : "\((meters/1000).formatted(.number.precision(.fractionLength(1))))km"
           ).font(.caption2).foregroundStyle(.secondary)
         }
-        if let raw = google.first(where: { $0.placeID == place.id }) {
+        if source == .google, let raw = google[place.id] {
           HStack {
             if let rating = raw.rating {
               Label(
@@ -178,8 +195,9 @@ struct JournalPlacePicker: View {
       Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
     }
   }
-  private func similarity(_ name: String, term: String) -> Double {
-    let needle = Array(term.utf16)
+  private nonisolated static func similarity(_ name: String, term: String, needle: [UInt16])
+    -> Double
+  {
     let normalized = CalendarNameNormalizer.normalize(name)
     if normalized == term { return 1 }
     guard !normalized.isEmpty else { return 0 }
@@ -200,59 +218,53 @@ struct JournalPlacePicker: View {
     }
     return 1 - Double(previous[needle.count]) / maximum
   }
-  private func ranked(_ values: [JournalPlace]) -> [JournalPlace] {
-    let term = sortTerm
-    guard !term.isEmpty else { return values }
-    var ranked: [(index: Int, place: JournalPlace, score: Double)] = []
-    for (index, place) in values.enumerated() {
-      ranked.append((index, place, similarity(place.name, term: term)))
+  // Compute edit distance once per result, outside the main actor and SwiftUI row rendering.
+  private nonisolated static func ranked(
+    _ values: [JournalPlace], term: String, appendingTo previous: [Result] = []
+  ) async throws -> [Result] {
+    let needle = Array(term.utf16)
+    var results = previous
+    for place in values {
+      try Task.checkCancellation()
+      let score = term.isEmpty ? 0 : similarity(place.name, term: term, needle: needle)
+      results.append(Result(place: place, score: score))
     }
-    ranked.sort { a, b in
-      if a.score == b.score { return a.index < b.index }
-      return a.score > b.score
-    }
-    return ranked.map { $0.place }
+    if !term.isEmpty { results.sort { $0.score > $1.score } }
+    return results
   }
   private func nextVisitedPage() async {
-    let (name, offset) = (query, visited.count)
+    guard !paging, moreVisited else { return }
+    paging = true
+    defer { paging = false }
+    let name = search.trimmed
+    let offset = visited.count
+    localError = nil
     do {
       let page = try await store.database.read {
         try JournalRead.searchedVisits($0, name: name, offset: offset)
       }
+      guard search.trimmed == name, visited.count == offset else { return }
+      let ranked = try await Self.ranked(page, term: sortTerm, appendingTo: visited)
       try Task.checkCancellation()
-      guard query == name && visited.count == offset else { return }
-      visited += page
+      guard search.trimmed == name, visited.count == offset else { return }
+      visited = ranked
       moreVisited = page.count == 64
-    } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-  }
-  private func googleSearch() {
-    let value = query
-    source = .google
-    googleBusy = true
-    Task {
-      defer { googleBusy = false }
-      do {
-        let rows = try await JournalGooglePlaces.shared.search(
-          query: "", latitude: latitude, longitude: longitude, apiKey: googleKey)
-        if value == query {
-          google = rows.filter {
-            value.isEmpty
-              || ($0.name + " " + ($0.formattedAddress ?? $0.vicinity ?? ""))
-                .localizedCaseInsensitiveContains(value)
-          }
-          error = rows.isEmpty ? "No matching Google places." : nil
-        }
-      } catch { self.error = error.localizedDescription }
+      let addedIDs = Set(page.map(\.id))
+      guide.removeAll { addedIDs.contains($0.id) }
+    } catch {
+      if !Task.isCancelled, search.trimmed == name { localError = error.localizedDescription }
     }
   }
-  private func search() async {
-    let savedName = query
-    let (q, lat, lon) = (query.trimmingCharacters(in: .whitespacesAndNewlines), latitude, longitude)
-    source = .nearby
-    searching = true
-    error = nil
-    maps = []
-    google = []
+  private func searchNearby() async {
+    guard !Task.isCancelled else { return }
+    let (q, lat, lon) = (search.trimmed, latitude, longitude)
+    let term = sortTerm
+    loadingNearby = true
+    defer { if !Task.isCancelled { loadingNearby = false } }
+    localError = nil
+    visited = []
+    moreVisited = false
+    guide = []
     do {
       let suggestions = self.suggested
       let (saved, places) = try await store.database.read {
@@ -264,66 +276,102 @@ struct JournalPlacePicker: View {
         } else {
           around = try db.rows(
             """
-            SELECT m.*,palate_distance(m.latitude,m.longitude,?1,?2) meters FROM michelin_restaurant_spatial_index s JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
-            WHERE s.maximumLatitude>=?3 AND s.minimumLatitude<=?4 AND \(JournalRead.active) AND meters <= 200 ORDER BY meters,m.id
+            SELECT m.*,palate_distance(m.latitude,m.longitude,?1,?2) suggestedDistance FROM michelin_restaurant_spatial_index s CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
+            WHERE s.maximumLatitude>=?3 AND s.minimumLatitude<=?4 AND \(JournalRead.active) AND suggestedDistance <= 200 ORDER BY suggestedDistance,m.id
             """, [.real(lat), .real(lon), .real(lat - 0.002), .real(lat + 0.002)]
           ).map(JournalPlace.init)
         }
         return (
-          q.isEmpty ? [] : try JournalRead.searchedVisits(db, name: savedName, offset: 0), around
+          q.isEmpty ? [] : try JournalRead.searchedVisits(db, name: q, offset: 0), around
         )
       }
       try Task.checkCancellation()
-      visited = saved
-      moreVisited = saved.count == 64
       let savedIDs = Set(saved.map(\.id))
       func visible(_ p: JournalPlace) -> Bool {
         !savedIDs.contains(p.id)
           && (q.isEmpty
             || [p.name, p.cuisine, p.address].contains { $0.localizedCaseInsensitiveContains(q) })
       }
-      guide = places.filter(visible)
+      let first = try await Self.ranked(saved, term: term)
+      let local = try await Self.ranked(places.filter(visible), term: term)
+      try Task.checkCancellation()
+      visited = first
+      moreVisited = saved.count == 64
+      guide = local
       let nearby = (try? await JournalNearby.shared.places(latitude: lat, longitude: lon)) ?? []
       try Task.checkCancellation()
-      let guideNames = Set(places.map { CalendarNameNormalizer.normalize($0.name) })
-      guide += nearby.filter { p in
-        visible(p) && !guideNames.contains(CalendarNameNormalizer.normalize(p.name))
+      let guideNames = Set(places.map { JournalNearby.nameKey($0.name) })
+      let extras = nearby.filter { p in
+        visible(p) && !guideNames.contains(JournalNearby.nameKey(p.name))
           && !places.contains { $0.mapLocation.distance(from: p.mapLocation) < 30 }
       }
-      if q.isEmpty {
-        searching = false
-        return
+      if !extras.isEmpty {
+        let combined = try await Self.ranked(extras, term: term, appendingTo: local)
+        try Task.checkCancellation()
+        let visitedIDs = Set(visited.map(\.id))
+        guide = combined.filter { !visitedIDs.contains($0.id) }
       }
+      guard !q.isEmpty, search.provider == nil else { return }
       // Keep local results interactive while coalescing requests to Apple Maps.
       try await Task.sleep(for: .milliseconds(350))
-      source = .apple
-      let request = MKLocalSearch.Request()
-      request.naturalLanguageQuery = q
-      request.resultTypes = .pointOfInterest
-      request.pointOfInterestFilter = .init(including: [
-        .restaurant, .cafe, .bakery, .brewery, .winery, .foodMarket, .nightlife,
-      ])
-      request.region = .init(
-        center: .init(latitude: lat, longitude: lon), latitudinalMeters: 2_000,
-        longitudinalMeters: 2_000)
-      let search = MKLocalSearch(request: request)
-      let response = try await withTaskCancellationHandler {
-        try await search.start()
-      } onCancel: {
-        search.cancel()
+      if search.trimmed == q, search.provider == nil { search.provider = .apple }
+    } catch {
+      if !Task.isCancelled { localError = error.localizedDescription }
+    }
+  }
+
+  private func searchProvider(_ key: Search) async {
+    guard !Task.isCancelled, search == key else { return }
+    remote = []
+    google = [:]
+    remoteError = nil
+    guard let provider = key.provider, provider != .nearby else { return }
+    let q = key.trimmed
+    loadingProvider = true
+    defer { if !Task.isCancelled { loadingProvider = false } }
+    do {
+      let places: [JournalPlace]
+      if provider == .google {
+        let rows = try await JournalGooglePlaces.shared.search(
+          query: q, latitude: latitude, longitude: longitude, apiKey: googleKey)
+        try Task.checkCancellation()
+        google = Dictionary(rows.map { ($0.placeID, $0) }, uniquingKeysWith: { first, _ in first })
+        places = rows.map(JournalPlace.init(google:))
+      } else {
+        places = try await appleSearch(q)
       }
       try Task.checkCancellation()
-      let center = CLLocation(latitude: lat, longitude: lon)
-      maps = preferGuide(
-        response.mapItems.map {
-          var place = JournalPlace(mapItem: $0)
-          place.suggestedDistance = center.distance(from: place.mapLocation)
-          return place
-        })
+      let results = try await Self.ranked(preferGuide(places), term: sortTerm)
+      try Task.checkCancellation()
+      guard search == key else { return }
+      remote = results
     } catch {
-      guard !Task.isCancelled else { return }
-      self.error = error.localizedDescription
+      if !Task.isCancelled, search == key { remoteError = error.localizedDescription }
     }
-    searching = false
+  }
+
+  private func appleSearch(_ q: String) async throws -> [JournalPlace] {
+    let request = MKLocalSearch.Request()
+    request.naturalLanguageQuery = q
+    request.resultTypes = .pointOfInterest
+    request.pointOfInterestFilter = .init(including: [
+      .restaurant, .cafe, .bakery, .brewery, .winery, .foodMarket, .nightlife,
+    ])
+    request.region = .init(
+      center: .init(latitude: latitude, longitude: longitude), latitudinalMeters: 2_000,
+      longitudinalMeters: 2_000)
+    let search = MKLocalSearch(request: request)
+    let response = try await withTaskCancellationHandler {
+      try await search.start()
+    } onCancel: {
+      search.cancel()
+    }
+    try Task.checkCancellation()
+    let center = CLLocation(latitude: latitude, longitude: longitude)
+    return response.mapItems.map {
+      var place = JournalPlace(mapItem: $0)
+      place.suggestedDistance = center.distance(from: place.mapLocation)
+      return place
+    }
   }
 }

@@ -1,4 +1,3 @@
-import MapKit
 import SwiftUI
 
 struct JournalRestaurantView: View {
@@ -7,18 +6,14 @@ struct JournalRestaurantView: View {
   @State private var place: JournalPlace?
   @State private var guide = JournalGuideDetails()
   @State private var visits: [JournalVisit] = []
-  @State private var more = false
-  @State private var ready = false
+  @State private var pages = JournalPageWindow<String>()
   @State private var edit = false
   @State private var add = false
-  @State private var error: String?
-
   @State private var count = 0
   @State private var videos = [String: Double]()
 
-  private struct Source: Equatable {
-    let id: String
-    let revision: Int
+  private var request: JournalPageWindow<String>.Request {
+    pages.request(filter: id, revision: store.revision)
   }
 
   var body: some View {
@@ -39,36 +34,21 @@ struct JournalRestaurantView: View {
             }.accessibilityLabel("Add Visit")
           }.font(.footnote).foregroundStyle(PalateStyle.muted).padding(.horizontal, 4).padding(
             .top, 6)
-          ForEach(visits) { visit in
-            NavigationLink {
-              JournalVisitView(id: visit.id)
-            } label: {
-              VStack(spacing: 0) {
-                JournalPhotoStrip(
-                  ids: visit.preview, height: 96, cornerRadius: 0, spacing: 0, maximumPhotos: 4,
-                  minimumThumbnailWidth: 110, videos: videos)
-                HStack {
-                  VStack(alignment: .leading, spacing: 4) {
-                    Text(
-                      visit.start.formatted(
-                        .dateTime.weekday(.abbreviated).month(.abbreviated).day().year())
-                    ).font(.subheadline.weight(.medium)).foregroundStyle(.white)
-                    Text(
-                      "at \(visit.start.formatted(.dateTime.hour().minute().locale(Locale(identifier: Locale.preferredLanguages.first ?? Locale.current.identifier))))"
-                    )
-                  }
-                  Spacer()
-                  Label("\(visit.photoCount.formatted()) photos", systemImage: "photo")
-                  Image(systemName: "chevron.right")
-                }.font(.footnote).foregroundStyle(PalateStyle.muted).padding(16)
-              }.palateCard()
-            }
+          ForEach(JournalIndexedRows(values: visits)) { item in
+            historyCard(item.value)
+              .onAppear { requestNextPage(near: item.index) }
           }
-          if more { ProgressView().task(id: visits.last?.id) { await load(append: true) } }
-        } else if ready {
-          ContentUnavailableView("Restaurant unavailable", systemImage: "fork.knife")
-        } else {
+        }
+        if pages.hasFailed(request) {
+          Button("Retry loading restaurant and visits") { Task { await load(request) } }
+            .buttonStyle(.bordered).frame(maxWidth: .infinity)
+        } else if pages.displayed == nil {
           ProgressView().frame(maxWidth: .infinity)
+        } else if place == nil {
+          ContentUnavailableView("Restaurant unavailable", systemImage: "fork.knife")
+        } else if visits.count < count {
+          ProgressView().frame(maxWidth: .infinity)
+            .task(id: pages.displayed) { requestNextPage(near: visits.count) }
         }
       }.padding(16)
     }.buttonStyle(.plain)
@@ -85,21 +65,55 @@ struct JournalRestaurantView: View {
       }
       .sheet(isPresented: $edit) { if let place { JournalRestaurantEditView(place: place) } }
       .sheet(isPresented: $add) { if let place { JournalAddVisitView(place: place) } }
-      .task(id: Source(id: id, revision: store.revision)) { await load(append: false) }
+      .modifier(JournalPageTask(request: { request }) { await load($0) })
       .task(id: id) {
         PalateReporting.screen("restaurant")
         PalateReporting.event("restaurant_viewed")
       }
-      .modifier(JournalErrorModifier(message: $error))
   }
 
-  private func load(append: Bool) async {
-    let (id, after) = (id, append ? visits.last : nil)
+  private func historyCard(_ visit: JournalVisit) -> some View {
+    let date = Date.FormatStyle(timeZone: visit.timeZone ?? .current)
+      .weekday(.abbreviated).month(.abbreviated).day().year()
+    return NavigationLink {
+      JournalVisitView(id: visit.id)
+    } label: {
+      VStack(spacing: 0) {
+        JournalPhotoStrip(
+          ids: visit.preview, height: 96, cornerRadius: 0, spacing: 0, maximumPhotos: 4,
+          minimumThumbnailWidth: 110, videos: videos)
+        HStack {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(visit.start.formatted(date)).font(.subheadline.weight(.medium)).foregroundStyle(
+              .white)
+            Text("at \(JournalVisitRow.time(visit.start, in: visit.timeZone))")
+          }
+          Spacer()
+          Label("\(visit.photoCount.formatted()) photos", systemImage: "photo")
+          Image(systemName: "chevron.right")
+        }.font(.footnote).foregroundStyle(PalateStyle.muted).padding(16)
+      }.palateCard()
+    }
+  }
+
+  private func requestNextPage(near index: Int) {
+    guard visits.count < count else { return }
+    pages.advance(near: index, loadedCount: visits.count, request: request)
+  }
+
+  private func load(_ key: JournalPageWindow<String>.Request) async {
+    guard !Task.isCancelled, key == request, let token = pages.begin(key) else { return }
+    let append = pages.isAppend(key)
+    let after = append ? visits.last : nil
+    let limit = key.count - (append ? visits.count : 0)
+    let id = key.filter
     do {
       let (p, g, page, number, media) = try await store.database.read { db in
+        try Task.checkCancellation()
         let p = append ? nil : try JournalRead.place(db, id: id)
         let g = append ? JournalGuideDetails() : try JournalGuideDetails.load(db, id: id)
-        let page = try JournalRead.visits(db, filter: "Confirmed", after: after, restaurantID: id)
+        let page = try JournalRead.visits(
+          db, filter: "Confirmed", after: after, restaurantID: id, limit: limit)
         let number =
           append
           ? 0
@@ -110,11 +124,10 @@ struct JournalRestaurantView: View {
         return (p, g, page, number, try JournalReviewManifest.previewVideos(db, visits: page))
       }
       try Task.checkCancellation()
+      guard pages.accepts(token), key == request else { return }
       if append {
-        if visits.last?.id == after?.id {
-          visits += page
-          videos.merge(media) { _, new in new }
-        }
+        visits += page
+        videos.merge(media) { _, new in new }
       } else {
         count = number
         videos = media
@@ -122,8 +135,10 @@ struct JournalRestaurantView: View {
         guide = g
         visits = page
       }
-      more = page.count == 64
-      ready = true
-    } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+      pages.succeed(key)
+    } catch {
+      guard !Task.isCancelled, pages.accepts(token), key == request else { return }
+      pages.fail(key)
+    }
   }
 }

@@ -36,17 +36,14 @@ private struct JournalVisitContent: View {
   let id: String
   var initialPhotoIndex: Int? = nil
   var initialAssetID: String? = nil
-  @State private var visit: JournalVisit?
-  @State private var ids: [String] = []
+  @State private var details: JournalVisitDetails?
+  private var visit: JournalVisit? { details?.visit }
+  private var ids: [String] { details?.ids ?? [] }
   @State private var gallery: GalleryPhoto?
   @State private var openedInitialPhoto = false
-  @State private var primary: JournalPlace?
-  @State private var guide: [JournalPlace] = []
-  @State private var maps: [JournalPlace] = []
-  @State private var selected: JournalPlace?
+  @State private var selectedID: String?
   @State private var labelDetails = false
   @State private var showAllLabels = false
-  @State private var videos = [String: Double]()
   @State private var events: [CalendarMatchingEvent] = []
   @State private var labels: [String] = []
   @State private var foodLabels: [String] = []
@@ -54,20 +51,19 @@ private struct JournalVisitContent: View {
   @State private var search = false
   @State private var merge = false
   @State private var ignore = false
-  @State private var ready = false
+  @State private var loadedRevision: Int?
+  @State private var loadFailed = false
   @State private var saving = false
   @State private var editingNotes = false
-  @State private var unscanned = 0
-  @State private var hasLabels = false
   @State private var locality: String?
-  @State private var photoTimeZone: TimeZone?
   @FocusState private var notesFocused: Bool
   @State private var error: String?
   @State private var feedback: String?
 
   var body: some View {
     ScrollView {
-      if let v = visit {
+      if let details {
+        let v = details.visit
         VStack(alignment: .leading, spacing: 18) {
           VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -88,15 +84,11 @@ private struct JournalVisitContent: View {
             } else {
               Text(name).font(.largeTitle.bold())
             }
-            if let primary,
-              let display = awardLabel(
-                v.status == "confirmed" && !(v.originalAward ?? "").isEmpty
-                  ? v.originalAward ?? primary.award : primary.award)
-            {
+            let award = details.award
+            if let display = awardLabel(award) {
               Label(
                 display,
-                systemImage: v.award.localizedCaseInsensitiveContains("star")
-                  ? "star.fill" : "fork.knife"
+                systemImage: JournalPlace.stars(award) > 0 ? "star.fill" : "fork.knife"
               ).font(.subheadline).foregroundStyle(.orange)
             }
             Text(dateLabel(v)).font(.body).foregroundStyle(.secondary)
@@ -107,9 +99,11 @@ private struct JournalVisitContent: View {
             {
               calendarCard(v)
             }
-            pendingCards(v)
+            pendingCards(details)
           }
-          JournalVisitPhotos(visit: v, ids: ids, videos: videos, feedback: { feedback = $0 }) {
+          JournalVisitPhotos(
+            visit: v, ids: ids, videos: details.videos, feedback: { feedback = $0 }
+          ) {
             gallery = GalleryPhoto(id: $0)
           }
           notesCard(v)
@@ -130,7 +124,7 @@ private struct JournalVisitContent: View {
             }.font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain).disabled(saving)
               .frame(maxWidth: .infinity)
           }
-          if unscanned > 0 || hasLabels {
+          if details.unscanned > 0 || details.hasLabels {
             Button {
               withAnimation { labelDetails.toggle() }
             } label: {
@@ -140,13 +134,14 @@ private struct JournalVisitContent: View {
               }.font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             }.buttonStyle(.plain)
             if labelDetails {
-              if unscanned > 0 {
+              if details.unscanned > 0 {
                 VStack(alignment: .leading, spacing: 8) {
                   Label("Food Detection", systemImage: "viewfinder").font(.subheadline)
                   PhotoVisitAnalysisButton(visitID: v.id)
-                  Text("\(unscanned) of \(ids.count) photos haven't been scanned for food").font(
-                    .caption
-                  ).foregroundStyle(.secondary)
+                  Text("\(details.unscanned) of \(ids.count) photos haven't been scanned for food")
+                    .font(
+                      .caption
+                    ).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
               }
               if v.food && !foodLabels.isEmpty {
@@ -170,7 +165,9 @@ private struct JournalVisitContent: View {
             }
           }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-      } else if ready {
+      } else if loadFailed {
+        Button("Retry loading visit") { Task { await load() } }.buttonStyle(.bordered)
+      } else if loadedRevision != nil {
         ContentUnavailableView {
           Label("Visit Not Found", systemImage: "fork.knife")
         } description: {
@@ -186,7 +183,7 @@ private struct JournalVisitContent: View {
         .hidden, for: .tabBar
       )
       .fullScreenCover(item: $gallery) { PhotoGalleryView(assetIDs: ids, initialID: $0.id) }
-      .onChange(of: ids.first, initial: true) {
+      .onChange(of: loadedRevision, initial: true) {
         guard !openedInitialPhoto, !ids.isEmpty else { return }
         if let initialAssetID, ids.contains(initialAssetID) {
           gallery = GalleryPhoto(id: initialAssetID)
@@ -196,7 +193,8 @@ private struct JournalVisitContent: View {
           openedInitialPhoto = true
         }
       }
-      .task(id: visit?.id) {
+      .task(id: visit.map { [$0.latitude, $0.longitude] }) {
+        locality = nil
         guard let v = visit, v.name == nil, v.suggestion == nil, v.event == nil,
           CLLocationCoordinate2DIsValid(.init(latitude: v.latitude, longitude: v.longitude))
         else { return }
@@ -228,11 +226,9 @@ private struct JournalVisitContent: View {
       .task(id: [String(labelDetails), String(store.revision)]) {
         if labelDetails { await loadLabels() }
       }
-      .task(id: visit.map { "\($0.id)-\($0.status)" }) {
-        guard let v = visit, v.status == "pending", PalateCalendar.authorized else {
-          events = []
-          return
-        }
+      .task(id: visit.flatMap { $0.status == "pending" ? [$0.start, $0.end] : nil }) {
+        events = []
+        guard let v = visit, v.status == "pending", PalateCalendar.authorized else { return }
         let candidates = await PalateCalendar.shared.records(
           start: v.start.timeIntervalSince1970 * 1000 - 1_800_000,
           end: v.end.timeIntervalSince1970 * 1000 + 1_800_000)
@@ -242,22 +238,21 @@ private struct JournalVisitContent: View {
           seen.insert(CalendarTitleCleaner.cleanEventTitle($0.title).lowercased()).inserted
         }
       }
-      .task(id: visit.map { "\($0.id)-\($0.status)" }) {
-        guard let v = visit, v.status == "pending", v.name == nil else {
-          maps = []
-          return
-        }
-        if let results = try? await JournalNearby.shared.places(
-          latitude: v.latitude, longitude: v.longitude), !Task.isCancelled
-        {
-          maps = results
-        }
+      .task(id: loadedRevision) {
+        guard let revision = loadedRevision, let details,
+          details.visit.status == "pending", details.visit.restaurantID == nil,
+          let maps = try? await JournalNearby.shared.places(
+            latitude: details.visit.latitude, longitude: details.visit.longitude),
+          !maps.isEmpty, !Task.isCancelled
+        else { return }
+        let ranked = await details.includingNearby(maps)
+        if !Task.isCancelled, revision == loadedRevision { self.details = ranked }
       }
       .sheet(isPresented: $search) {
         if let visit {
           JournalPlacePicker(
             latitude: visit.latitude, longitude: visit.longitude, calendarTitle: visit.event,
-            suggested: guide
+            suggested: details?.guide
           ) { p in
             search = false
             mutate(leave: true, event: "visit_confirmed") { db in
@@ -309,62 +304,22 @@ private struct JournalVisitContent: View {
     }
   }
   private func load() async {
+    let revision = store.revision
+    guard loadedRevision != revision else { return }
+    loadFailed = false
     let id = id
     do {
-      let (v, suggested, photos, places, clips, awaiting, hasDetails, zone) =
-        try await store.database.read {
-          db in
-          let args = [SQLValue.text(id)]
-          let v = try db.rows("\(JournalRead.visitSQL) WHERE v.id=?", args).first.map(
-            JournalVisit.init)
-          let assets = try db.rows(
-            """
-            SELECT p.id,p.mediaType,p.duration,p.foodDetected,p.latitude,p.longitude,
-             (CASE WHEN json_valid(p.allLabels) THEN json_array_length(p.allLabels)>0 ELSE 0 END
-               OR (?2 IS 1 AND p.foodDetected=1 AND CASE WHEN json_valid(p.foodLabels) THEN json_array_length(p.foodLabels)>0 ELSE 0 END)) hasLabels
-            FROM photos p WHERE p.visitId=?1 ORDER BY \(JournalRead.photoOrder)
-            """, args + [.integer(v?.food == true ? 1 : 0)])
-          let photos = assets.compactMap { $0.string("id") }
-          let clips = Dictionary(
-            uniqueKeysWithValues: assets.compactMap { row -> (String, Double)? in
-              guard row.string("mediaType") == "video", let id = row.string("id") else {
-                return nil
-              }
-              return (id, row.double("duration") ?? 0)
-            })
-          let places = try db.rows(
-            "SELECT m.*,s.distance suggestedDistance FROM visit_suggested_restaurants s JOIN michelin_restaurants m ON m.id=s.restaurantId WHERE s.visitId=? ORDER BY s.distance",
-            args
-          ).map(JournalPlace.init)
-          let suggested = try v?.suggestedID.flatMap { id in
-            try db.rows("SELECT * FROM michelin_restaurants WHERE id=?", [.text(id)]).first.map(
-              JournalPlace.init)
-          }
-          let point = assets.first { $0.double("latitude") != nil && $0.double("longitude") != nil }
-          let zone = point.flatMap { row -> TimeZone? in
-            guard let lat = row.double("latitude"), let lon = row.double("longitude") else {
-              return nil
-            }
-            return JournalTimeZone.find(latitude: lat, longitude: lon)
-          }
-          return (
-            v, suggested, photos, places, clips,
-            assets.filter { $0.int("foodDetected") == nil }.count,
-            assets.contains { $0.int("hasLabels") == 1 }, zone
-          )
-        }
+      let loaded = try await store.database.read { try JournalVisitDetails.load($0, id: id) }
       try Task.checkCancellation()
-      if visit == nil || notes == visit?.notes { notes = v?.notes ?? "" }
-      primary = suggested
-      visit = v
-      ids = photos
-      guide = places
-      videos = clips
-      unscanned = awaiting
-      hasLabels = hasDetails
-      photoTimeZone = zone
-      ready = true
-    } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+      guard revision == store.revision else { return }
+      if visit == nil || notes == visit?.notes { notes = loaded?.visit.notes ?? "" }
+      details = loaded
+      loadedRevision = revision
+    } catch {
+      guard !Task.isCancelled, revision == store.revision else { return }
+      loadFailed = true
+      self.error = error.localizedDescription
+    }
   }
   private func loadLabels() async {
     let visitID = id
@@ -430,7 +385,7 @@ private struct JournalVisitContent: View {
   private func dateLabel(_ v: JournalVisit) -> String {
     var date = Date.FormatStyle(date: .complete, time: .omitted)
     var hour = Date.FormatStyle(date: .omitted, time: .shortened)
-    if let zone = photoTimeZone ?? v.timeZone {
+    if let zone = details?.timeZone {
       date.timeZone = zone
       hour.timeZone = zone
     }
@@ -452,21 +407,23 @@ private struct JournalVisitContent: View {
       }
     }
   }
-  @ViewBuilder private func pendingCards(_ v: JournalVisit) -> some View {
-    let options = JournalNearby.options(
-      guide: v.name == nil ? guide : [], maps: v.name == nil ? maps : [], visit: v)
-    let choice = selected ?? options.recommended ?? primary
-    let checked = choice ?? options.places.first
-    if options.places.isEmpty && primary == nil && v.name == nil {
+  @ViewBuilder private func pendingCards(_ details: JournalVisitDetails) -> some View {
+    let v = details.visit
+    let primary = details.primary
+    let options = details.options
+    let choice = details.choice(selectedID: selectedID)
+    if v.restaurantID != nil, let primary {
+      Button("Change restaurant") { search = true }.font(.footnote)
+        .accessibilityLabel("Change restaurant from \(primary.name)")
+    } else if options.places.isEmpty && primary == nil {
       VStack(alignment: .leading, spacing: 10) {
         Label("No Michelin match found", systemImage: "magnifyingglass").font(.subheadline)
         Text(
           "We couldn't find a Michelin restaurant near this location. You can search for one manually."
         ).font(.subheadline).foregroundStyle(.secondary)
-        Button("Search Restaurants") { search = true }.buttonStyle(.bordered)
       }
       .frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
-    } else if options.places.count <= 1, let place = primary, v.name == nil {
+    } else if options.places.count <= 1, let place = primary {
       VStack(alignment: .leading, spacing: 7) {
         Label("Michelin Match Found", systemImage: "star.fill").font(.subheadline).foregroundStyle(
           .green)
@@ -486,12 +443,12 @@ private struct JournalVisitContent: View {
           .foregroundStyle(.secondary)
         ForEach(options.places) { place in
           Button {
-            selected = place
+            selectedID = place.id
           } label: {
             HStack {
               JournalPlaceRow(place: place)
               Spacer()
-              Image(systemName: checked?.id == place.id ? "checkmark.circle.fill" : "circle")
+              Image(systemName: choice?.id == place.id ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(.blue)
             }
           }.buttonStyle(.plain)
@@ -499,10 +456,6 @@ private struct JournalVisitContent: View {
         Button("Not in the list?") { search = true }.font(.footnote).frame(
           maxWidth: .infinity, alignment: .trailing)
       }.padding().palateCard()
-    }
-    if options.places.isEmpty || (options.places.count == 1 && primary != nil && v.name == nil) {
-      Button("Not in the list?") { search = true }.font(.footnote)
-        .frame(maxWidth: .infinity, alignment: .trailing)
     }
     VStack(spacing: 11) {
       Text(choice == nil ? "Is this a restaurant visit?" : "Confirm this restaurant?").font(
@@ -544,13 +497,13 @@ private struct JournalVisitContent: View {
       if editingNotes {
         Label("Notes", systemImage: "note.text").font(.footnote).foregroundStyle(.orange)
         TextField("Add notes about this visit...", text: $notes, axis: .vertical).lineLimit(4...12)
-          .focused($notesFocused).padding(8).background(
+          .disabled(saving).focused($notesFocused).padding(8).background(
             .secondary.opacity(0.1), in: .rect(cornerRadius: 8))
         HStack {
           Button("Cancel") {
             notes = v.notes
             editingNotes = false
-          }
+          }.disabled(saving)
           Spacer()
           Button(saving ? "Saving..." : "Save") {
             let value = notes.trimmingCharacters(in: .whitespacesAndNewlines)

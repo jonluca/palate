@@ -99,4 +99,6 @@ The refresh command verifies the new release’s hash, byte count and SQLite int
 
 App code lives in `native/ios`. Shared Swift photo and calendar components are declared in `Package.swift`. Run `swift test --configuration release` to exercise them on macOS. After changing Xcode source membership, run `xcodegen generate` from `native/ios` and keep the generated project with the change.
 
+Run `./scripts/test-journal-visits.sh` on macOS to check journal pagination, review decisions, and photo assignments against a temporary SQLite database.
+
 The distribution command is `./native/ios/Build/submit.sh`. It refreshes the bundled guide, archives the app, uploads native symbols and sends the signed build to App Store Connect. [Release reporting configuration](docs/crash-reporting.md)

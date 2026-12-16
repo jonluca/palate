@@ -100,7 +100,7 @@ actor PhotoMetadataScanner {
       return try db.rows(
         """
         SELECT 1 FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete' AND value='1'
-        UNION ALL SELECT 1 FROM photos WHERE visitId IS NULL AND latitude IS NOT NULL AND longitude IS NOT NULL LIMIT 1
+        UNION ALL SELECT 1 FROM photos p WHERE \(PalateSchema.availableForGrouping) LIMIT 1
         """
       ).first != nil
     }
