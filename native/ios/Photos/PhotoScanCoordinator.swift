@@ -13,6 +13,7 @@ final class PhotoScanCoordinator {
   private(set) var pace: String?
   private(set) var message: String?
   private(set) var failure: String?
+  private(set) var refreshInterrupted = false
   private(set) var finishedScan = false
   private(set) var visionVisitID: String?
   private(set) var authorization: PHAuthorizationStatus = .notDetermined
@@ -27,6 +28,7 @@ final class PhotoScanCoordinator {
   @ObservationIgnored private var observer: PhotoLibraryObserver?
   @ObservationIgnored private weak var activeStore: PalateStore?
   @ObservationIgnored private var refreshPending = false
+  @ObservationIgnored private var automaticPaused = false
   @ObservationIgnored private var timedPhase: String?
   @ObservationIgnored private var phaseStart = Date()
   @ObservationIgnored private var phaseBaseline = 0
@@ -34,12 +36,12 @@ final class PhotoScanCoordinator {
   func updateCounts(store: PalateStore) async {
     authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     if hasAccess {
-      libraryCount = await Task.detached(priority: .utility) {
+      libraryCount = try? await PhotoLibraryReader.read {
         let options = PHFetchOptions()
         options.includeAssetSourceTypes = .typeUserLibrary
         options.predicate = NSPredicate(format: "mediaType IN %@", [1, 2])
         return PHAsset.fetchAssets(with: options).count
-      }.value
+      }
     }
     await updatePendingCount(store: store)
   }
@@ -71,6 +73,7 @@ final class PhotoScanCoordinator {
       return
     }
     activeStore = store
+    automaticPaused = false
     if observer == nil {
       let changes = PhotoLibraryObserver { [weak self] in
         Task { @MainActor in self?.scheduleRefresh() }
@@ -93,10 +96,12 @@ final class PhotoScanCoordinator {
 
   func scan(store: PalateStore, initial: Bool) {
     guard !isWorking else { return }
+    automaticPaused = false
     start(.manual, store: store) { [self] in
       authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
       guard hasAccess else { throw PhotoScanError.permission }
-      await updateCounts(store: store)
+      try Task.checkCancellation()
+      if libraryCount == nil { await updateCounts(store: store) }
       try await runScan(store: store, initial: initial, automatic: false)
       finishedScan = true
     }
@@ -124,7 +129,20 @@ final class PhotoScanCoordinator {
     try await operation()
   }
 
-  func cancel() { work?.cancel() }
+  func cancel() {
+    if activity == .automatic {
+      automaticPaused = true
+      refreshPending = false
+    }
+    work?.cancel()
+  }
+
+  func retryRefresh() {
+    automaticPaused = false
+    scheduleRefresh()
+  }
+
+  func dismissRefreshError() { refreshInterrupted = false }
 
   func resetJournal(store: PalateStore) async throws {
     guard !isWorking, store.dataOperations == 0 else {
@@ -149,13 +167,14 @@ final class PhotoScanCoordinator {
     timedPhase = nil
     message = nil
     failure = nil
+    refreshInterrupted = false
     finishedScan = false
     libraryCount = nil
     pendingCount = nil
   }
 
   private func scheduleRefresh() {
-    guard let activeStore else { return }
+    guard let activeStore, !automaticPaused else { return }
     guard !isWorking else {
       refreshPending = true
       return
@@ -176,15 +195,25 @@ final class PhotoScanCoordinator {
     pace = nil
     fraction = nil
     failure = nil
+    refreshInterrupted = false
     message = nil
     if activity != .automatic { finishedScan = false }
-    detail = "Preparing photo library…"
+    detail = activity == .automatic ? "Checking saved photos…" : "Opening Photos…"
     work = Task { [weak self] in
       guard let self else { return }
       do { try await operation() } catch is CancellationError {
         message = "Scan paused. Saved progress is ready to resume."
-      } catch { failure = error.localizedDescription }
-      pendingCount = try? await PhotoFoodAnalyzer.pendingCount(store.database)
+      } catch {
+        failure = error.localizedDescription
+        if activity == .automatic, case PhotoScanError.libraryUnresponsive = error {
+          refreshInterrupted = true
+          automaticPaused = true
+          refreshPending = false
+        }
+      }
+      if !Task.isCancelled && failure == nil {
+        pendingCount = try? await PhotoFoodAnalyzer.pendingCount(store.database)
+      }
       work = nil
       self.activity = .idle
       if refreshPending { scheduleRefresh() }
@@ -192,6 +221,7 @@ final class PhotoScanCoordinator {
   }
 
   private func runScan(store: PalateStore, initial: Bool, automatic: Bool) async throws {
+    try Task.checkCancellation()
     let state = store.signposter.beginInterval("Photo scan", id: store.signposter.makeSignpostID())
     defer { store.signposter.endInterval("Photo scan", state) }
     let database = store.database
@@ -199,6 +229,7 @@ final class PhotoScanCoordinator {
     if !automatic { PalateReporting.event("scan_started") }
     if automatic {
       let repaired = try await database.write { db in
+        try Task.checkCancellation()
         // Earlier releases could finish a Vision page before synchronizing the visit summaries.
         let dirty =
           try db.rows(
@@ -220,6 +251,8 @@ final class PhotoScanCoordinator {
       }
       if repaired { store.changed() }
     }
+    try Task.checkCancellation()
+    detail = "Looking for changes in Photos…"
     let summary = try await scanner.ingest(database: database, automatic: automatic) {
       [weak self] done, total in
       await self?.setProgress("Scanning photos", done, total)
@@ -231,6 +264,7 @@ final class PhotoScanCoordinator {
       if automatic { PalateReporting.event("scan_started") }
       createdVisits = try await PhotoVisitGrouper.run(database: database)
       if summary.inserted > 0 || createdVisits > 0 { store.changed() }
+      try Task.checkCancellation()
       detail = "Matching calendar events…"
       try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic)
       if !automatic { try await runVision(store: store, scope: .quick) }
@@ -240,6 +274,7 @@ final class PhotoScanCoordinator {
       }
     }
     if automatic {
+      try Task.checkCancellation()
       try await runVision(store: store, scope: .automatic)
     } else {
       if PhotoAssetVisitFoodDetectionStrategy.resolve() == .fullPlanV1 {

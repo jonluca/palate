@@ -55,7 +55,8 @@ struct PhotoScanView: View {
                   title: "\(count.formatted()) Photos", detail: scanStatus, symbol: "photo.stack",
                   color: .green)
               }
-              if scan.activity == .manual || scan.activity == .vision {
+              if scan.activity == .manual || scan.activity == .vision || scan.activity == .automatic
+              {
                 ProgressView(value: scan.fraction).accessibilityLabel(scan.detail)
                 Text(scan.detail).font(.subheadline)
                 if let pace = scan.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
@@ -103,6 +104,7 @@ struct PhotoScanView: View {
       }
   }
   private var scanStatus: String {
+    if scan.activity == .automatic { return "Updating photos…" }
     if scan.activity == .vision { return "Deep scanning…" }
     if scan.activity == .manual { return "Scanning…" }
     return scan.finishedScan ? "Scan complete" : "Ready to scan"

@@ -1,9 +1,12 @@
 import Foundation
 
 enum PhotoScanError: LocalizedError {
-  case busy, permission, invalidCheckpoint, databaseReplaced, missingAssets, albumUnavailable
+  case libraryUnresponsive, busy, permission, invalidCheckpoint, databaseReplaced, missingAssets,
+    albumUnavailable
   var errorDescription: String? {
     switch self {
+    case .libraryUnresponsive:
+      "Photos stopped responding. Your saved progress is safe. Try scanning again."
     case .busy: "Finish the current photo scan before updating food keywords."
     case .permission: "Palate needs access to your photo library. You can allow access in Settings."
     case .invalidCheckpoint: "The saved photo-library checkpoint could not be read."

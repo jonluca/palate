@@ -32,6 +32,10 @@ public final class PhotoAssetScanSession {
     try self.init(exclusionSource: .none)
   }
 
+  convenience init(assetIdentifiers: [String]) throws {
+    try self.init(exclusionSource: .none, assetIdentifiers: assetIdentifiers)
+  }
+
   public convenience init(existingAssetIdentifiers: [String]) throws {
     try self.init(
       exclusionSource: existingAssetIdentifiers.isEmpty ? .none : .identifiers(existingAssetIdentifiers)
@@ -137,7 +141,12 @@ public final class PhotoAssetScanSession {
     }
   }
 
-  public func page(offset: Int, limit: Int) throws -> PhotoAssetScanPage {
+  /// An optional lookup skips metadata for saved assets. Offsets always count
+  /// examined assets, so a page can be empty and still have a following page.
+  public func page(
+    offset: Int, limit: Int, knownIdentifiers: (([String]) throws -> Set<String>)? = nil
+  ) throws -> PhotoAssetScanPage {
+    try Task.checkCancellation()
     guard offset >= 0, offset <= totalCount else {
       throw PhotoAssetScanError.invalidOffset(offset: offset, totalCount: totalCount)
     }
@@ -150,8 +159,21 @@ public final class PhotoAssetScanSession {
     var assets: [PhotoAssetScanRecord] = []
     assets.reserveCapacity(pageCount)
 
-    if let fetchResult {
+    if let fetchResult, let knownIdentifiers {
+      try autoreleasepool {
+        let indexes = assetIndexes.map { IndexSet($0[offset..<endOffset]) }
+          ?? IndexSet(integersIn: offset..<endOffset)
+        let batch = fetchResult.objects(at: indexes)
+        try Task.checkCancellation()
+        let known = try knownIdentifiers(batch.map(\.localIdentifier))
+        for asset in batch where !known.contains(asset.localIdentifier) {
+          try Task.checkCancellation()
+          assets.append(try PhotoAssetScanRecord(metadata: PhotoAssetMetadata(asset: asset)))
+        }
+      }
+    } else if let fetchResult {
       for index in offset..<endOffset {
+        try Task.checkCancellation()
         let record = try autoreleasepool {
           let assetIndex = assetIndexes?[index] ?? index
           let metadata = PhotoAssetMetadata(asset: fetchResult.object(at: assetIndex))

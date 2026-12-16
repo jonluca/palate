@@ -84,6 +84,7 @@
 		74174D68731152B280626B9D /* PhotoAlbumButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D70916C5FC27D014496568B /* PhotoAlbumButton.swift */; };
 		74EF540174AE46B9290D8885 /* JournalPlace+Google.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C57978869AB0E21FD1107F /* JournalPlace+Google.swift */; };
 		764C8054534DAA928C0F85A0 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 2525FF84A8BC504A96FA60EC /* libsqlite3.tbd */; };
+		7661DEA76D100B2B526A7F00 /* PhotoLibraryReading.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFD773D07AFFE27E86CAE3D0 /* PhotoLibraryReading.swift */; };
 		796C89A5960E44DA09686AA0 /* JournalStatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 360F45E35F7F501138025841 /* JournalStatsView.swift */; };
 		798DD875A2A1DC80778DB5F1 /* CalendarMutationStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA6145D5910353A70430E0EC /* CalendarMutationStatus.swift */; };
 		799602C8D61FA2E26365D8E5 /* JournalCardSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = F48E5991C34A72DC6C29E742 /* JournalCardSurface.swift */; };
@@ -95,6 +96,7 @@
 		82872C31BE8AB2908D92DF17 /* CalendarEventKitMutationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FFDFF52460C99CA05AA7B8D /* CalendarEventKitMutationError.swift */; };
 		83718DFD1F3FEA6EF2A58665 /* CalendarMatchingRegularExpression.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD9DF076B85B75CEEFA9666 /* CalendarMatchingRegularExpression.swift */; };
 		853EC2C5BC554C885AD57EAA /* CalendarEventQueryWindowPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1E738DE3C4BD62E84F0711B /* CalendarEventQueryWindowPlanner.swift */; };
+		86F8CB92610478FE7BA67670 /* PhotoLibraryReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80507431B5A8D253D12F6937 /* PhotoLibraryReader.swift */; };
 		87FB4BDB20DBDB8F34D949E6 /* PalateDatabase+catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A22C10D0A6C8627AE80C2A1 /* PalateDatabase+catalog.swift */; };
 		8A0A7D137E71638064BE19EB /* PalateCalendar+Import.swift in Sources */ = {isa = PBXBuildFile; fileRef = 646683C783B5501A2E0F1C21 /* PalateCalendar+Import.swift */; };
 		8BE40A88B6C137D9761132CD /* ReservationFields.swift in Sources */ = {isa = PBXBuildFile; fileRef = 461051A731019CCE76319EFA /* ReservationFields.swift */; };
@@ -254,6 +256,7 @@
 		789DC915F5D02A8A56037214 /* JournalStoryPoster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalStoryPoster.swift; sourceTree = "<group>"; };
 		7B7E63ED1208A3B5E8E53E26 /* CalendarEventQueryStrategy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarEventQueryStrategy.swift; sourceTree = "<group>"; };
 		7E0037687641114DB96304C1 /* PhotoDeepScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoDeepScanView.swift; sourceTree = "<group>"; };
+		80507431B5A8D253D12F6937 /* PhotoLibraryReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoLibraryReader.swift; sourceTree = "<group>"; };
 		8126A0B6A7D103EC263A3FF5 /* CalendarBatchMutationValidationError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarBatchMutationValidationError.swift; sourceTree = "<group>"; };
 		81556F8B40B07A18FAE631AF /* JournalVisitDetails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalVisitDetails.swift; sourceTree = "<group>"; };
 		849912E4E80EE9CBAF147F52 /* JournalStoriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalStoriesView.swift; sourceTree = "<group>"; };
@@ -285,6 +288,7 @@
 		ACD6446D21C8BADF7241460E /* CalendarMatchingRuntimeAttestation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarMatchingRuntimeAttestation.swift; sourceTree = "<group>"; };
 		AD6358DF374F8F9160A74618 /* JournalReviewQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalReviewQueue.swift; sourceTree = "<group>"; };
 		AF43C086FD94906ACE031E48 /* JournalPageWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalPageWindow.swift; sourceTree = "<group>"; };
+		AFD773D07AFFE27E86CAE3D0 /* PhotoLibraryReading.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoLibraryReading.swift; sourceTree = "<group>"; };
 		B008109DB9CB03DCCA808036 /* PhotoThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoThumbnail.swift; sourceTree = "<group>"; };
 		B0D4CBCDB8353DD10EEDA1CA /* GoogleService-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "GoogleService-Info.plist"; sourceTree = "<group>"; };
 		B0DCA21D4A64A53C9646CC6E /* AdvancedSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedSettingsView.swift; sourceTree = "<group>"; };
@@ -554,6 +558,8 @@
 				0D55E9BBE672D89619D69565 /* PhotoGalleryView.swift */,
 				27FDE7241EE19DBEDB22D5D5 /* PhotoKeywordsView.swift */,
 				62B5FC370AC335125A51670A /* PhotoLibraryObserver.swift */,
+				80507431B5A8D253D12F6937 /* PhotoLibraryReader.swift */,
+				AFD773D07AFFE27E86CAE3D0 /* PhotoLibraryReading.swift */,
 				F97E46420159FD24948C0630 /* PhotoMetadataScanner.swift */,
 				5393D365C36D90126FEA317C /* PhotoPreheatWindow.swift */,
 				38E960C23B9B2F91DACBB9AF /* PhotoRefreshIndicator.swift */,
@@ -922,6 +928,8 @@
 				A7D26FE946266A1819CF0A13 /* PhotoGalleryView.swift in Sources */,
 				BD16866C8B1B33057DB6D1EE /* PhotoKeywordsView.swift in Sources */,
 				BFC0A217E96F78D98D380811 /* PhotoLibraryObserver.swift in Sources */,
+				86F8CB92610478FE7BA67670 /* PhotoLibraryReader.swift in Sources */,
+				7661DEA76D100B2B526A7F00 /* PhotoLibraryReading.swift in Sources */,
 				57ADE93973E357FA39C63EA2 /* PhotoMetadataScanner.swift in Sources */,
 				21BC80059CB14909A29860D7 /* PhotoPreheatWindow.swift in Sources */,
 				482A38546B1A29274BDE554F /* PhotoRefreshIndicator.swift in Sources */,
@@ -1018,7 +1026,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 95;
+				CURRENT_PROJECT_VERSION = 96;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = F35YQQ5672;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -1095,7 +1103,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 95;
+				CURRENT_PROJECT_VERSION = 96;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = F35YQQ5672;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

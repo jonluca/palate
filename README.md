@@ -101,4 +101,6 @@ App code lives in `native/ios`. Shared Swift photo and calendar components are d
 
 Run `./scripts/test-journal-visits.sh` on macOS to check journal pagination, review decisions, and photo assignments against a temporary SQLite database.
 
+Run `./scripts/test-photo-refresh.sh` on macOS to check scan progress, checkpoint recovery, cancellation and unresponsive photo reads using a simulated library and temporary SQLite journal.
+
 The distribution command is `./native/ios/Build/submit.sh`. It refreshes the bundled guide, archives the app, uploads native symbols and sends the signed build to App Store Connect. [Release reporting configuration](docs/crash-reporting.md)
