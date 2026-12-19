@@ -67,36 +67,32 @@ extension JournalStats {
     }
     let spots = uniqueRestaurants
     let returning = returningVisits
-    let starred = ["1 Star", "2 Stars", "3 Stars"].reduce(0) {
-      $0 + (awards[$1]?.values.reduce(0, +) ?? 0)
-    }
     var cards = [Insight]()
     if spots > 0 {
       cards.append(
         .init(
-          "Avg visits per spot", ratio(count, spots), Self.countLabel(spots, "restaurant", "restaurants"),
-          "fork.knife"))
-    }
-    cards.append(
-      .init(
-        "Revisit rate", ratio(returning, count, percent: true),
-        Self.visitCount(returning) + " to favorites",
-        "arrow.triangle.2.circlepath"))
-    if spots > 0 {
+          "Avg visits per spot", ratio(visitsWithRestaurant, spots),
+          Self.countLabel(spots, "restaurant", "restaurants"), "fork.knife"))
       cards.append(
         .init(
-          "Discovery rate", ratio(spots, count, percent: true), Self.countLabel(spots, "new spot", "new spots"),
-          "safari.fill")
+          "Revisit rate", ratio(returning, visitsWithRestaurant, percent: true),
+          Self.visitCount(returning) + " to favorites",
+          "arrow.triangle.2.circlepath"))
+      cards.append(
+        .init(
+          "Discovery rate", ratio(spots, visitsWithRestaurant, percent: true),
+          Self.countLabel(spots, "new spot", "new spots"), "safari.fill")
       )
     }
     cards.append(
       .init(
         "Michelin Guide share", ratio(guideVisits, count, percent: true),
         Self.countLabel(guideVisits, "guide visit", "guide visits"), "star.fill"))
-    if starred > 0 {
+    if starredVisits > 0 {
       cards.append(
         .init(
-          "Avg star rating", ratio(stars, starred), Self.countLabel(starred, "starred visit", "starred visits"),
+          "Avg star rating", ratio(stars, starredVisits),
+          Self.countLabel(starredVisits, "starred visit", "starred visits"),
           "sparkles"))
     }
     cards.append(
@@ -114,7 +110,8 @@ extension JournalStats {
     if !cities.isEmpty && spots > 0 {
       cards.append(
         .init(
-          "Restaurants per city", ratio(spots, cities.count), Self.countLabel(cities.count, "city", "cities"),
+          "Restaurants per city", ratio(restaurantsWithCity, cities.count),
+          Self.countLabel(cities.count, "city", "cities"),
           "building.2.fill"))
     }
     if !cards.count.isMultiple(of: 2) {

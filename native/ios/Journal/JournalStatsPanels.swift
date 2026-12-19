@@ -8,7 +8,6 @@ import SwiftUI
   static let amber = Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
   static let awards = ["3 Stars", "2 Stars", "1 Star", "Bib Gourmand", "Selected"]
   static let meals = ["Breakfast", "Lunch", "Dinner", "Late night"]
-  var totalGuide: Int { stats.guideVisits }
 
   static func caption(_ text: String, color: Color = .secondary) -> some View {
     Text(text.uppercased()).font(.caption2.weight(.semibold)).tracking(1.1).foregroundStyle(color)
@@ -112,22 +111,21 @@ import SwiftUI
   }
 
   @ViewBuilder func michelin(interactive: Bool) -> some View {
-    if !stats.awards.isEmpty {
+    if stats.guideVisits > 0 {
       Self.panel("Michelin Index", "star.fill", Self.amber) {
         HStack(alignment: .bottom) {
           VStack(alignment: .leading) {
-            Self.caption("Guide visits", color: Self.amber)
-            Text(totalGuide.formatted()).font(.system(size: 56, weight: .semibold))
-              .monospacedDigit().foregroundStyle(Self.amber)
+            Self.caption("Michelin stars", color: Self.amber)
+            Text(stats.stars.formatted()).font(.system(size: 56, weight: .semibold))
+              .monospacedDigit().foregroundStyle(Self.amber).lineLimit(1).minimumScaleFactor(0.6)
+            Text("Includes repeat visits").font(.caption).foregroundStyle(.secondary)
           }
           Spacer()
           VStack(alignment: .trailing, spacing: 3) {
-            if stats.stars > 0 {
-              Text(stats.stars.formatted()).font(.title2.bold()).foregroundStyle(Self.amber)
-              Self.caption("stars earned")
-            }
+            Text(stats.guideVisits.formatted()).font(.title2.bold())
+            Self.caption(stats.guideVisits == 1 ? "guide visit" : "guide visits")
             Text(stats.guideRestaurants.formatted()).font(.title3.bold())
-            Self.caption("restaurants")
+            Self.caption(stats.guideRestaurants == 1 ? "restaurant" : "restaurants")
           }
         }.padding(16).background(
           LinearGradient(
@@ -137,7 +135,7 @@ import SwiftUI
           ForEach(Self.awards, id: \.self) { name in
             if let places = stats.awards[name] {
               if interactive {
-                JournalStatsAwardRow(name: name, places: places, year: year)
+                JournalStatsAwardRow(name: name, places: places).id("\(year)/\(name)")
               } else {
                 JournalStatsAwardRow.label(name, places, false, nil).padding(.vertical, 8)
               }
@@ -178,10 +176,7 @@ import SwiftUI
       let cities = stats.topCities
       ForEach(cities) { item in
         VStack(spacing: 5) {
-          LabeledContent(
-            item.label.components(separatedBy: ", ").first ?? item.label,
-            value: JournalStats.visitCount(item.count)
-          ).font(.subheadline)
+          LabeledContent(item.label, value: JournalStats.visitCount(item.count)).font(.subheadline)
           ProgressView(value: Double(item.count), total: Double(max(1, cities.first?.count ?? 1)))
             .tint(.mint)
         }
@@ -204,6 +199,10 @@ import SwiftUI
     let colors: [Color] = [.orange, .yellow, .indigo, .purple]
     let icons = ["sunrise.fill", "sun.max.fill", "moon.fill", "moon.stars.fill"]
     return Self.panel("When You Dine", "clock.fill", .indigo) {
+      if total < stats.count {
+        Text("Based on " + JournalStats.visitCount(total) + " with a recorded time")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       GeometryReader { geometry in
         HStack(spacing: 0) {
           ForEach(Self.meals.indices, id: \.self) { i in
@@ -348,97 +347,5 @@ import SwiftUI
       Text(item.detail).font(.caption2).foregroundStyle(.secondary)
     }.frame(maxWidth: .infinity, alignment: .leading).padding(10).background(
       color.opacity(0.09), in: .rect(cornerRadius: 12))
-  }
-}
-
-private struct JournalStatsAwardRow: View {
-  @Environment(PalateStore.self) private var store
-  let name: String, places: [String: Int], year: Int
-  @State private var rows: [JournalPlace] = []
-  @State private var error: String?
-  @State private var expanded = false
-  @ScaledMetric private var rowHeight: CGFloat = 58
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Button {
-        withAnimation { expanded.toggle() }
-      } label: {
-        Self.label(name, places, true, expanded)
-      }.buttonStyle(.plain)
-      if expanded {
-        ScrollView {
-          LazyVStack(spacing: 8) {
-            ForEach(rows) { place in
-              NavigationLink {
-                JournalRestaurantView(id: place.id)
-              } label: {
-                HStack {
-                  VStack(alignment: .leading, spacing: 2) {
-                    Text(place.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    let secondary = [place.cuisine, place.location].filter {
-                      !$0.isEmpty
-                    }.joined(separator: " • ")
-                    if !secondary.isEmpty {
-                      Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                  }
-                  Spacer()
-                  Text("\(place.visitCount) \(place.visitCount == 1 ? "visit" : "visits")").font(
-                    .caption)
-                }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
-                  .secondary.opacity(0.08), in: .rect(cornerRadius: 10))
-              }.buttonStyle(.plain)
-            }
-          }
-        }.frame(height: min(260, CGFloat(max(1, rows.count)) * rowHeight))
-          .task(id: "\(name)/\(year)/\(store.revision)") {
-            do {
-              let (name, year) = (name, year)
-              let results = try await store.database.read { db in
-                try JournalStats.awardRestaurants(db, bucket: name, year: year == 0 ? nil : year)
-              }
-              try Task.checkCancellation()
-              rows = results
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-          }
-
-      }
-    }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error))
-  }
-  static func label(
-    _ name: String, _ places: [String: Int], _ interactive: Bool, _ expanded: Bool?
-  )
-    -> some View
-  {
-    let visits = places.values.reduce(0, +)
-    let unique = places.count
-    return HStack {
-      Image(
-        systemName: name.contains("Star")
-          ? "star.fill" : name == "Selected" ? "checkmark.seal.fill" : "fork.knife"
-      ).foregroundStyle(JournalStatsPanels.amber)
-      VStack(alignment: .leading) {
-        Text(name).font(.headline)
-        if interactive {
-          Text(expanded == true ? "Hide restaurants" : "Show restaurants").font(.caption2)
-            .foregroundStyle(.secondary)
-        }
-      }
-      Spacer()
-      VStack(alignment: .trailing) {
-        Text(unique.formatted())
-        Text(unique == 1 ? "restaurant" : "restaurants").font(.caption2).foregroundStyle(
-          .secondary)
-      }
-      Divider().frame(height: 32)
-      VStack(alignment: .trailing) {
-        Text(visits.formatted())
-        Text(visits == 1 ? "visit" : "visits").font(.caption2).foregroundStyle(.secondary)
-      }
-      if let expanded {
-        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption).foregroundStyle(
-          .secondary)
-      }
-    }.contentShape(Rectangle())
   }
 }

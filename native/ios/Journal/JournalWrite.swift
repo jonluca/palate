@@ -21,11 +21,15 @@ enum JournalWrite {
   static func award(
     _ db: SQLiteConnection, restaurantID: String, date: Date, latitude: Double, longitude: Double
   ) throws -> SQLValue {
+    let calendar = JournalTimeZone.calendar(latitude: latitude, longitude: longitude)
+    return try award(db, restaurantID: restaurantID, year: calendar.component(.year, from: date))
+  }
+
+  static func award(_ db: SQLiteConnection, restaurantID: String, year visitYear: Int) throws -> SQLValue {
     guard restaurantID.hasPrefix("michelin-"), let id = Int64(restaurantID.dropFirst(9)) else {
       return .null
     }
-    let calendar = JournalTimeZone.calendar(latitude: latitude, longitude: longitude)
-    let year = SQLValue.integer(Int64(calendar.component(.year, from: date)))
+    let year = SQLValue.integer(Int64(visitYear))
     let row = try db.rows(
       """
       SELECT distinction,green_star FROM catalog.restaurant_awards WHERE restaurant_id=?

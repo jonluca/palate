@@ -6,7 +6,7 @@ struct JournalStatsView: View {
   @Environment(PalateNavigation.self) private var navigation
   @State private var year = 0
   @State private var years: [Int] = []
-  @State private var stats: JournalStats?
+  private var stats: JournalStats? { cache[year] }
   @State private var cache: [Int: JournalStats] = [:]
   @State private var revision = -1
   @State private var restaurant: String?
@@ -97,7 +97,7 @@ struct JournalStatsView: View {
           if s.photos > 0 { panels.photography }
           if !s.months.isEmpty { panels.seasonal }
           if year == 0 && !s.years.isEmpty { yearly(s) }
-          diningStyle(s)
+          if s.visitsWithRestaurant > 0 { diningStyle(s) }
           facts(s)
           panels.deepDive
         } else if stats != nil {
@@ -188,7 +188,7 @@ struct JournalStatsView: View {
     }
   }
   private func diningStyle(_ s: JournalStats) -> some View {
-    let ratio = Double(s.uniqueRestaurants) / Double(max(1, s.count))
+    let ratio = Double(s.uniqueRestaurants) / Double(max(1, s.visitsWithRestaurant))
     let percent = (ratio * 100).rounded()
     let title =
       percent >= 60 ? "Adventurous Explorer" : percent <= 40 ? "Loyal Regular" : "Balanced Foodie"
@@ -245,7 +245,7 @@ struct JournalStatsView: View {
       }
       if let c = s.topCities.first {
         fact(
-          "Top Dining City", c.label.components(separatedBy: ", ").first ?? c.label,
+          "Top Dining City", c.label,
           JournalStats.visitCount(c.count), "building.2.fill", .mint)
       }
       if let top = s.favorite {
@@ -257,9 +257,9 @@ struct JournalStatsView: View {
           "\(first.formatted(date:.abbreviated,time:.omitted)) – \(last.formatted(date:.abbreviated,time:.omitted))",
           "flame.fill", .green)
       }
-      if let start = s.start, start.timeIntervalSince1970 != 0 {
+      if let start = s.start {
         fact(
-          year > 0 ? "First Visit This Year" : "Foodie Journey Started",
+          year > 0 ? "First Visit in \(year)" : "Foodie Journey Started",
           start.formatted(date: .long, time: .omitted),
           nil, "star.fill", JournalStatsPanels.amber)
       }
@@ -285,10 +285,7 @@ struct JournalStatsView: View {
       cache = [:]
       revision = r
     }
-    if let cached = cache[y] {
-      stats = cached
-      return
-    }
+    guard cache[y] == nil else { return }
     do {
       let state = store.signposter.beginInterval(
         "Dining statistics", id: store.signposter.makeSignpostID())
@@ -302,9 +299,14 @@ struct JournalStatsView: View {
       try Task.checkCancellation()
       guard y == year && r == store.revision else { return }
       if cache.count > 5 { cache = cache[0].map { [0: $0] } ?? [:] }
-      if let availableYears { years = availableYears }
+      if let availableYears {
+        years = availableYears
+        if !years.contains(y) {
+          year = 0
+          return
+        }
+      }
       cache[y] = result
-      stats = result
       if y == 0 { years = result.years.keys.sorted(by: >) }
     } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
   }

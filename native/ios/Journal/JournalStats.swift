@@ -9,8 +9,16 @@ struct JournalStats: Sendable {
   struct Destination: Identifiable, Sendable, Equatable {
     let id, name: String
     let latitude, longitude: Double
-    var count: Int
-    var isMapPoint: Bool { !id.isEmpty && !name.isEmpty && latitude.isFinite && longitude.isFinite }
+    let count: Int
+    var isMapPoint: Bool {
+      !id.isEmpty && !name.isEmpty && (-90...90).contains(latitude)
+        && (-180...180).contains(longitude) && (latitude != 0 || longitude != 0)
+    }
+  }
+  struct AwardRestaurant: Identifiable, Sendable {
+    let id, name, subtitle: String
+    let visitCount, visitsAtAward: Int
+    let lastVisit: Double
   }
   var count = 0
   var restaurants = [String: Destination]()
@@ -18,6 +26,8 @@ struct JournalStats: Sendable {
   private(set) var uniqueRestaurants = 0
   private(set) var returningVisits = 0
   private(set) var favorite: Destination?
+  private(set) var restaurantsWithCity = 0
+  var visitsWithRestaurant: Int { uniqueRestaurants + returningVisits }
 
   struct Year: Sendable {
     let visits, restaurantCount: Int
@@ -30,21 +40,35 @@ struct JournalStats: Sendable {
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
   var weekends = 0, photos = 0, maxPhotos = 0, streak = 0, stars = 0, green = 0
   var mostPhotographed = "", start: Date?, streakStart: Date?, streakEnd: Date?
-  var guideVisits = 0
-  var awards = [String: [String: Int]]()
-  private(set) var guideRestaurants = 0
+  private(set) var guideVisits = 0, starredVisits = 0, guideRestaurants = 0
+  private(set) var awards = [String: [AwardRestaurant]]()
 
   private struct Locality {
-    let display, key: String
+    let display: String
     let country: String?
+
+    // Old and current editions use different names for the same destinations.
+    private static let aliases = [
+      "usa": "United States", "uk": "United Kingdom", "republic of ireland": "Ireland",
+      "czech republic": "Czechia", "the philippines": "Philippines",
+      "principality of monaco": "Monaco", "china mainland": "Chinese Mainland",
+      "hong kong sar china": "Hong Kong SAR", "taiwan": "Taiwan Region",
+    ]
+    private static let cityCountries = [
+      "Singapore": "Singapore", "Monaco": "Monaco", "Luxembourg": "Luxembourg",
+      "Dubai": "United Arab Emirates", "Abu Dhabi": "United Arab Emirates", "Macau": "Macau SAR",
+    ]
 
     init?(_ location: String) {
       let parts = location.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         .filter { !$0.isEmpty }
-      guard let city = parts.first else { return nil }
-      country = parts.count > 1 ? parts.last : nil
-      display = country.map { city + ", " + $0 } ?? city
-      key = display.lowercased()
+      guard let city = parts.first, city.contains(where: \.isLetter) else { return nil }
+      if parts.count > 1, let last = parts.last, !last.contains(where: \.isNumber) {
+        country = Self.aliases[last.lowercased()] ?? last
+      } else {
+        country = Self.cityCountries[city]
+      }
+      display = country.flatMap { city == $0 ? nil : city + ", " + $0 } ?? city
     }
   }
 
@@ -68,269 +92,182 @@ struct JournalStats: Sendable {
     }
   }
 
+  private struct Place {
+    let name: String?
+    let latitude, longitude: Double
+    let location, cuisine: String
+    var visits = 0, photos = 0
+    var lastVisit = -Double.infinity
+    var awards = [String: Int]()
+    private var fallbackAwards = [Int: String]()
+
+    mutating func record(
+      _ row: SQLRow, photoCount: Int, year: Int, fallback: () -> String
+    ) {
+      visits += 1
+      photos += photoCount
+      if let time = row.double("startTime") { lastVisit = max(lastVisit, time) }
+      if let saved = row.string("awardAtVisit") {
+        awards[saved, default: 0] += 1
+      } else {
+        // Resolve legacy visits once per restaurant and year without changing the journal.
+        let award = fallbackAwards[year] ?? fallback()
+        fallbackAwards[year] = award
+        if !award.isEmpty { awards[award, default: 0] += 1 }
+      }
+    }
+
+    init(_ row: SQLRow) {
+      name = row.string("name")
+      latitude = row.double("latitude") ?? .nan
+      longitude = row.double("longitude") ?? .nan
+      location = row.string("location")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      cuisine = row.string("cuisine")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+  }
+
   static func ranking(_ dictionary: [String: Int]) -> [Ranked] {
     dictionary.map { Ranked(label: $0.key, count: $0.value) }.sorted {
-      $0.count == $1.count
-        ? $1.label.utf8.lexicographicallyPrecedes($0.label.utf8) : $0.count > $1.count
+      $0.count == $1.count ? $0.label < $1.label : $0.count > $1.count
     }
   }
 
   static func load(_ db: SQLiteConnection, year: Int?) throws -> Self {
     var result = Self()
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = .current
+    var calendar = VisitCalendar()
     let (period, params) = periodFilter(year)
-    var dayInterval: DateInterval?
-    var lastDay: Date?
-    var streakBeginning: Date?
-    var yearOfVisit = 0
-    var monthOfVisit = 0
-    var weekday = 0
-    var monthStart: Date?
-    var consecutive = 0
-    var placeDetails = [String: (city: String?, cuisine: String?)]()
-    var missingRestaurantVisits = [String: Int]()
+    var dayCounts = [DateComponents: Int]()
+    var places = [String: Place]()
+    var yearCounts = [Int: Int]()
     var yearlyPlaces = [Int: [String: Int]]()
-    var awardsByRestaurant = [String: [String: Int]]()
     try db.forEach(
       """
-      SELECT v.startTime,v.photoCount,v.restaurantId restaurantID,r.name,r.latitude,r.longitude,
-             coalesce(nullif(r.cuisine,''),m.cuisine) cuisine,m.location,
-             CASE WHEN m.id IS NOT NULL THEN coalesce(v.awardAtVisit,m.award) END award
-      FROM visits v LEFT JOIN restaurants r ON v.restaurantId=r.id LEFT JOIN michelin_restaurants m ON m.id=v.restaurantId
-      WHERE v.status='confirmed' \(period) ORDER BY v.startTime,v.id
+      SELECT v.id,v.startTime,v.centerLat,v.centerLon,v.calendarEventIsAllDay,v.photoCount,
+             v.restaurantId restaurantID,coalesce(r.name,m.name) name,r.latitude,r.longitude,
+             coalesce(nullif(trim(r.cuisine),''),m.cuisine) cuisine,m.location,
+             nullif(trim(v.awardAtVisit),'') awardAtVisit,m.award
+      FROM visits v LEFT JOIN restaurants r ON v.restaurantId=r.id
+      LEFT JOIN michelin_restaurants m ON m.id=v.restaurantId
+      WHERE v.status='confirmed' \(period)
       """, params
     ) { row in
       if result.count.isMultiple(of: 256) { try Task.checkCancellation() }
-      let date = Date(timeIntervalSince1970: (row.double("startTime") ?? 0) / 1000)
-      // Visits arrive in chronological order. Use the actual local day boundary across DST changes.
-      if dayInterval.map({ date >= $0.end }) ?? true {
-        dayInterval = calendar.dateInterval(of: .day, for: date)
-        let day = dayInterval?.start ?? calendar.startOfDay(for: date)
-        if lastDay != day {
-          consecutive =
-            lastDay.flatMap { calendar.dateComponents([.day], from: $0, to: day).day } == 1
-            ? consecutive + 1 : 1
-          lastDay = day
-          if consecutive == 1 { streakBeginning = day }
-          if consecutive > result.streak {
-            result.streak = consecutive
-            result.streakStart = streakBeginning
-            result.streakEnd = day
-          }
-        }
-        let parts = calendar.dateComponents([.year, .month, .weekday], from: date)
-        let y = parts.year ?? 0
-        let month = parts.month ?? 1
-        if yearOfVisit != y || monthOfVisit != month {
-          monthStart = calendar.date(from: DateComponents(year: y, month: month, day: 1))
-          yearOfVisit = y
-          monthOfVisit = month
-        }
-        weekday = parts.weekday ?? 0
+      var day = calendar.components(row)
+      guard let y = day.year, year == nil || year == y else { return }
+      if let hour = day.hour, row.int("calendarEventIsAllDay") != 1,
+        row.string("id")?.hasPrefix("manual-") != true
+      {
+        result.recordHour(hour)
       }
-      let hour = calendar.component(.hour, from: date)
-      result.start = result.start ?? date
+      day.hour = nil
+      dayCounts[day, default: 0] += 1
+      yearCounts[y, default: 0] += 1
       result.count += 1
-      result.hours[hour, default: 0] += 1
-      result.days[weekday, default: 0] += 1
-      if weekday == 1 || weekday == 7 { result.weekends += 1 }
-      let meal: String?
-      switch hour {
-      case 6...10: meal = "Breakfast"
-      case 11...14: meal = "Lunch"
-      case 17...20: meal = "Dinner"
-      case 21...23: meal = "Late night"
-      default: meal = nil
+      let photos = row.int("photoCount") ?? 0
+      result.photos += photos
+      guard let id = row.string("restaurantID"), !id.isEmpty else { return }
+      yearlyPlaces[y, default: [:]][id, default: 0] += 1
+      places[id, default: Place(row)].record(row, photoCount: photos, year: y) {
+        if case .text(let historical) = try? JournalWrite.award(db, restaurantID: id, year: y) {
+          return historical
+        }
+        return row.string("award") ?? ""
       }
-      if let meal { result.meals[meal, default: 0] += 1 }
-      if let monthStart {
-        result.months[monthStart, default: 0] += 1
-      }
-      let n = row.int("photoCount") ?? 0
-      result.photos += n
-      guard let id = row.string("restaurantID") else { return }
-      yearlyPlaces[yearOfVisit, default: [:]][id, default: 0] += 1
-      if let award = row.string("award"), !award.isEmpty {
-        awardsByRestaurant[id, default: [:]][award, default: 0] += 1
-      }
-      if placeDetails[id] == nil {
-        let location = row.string("location")?.trimmingCharacters(
-          in: CharacterSet(charactersIn: " "))
-        placeDetails[id] = (location, row.string("cuisine"))
-      }
-      guard let name = row.string("name") else {
-        missingRestaurantVisits[id, default: 0] += 1
-        return
-      }
-      if n > result.maxPhotos {
-        result.maxPhotos = n
-        result.mostPhotographed = name
-      }
-      if result.restaurants[id] == nil {
-        let destination = Destination(
-          id: id, name: name, latitude: row.double("latitude") ?? .nan,
-          longitude: row.double("longitude") ?? .nan, count: 0)
-        result.restaurants[id] = destination
-        if destination.isMapPoint { result.pinCount += 1 }
-      }
-      result.restaurants[id]?.count += 1
     }
-    // Keep the small display summary in the period cache. Per-place annual frequencies are only
-    // needed to choose the favorite and count distinct restaurants.
-    result.years = yearlyPlaces.mapValues { places in
-      let favorite = places.lazy.filter { result.restaurants[$0.key] != nil }.min {
+    result.summarizeDays(dayCounts)
+    result.summarizeRestaurants(places)
+    for (year, visits) in yearCounts {
+      let frequencies = yearlyPlaces[year] ?? [:]
+      let favorite = frequencies.lazy.filter { result.restaurants[$0.key] != nil }.min {
         $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
       }
-      return Year(
-        visits: places.values.reduce(0, +), restaurantCount: places.count,
+      result.years[year] = Year(
+        visits: visits, restaurantCount: frequencies.count,
         topRestaurantID: favorite?.key, topVisitCount: favorite?.value ?? 0)
-    }
-    result.uniqueRestaurants = result.restaurants.count + missingRestaurantVisits.count
-    // The first visit to each restaurant in the selected period is a discovery.
-    result.returningVisits =
-      result.years.values.reduce(0) { $0 + $1.visits } - result.uniqueRestaurants
-    result.favorite = result.restaurants.values.lazy.filter { $0.count > 1 }.min {
-      $0.count == $1.count
-        ? $1.id.utf8.lexicographicallyPrecedes($0.id.utf8) : $0.count > $1.count
-    }
-    var locationTotals = [String: Int]()
-    for (id, details) in placeDetails {
-      guard let count = result.restaurants[id]?.count ?? missingRestaurantVisits[id] else {
-        continue
-      }
-      if let raw = details.city, !raw.isEmpty { locationTotals[raw, default: 0] += count }
-      if let cuisine = details.cuisine, !cuisine.isEmpty {
-        result.cuisines[cuisine, default: 0] += count
-      }
-    }
-    // The legacy report ranks full catalog locations before folding cities that differ only by region.
-    // Equal totals retain the first full location in that ranking.
-    var groups = [String: (raw: String, count: Int)]()
-    for (raw, total) in locationTotals {
-      let key = raw.lowercased()
-      let old = groups[key]
-      let name = old.map { min(raw, $0.raw) } ?? raw
-      groups[key] = (name, (old?.count ?? 0) + total)
-    }
-    var names = [String: String]()
-    var countryNames = [String: String]()
-    var order = [String]()
-    for group in groups.sorted(by: {
-      $0.value.count == $1.value.count
-        ? $1.key.utf8.lexicographicallyPrecedes($0.key.utf8) : $0.value.count > $1.value.count
-    }) {
-      guard let locality = Locality(group.value.raw) else { continue }
-      let display = names[locality.key] ?? locality.display
-      if names[locality.key] == nil {
-        names[locality.key] = display
-        order.append(display)
-      }
-      if let country = locality.country {
-        let key = country.lowercased()
-        let name = countryNames[key] ?? country
-        countryNames[key] = name
-        result.countries[name, default: 0] += group.value.count
-      }
-      result.cities[display, default: 0] += group.value.count
-    }
-    result.topCities = Array(
-      order.map { Ranked(label: $0, count: result.cities[$0] ?? 0) }
-        .sorted { $0.count > $1.count }.prefix(10))
-    result.guideRestaurants = awardsByRestaurant.count
-    var awardTypes = [String: Award]()
-    for (id, visits) in awardsByRestaurant {
-      var isGreen = false
-      for (award, count) in visits {
-        result.guideVisits += count
-        let category = awardTypes[award] ?? Award(award)
-        awardTypes[award] = category
-        if let bucket = category.bucket {
-          result.awards[bucket, default: [:]][id, default: 0] += count
-        }
-        if category.isGreen { isGreen = true }
-        result.stars += category.stars * count
-      }
-      if isGreen { result.green += 1 }
     }
     return result
   }
 
-  // A selected year's report only needs the other years' labels. Seek backwards over confirmed
-  // visits, jumping from each local Gregorian year directly to the preceding available year.
-  static func availableYears(_ db: SQLiteConnection) throws -> [Int] {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = .current
-    var years = Set<Int>()
-    var before: Double?
-    while true {
-      try Task.checkCancellation()
-      let upperBound = before == nil ? "" : "AND startTime < ?"
-      let rows = try db.rows(
-        """
-        SELECT startTime FROM visits
-        WHERE status='confirmed' AND restaurantId IS NOT NULL \(upperBound)
-        ORDER BY startTime DESC LIMIT 1
-        """, before.map { [.real($0)] } ?? [])
-      guard let timestamp = rows.first?.double("startTime") else { break }
-      let date = Date(timeIntervalSince1970: timestamp / 1_000)
-      years.insert(calendar.component(.year, from: date))
-      let start = calendar.dateInterval(of: .year, for: date)?.start
-      before = min(timestamp, start.map { $0.timeIntervalSince1970 * 1_000 } ?? timestamp)
-    }
-    return years.sorted(by: >)
-  }
-
-  static func awardRestaurants(_ db: SQLiteConnection, bucket: String, year: Int?) throws
-    -> [JournalPlace]
-  {
-    let pattern: String
-    switch bucket {
-    case "3 Stars": pattern = "%3 star%"
-    case "2 Stars": pattern = "%2 star%"
-    case "1 Star": pattern = "%1 star%"
-    case "Bib Gourmand": pattern = "%bib%"
-    case "Selected": pattern = "%selected%"
-    default: return []
-    }
-    let (period, params) = periodFilter(year)
-    return try db.rows(
-      """
-      SELECT m.id,m.name,trim(m.cuisine) cuisine,trim(m.location) location,count(*) visitCount
-      FROM visits v JOIN michelin_restaurants m ON m.id=v.restaurantId
-      WHERE v.status='confirmed' \(period) AND lower(coalesce(v.awardAtVisit,m.award)) LIKE ?
-      GROUP BY m.id ORDER BY visitCount DESC,max(v.startTime) DESC,m.name COLLATE NOCASE,m.id
-      """, params + [.text(pattern)]
-    ).map(JournalPlace.init)
-  }
-
-  static func periodFilter(_ year: Int?) -> (String, [SQLValue]) {
-    var params = [SQLValue]()
-    var period = ""
-    if let year {
-      // Match the existing SQLite local-year rule (including its timestamp rounding near New Year).
-      var utc = Calendar(identifier: .gregorian)
-      utc.timeZone = TimeZone(secondsFromGMT: 0)!
-      if let from = utc.date(from: .init(year: year, month: 1, day: 1)),
-        let until = utc.date(byAdding: .year, value: 1, to: from)
-      {
-        // Two days cover every civil UTC offset and SQLite's subsecond rounding. Only visits
-        // inside the boundary windows need SQLite's exact local-year conversion.
-        let margin = 172_800.0
-        let first = from.timeIntervalSince1970
-        let last = until.timeIntervalSince1970
-        period = "AND v.startTime >= ? AND v.startTime < ?"
-        params = [.real((first - margin) * 1000), .real((last + margin) * 1000)]
-        let localYear = "strftime('%Y',datetime(v.startTime/1000,'unixepoch','localtime'))=?"
-        if (1583...9998).contains(year) {
-          period += " AND ((v.startTime >= ? AND v.startTime < ?) OR " + localYear + ")"
-          params += [.real((first + margin) * 1000), .real((last - margin) * 1000)]
-        } else {
-          period += " AND " + localYear
+  private mutating func summarizeRestaurants(_ places: [String: Place]) {
+    uniqueRestaurants = places.count
+    var cityNames = [String: String]()
+    var countryNames = [String: String]()
+    var cuisineNames = [String: String]()
+    var awardTypes = [String: Award]()
+    // Iterate in ID order so ties in yearly and overall favorites resolve the same way.
+    for (id, place) in places.sorted(by: { $0.key < $1.key }) {
+      returningVisits += place.visits - 1
+      if let name = place.name {
+        let destination = Destination(
+          id: id, name: name, latitude: place.latitude, longitude: place.longitude,
+          count: place.visits)
+        restaurants[id] = destination
+        if destination.isMapPoint { pinCount += 1 }
+        if place.visits > (favorite?.count ?? 1) { favorite = destination }
+        if place.photos > maxPhotos {
+          maxPhotos = place.photos
+          mostPhotographed = name
         }
-        params.append(.text(String(year)))
+      }
+      if let locality = Locality(place.location) {
+        restaurantsWithCity += 1
+        let key = locality.display.lowercased()
+        let name = cityNames[key] ?? locality.display
+        cityNames[key] = name
+        cities[name, default: 0] += place.visits
+        if let country = locality.country {
+          let key = country.lowercased()
+          let name = countryNames[key] ?? country
+          countryNames[key] = name
+          countries[name, default: 0] += place.visits
+        }
+      }
+      var tags = Set<String>()
+      for part in place.cuisine.split(separator: ",") {
+        let label = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = label.lowercased()
+        guard !key.isEmpty, tags.insert(key).inserted else { continue }
+        let name = cuisineNames[key] ?? label
+        cuisineNames[key] = name
+        cuisines[name, default: 0] += place.visits
+      }
+      if !place.awards.isEmpty {
+        addAwards(id: id, place: place, types: &awardTypes)
       }
     }
-    return (period, params)
+    topCities = Array(Self.ranking(cities).prefix(10))
+    for bucket in awards.keys {
+      awards[bucket]?.sort {
+        if $0.visitCount != $1.visitCount { return $0.visitCount > $1.visitCount }
+        if $0.lastVisit != $1.lastVisit { return $0.lastVisit > $1.lastVisit }
+        return $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name
+      }
+    }
+  }
+
+  // The same restaurant can appear at different ratings. Each visit contributes
+  // stars once, while each expanded row also shows the full period's visit count.
+  private mutating func addAwards(id: String, place: Place, types: inout [String: Award]) {
+    var counts = [String: Int]()
+    var isGreen = false
+    for (award, count) in place.awards {
+      let category = types[award] ?? Award(award)
+      types[award] = category
+      if let bucket = category.bucket { counts[bucket, default: 0] += count }
+      if category.isGreen { isGreen = true }
+      guideVisits += count
+      if category.stars > 0 { starredVisits += count }
+      stars += category.stars * count
+    }
+    guideRestaurants += 1
+    if isGreen { green += 1 }
+    let city = place.location.split(separator: ",").first.map(String.init) ?? ""
+    let subtitle = [place.cuisine, city].filter { !$0.isEmpty }.joined(separator: " • ")
+    for (bucket, visits) in counts {
+      awards[bucket, default: []].append(
+        AwardRestaurant(
+          id: id, name: place.name ?? "Unknown restaurant", subtitle: subtitle,
+          visitCount: place.visits, visitsAtAward: visits, lastVisit: place.lastVisit))
+    }
   }
 }

@@ -62,7 +62,7 @@ enum JournalTimeZone {
     formatter.dateFormat = format
     formatter.isLenient = false
     guard let day = formatter.date(from: value), day <= now else { return nil }
-    // Stats groups by device-local day. Keep device midnight when it also falls
+    // Keep the existing device-midnight timestamp when it also falls
     // on the requested day at the venue, otherwise use the venue's midnight.
     var device = calendar
     device.timeZone = deviceZone
