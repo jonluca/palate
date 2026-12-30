@@ -137,12 +137,14 @@ struct PhotoGalleryView: View {
   private func loadMedia(_ id: String) async {
     guard
       let row = try? await store.database.read({ db in
-        try db.rows("SELECT mediaType,foodLabels FROM photos WHERE id=?", [.text(id)]).first
+        try db.first("SELECT mediaType,foodLabels FROM photos WHERE id=?", [.text(id)])
       }), !Task.isCancelled, selected == id
     else { return }
     if row.string("mediaType") == "video" {
-      let asset = await Task.detached(priority: .userInitiated) {
-        PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+      let asset = await Task.detached(priority: .userInitiated) { () -> PHAsset? in
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
       }.value
       guard let asset, !Task.isCancelled, selected == id else { return }
       let options = PHVideoRequestOptions()
@@ -162,8 +164,9 @@ struct PhotoGalleryView: View {
         }
       }
     } else if let text = row.string("foodLabels") {
-      labels =
-        (try? JSONDecoder().decode([PhotoFoodAnalyzer.Label].self, from: Data(text.utf8))) ?? []
+      var seen = Set<String>()
+      let decoded = try? JSONDecoder().decode([PhotoFoodAnalyzer.Label].self, from: Data(text.utf8))
+      labels = decoded?.filter { (0...1).contains($0.confidence) && seen.insert($0.label).inserted } ?? []
     }
   }
 

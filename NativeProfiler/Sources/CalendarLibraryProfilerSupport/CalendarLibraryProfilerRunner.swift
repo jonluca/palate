@@ -10,6 +10,12 @@ public struct CalendarLibraryProfilerRunner {
     arguments: CalendarLibraryProfilerArguments,
     anchorDate: Date = Date()
   ) async throws -> CalendarLibraryProfilerReport {
+    let range = CalendarLibraryDateRange(
+      anchorDate: anchorDate, pastDays: arguments.pastDays, futureDays: arguments.futureDays)
+    guard CalendarMatchingTimestamp.isSupported(range.startDate.timeIntervalSince1970 * 1_000),
+      CalendarMatchingTimestamp.isSupported(range.endDate.timeIntervalSince1970 * 1_000)
+    else { throw CalendarLibraryProfilerError.invalidRange }
+
     let eventStore = EKEventStore()
     var authorizationStatus = CalendarLibraryAuthorization.currentStatus()
     if arguments.requestAccess {
@@ -26,66 +32,52 @@ public struct CalendarLibraryProfilerRunner {
       )
     }
 
-    let range = CalendarLibraryDateRange(
-      anchorDate: anchorDate,
-      pastDays: arguments.pastDays,
-      futureDays: arguments.futureDays
-    )
     let library = CalendarLibraryEventStore(eventStore: eventStore)
-    let productionStrategy = CalendarLibraryFetchStrategy.production
-    let referenceStrategy = CalendarLibraryFetchStrategy.reference(
-      windowDays: arguments.referenceWindowDays
-    )
+    return try benchmark(
+      arguments: arguments, authorizationName: authorizationName, calendarCount: library.calendarCount
+    ) { strategy in
+      try library.fetch(range: range, strategy: strategy)
+    }
+  }
 
-    let (initialProduction, initialProductionMilliseconds) = measure {
-      library.fetch(range: range, strategy: productionStrategy)
+  func benchmark(
+    arguments: CalendarLibraryProfilerArguments, authorizationName: String, calendarCount: Int,
+    fetch: (CalendarLibraryFetchStrategy) throws -> CalendarLibraryFetchResult
+  ) throws -> CalendarLibraryProfilerReport {
+    func measure(_ strategy: CalendarLibraryFetchStrategy) throws -> (CalendarLibraryFetchResult, Double) {
+      try Task.checkCancellation()
+      let start = DispatchTime.now().uptimeNanoseconds
+      let result = try fetch(strategy)
+      return (result, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
     }
-    let (initialReference, initialReferenceMilliseconds) = measure {
-      library.fetch(range: range, strategy: referenceStrategy)
-    }
-    try validateReferenceParity(
-      production: initialProduction.uniqueEventIdentities,
-      reference: initialReference.uniqueEventIdentities
-    )
+
+    let reference = CalendarLibraryFetchStrategy.reference(windowDays: arguments.referenceWindowDays)
+    let (initialProduction, initialProductionMilliseconds) = try measure(.production)
+    let (initialReference, initialReferenceMilliseconds) = try measure(reference)
     let expectedIdentities = initialProduction.uniqueEventIdentities
-
-    for iteration in 0..<arguments.warmupIterations {
-      for strategy in orderedStrategies(
-        iteration: iteration,
-        referenceStrategy: referenceStrategy
-      ) {
-        let result = library.fetch(range: range, strategy: strategy)
-        try validateStableEvents(
-          result.uniqueEventIdentities,
-          expected: expectedIdentities,
-          strategy: name(for: strategy)
-        )
-      }
+    let digest = CalendarLibraryStableDigest.signature(for: expectedIdentities)
+    guard expectedIdentities == initialReference.uniqueEventIdentities else {
+      throw CalendarLibraryProfilerError.referenceParityMismatch(
+        productionCount: expectedIdentities.count, referenceCount: initialReference.uniqueEventIdentities.count,
+        productionDigest: digest,
+        referenceDigest: CalendarLibraryStableDigest.signature(for: initialReference.uniqueEventIdentities))
     }
 
     var productionSamples: [Double] = []
     var referenceSamples: [Double] = []
-    productionSamples.reserveCapacity(arguments.iterations)
-    referenceSamples.reserveCapacity(arguments.iterations)
-    for iteration in 0..<arguments.iterations {
-      for strategy in orderedStrategies(
-        iteration: iteration,
-        referenceStrategy: referenceStrategy
-      ) {
-        let (result, elapsedMilliseconds) = measure {
-          library.fetch(range: range, strategy: strategy)
+    for index in (-arguments.warmupIterations)..<arguments.iterations {
+      let order = index.isMultiple(of: 2) ? [.production, reference] : [reference, .production]
+      for strategy in order {
+        let (result, elapsed) = try measure(strategy)
+        guard result.uniqueEventIdentities == expectedIdentities else {
+          throw CalendarLibraryProfilerError.eventSetChanged(
+            strategy: strategy == .production ? "production" : "reference",
+            expectedCount: expectedIdentities.count, actualCount: result.uniqueEventIdentities.count,
+            expectedDigest: digest, actualDigest: CalendarLibraryStableDigest.signature(for: result.uniqueEventIdentities))
         }
-        try validateStableEvents(
-          result.uniqueEventIdentities,
-          expected: expectedIdentities,
-          strategy: name(for: strategy)
-        )
-        switch strategy {
-        case .production:
-          productionSamples.append(elapsedMilliseconds)
-        case .reference:
-          referenceSamples.append(elapsedMilliseconds)
-        }
+        guard index >= 0 else { continue }
+        if strategy == .production { productionSamples.append(elapsed) }
+        else { referenceSamples.append(elapsed) }
       }
     }
 
@@ -101,11 +93,11 @@ public struct CalendarLibraryProfilerRunner {
       status: "ok",
       generatedAt: ISO8601DateFormatter().string(from: Date()),
       authorizationStatus: authorizationName,
-      readableCalendarCount: library.calendarCount,
+      readableCalendarCount: calendarCount,
       configuration: CalendarLibraryProfilerReport.Configuration(
         pastDays: arguments.pastDays,
         futureDays: arguments.futureDays,
-        totalRangeDays: range.durationDays,
+        totalRangeDays: arguments.pastDays + arguments.futureDays,
         referenceWindowDays: arguments.referenceWindowDays,
         productionMaximumWindowDays: productionMaximumWindowDays,
         iterations: arguments.iterations,
@@ -114,7 +106,7 @@ public struct CalendarLibraryProfilerRunner {
       ),
       correctness: CalendarLibraryProfilerReport.Correctness(
         exactUniqueEventParity: true,
-        stableDigest: CalendarLibraryStableDigest.signature(for: expectedIdentities),
+        stableDigest: digest,
         uniqueEventCount: uniqueEventCount,
         productionWindowCount: initialProduction.windowCount,
         productionRawEventCount: initialProduction.rawEventCount,
@@ -138,61 +130,5 @@ public struct CalendarLibraryProfilerRunner {
         )
       )
     )
-  }
-
-  private func orderedStrategies(
-    iteration: Int,
-    referenceStrategy: CalendarLibraryFetchStrategy
-  ) -> [CalendarLibraryFetchStrategy] {
-    if iteration.isMultiple(of: 2) {
-      return [.production, referenceStrategy]
-    }
-    return [referenceStrategy, .production]
-  }
-
-  private func name(for strategy: CalendarLibraryFetchStrategy) -> String {
-    switch strategy {
-    case .production:
-      return "production"
-    case .reference:
-      return "reference"
-    }
-  }
-
-  private func measure<T>(_ operation: () -> T) -> (result: T, milliseconds: Double) {
-    let start = DispatchTime.now().uptimeNanoseconds
-    let result = operation()
-    let end = DispatchTime.now().uptimeNanoseconds
-    return (result, Double(end - start) / 1_000_000)
-  }
-
-  private func validateReferenceParity(
-    production: Set<CalendarLibraryEventIdentity>,
-    reference: Set<CalendarLibraryEventIdentity>
-  ) throws {
-    guard production == reference else {
-      throw CalendarLibraryProfilerError.referenceParityMismatch(
-        productionCount: production.count,
-        referenceCount: reference.count,
-        productionDigest: CalendarLibraryStableDigest.signature(for: production),
-        referenceDigest: CalendarLibraryStableDigest.signature(for: reference)
-      )
-    }
-  }
-
-  private func validateStableEvents(
-    _ actual: Set<CalendarLibraryEventIdentity>,
-    expected: Set<CalendarLibraryEventIdentity>,
-    strategy: String
-  ) throws {
-    guard actual == expected else {
-      throw CalendarLibraryProfilerError.eventSetChanged(
-        strategy: strategy,
-        expectedCount: expected.count,
-        actualCount: actual.count,
-        expectedDigest: CalendarLibraryStableDigest.signature(for: expected),
-        actualDigest: CalendarLibraryStableDigest.signature(for: actual)
-      )
-    }
   }
 }

@@ -59,7 +59,7 @@ struct PhotoKeywordsView: View {
                 || operations.contains(.add))
         }
         ScrollView {
-          Flow {
+          PalateWrapLayout {
             ForEach(keywords) { keyword in
               Button {
                 toggle(keyword)
@@ -105,7 +105,7 @@ struct PhotoKeywordsView: View {
       guard expanded else { return }
       do {
         labeled = try await store.database.read { db in
-          try db.rows("SELECT count(*) AS n FROM photos WHERE allLabels IS NOT NULL").first?.int(
+          try db.first("SELECT count(*) AS n FROM photos WHERE allLabels IS NOT NULL")?.int(
             "n") ?? 0
         }
       } catch { notice = error.localizedDescription }
@@ -174,43 +174,6 @@ struct PhotoKeywordsView: View {
     }
   }
 
-  private struct Flow: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-      let width = proposal.width ?? 320
-      let (_, height) = positions(width, subviews)
-      return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(
-      in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-    ) {
-      let (points, _) = positions(bounds.width, subviews)
-      for (subview, point) in zip(subviews, points) {
-        subview.place(
-          at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
-      }
-    }
-
-    private func positions(_ width: CGFloat, _ subviews: Subviews) -> ([CGPoint], CGFloat) {
-      var points: [CGPoint] = []
-      var x: CGFloat = 0
-      var y: CGFloat = 0
-      var line: CGFloat = 0
-      for subview in subviews {
-        let size = subview.sizeThatFits(.unspecified)
-        if x > 0, x + size.width > width {
-          x = 0
-          y += line + 8
-          line = 0
-        }
-        points.append(CGPoint(x: x, y: y))
-        x += size.width + 8
-        line = max(line, size.height)
-      }
-      return (points, y + line)
-    }
-  }
-
   private func add() {
     let name = newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !name.isEmpty else { return }
@@ -222,9 +185,11 @@ struct PhotoKeywordsView: View {
       try await store.database.write { db in
         try db.execute(
           "INSERT INTO food_keywords(keyword,enabled,isBuiltIn,createdAt) VALUES(?,1,0,?)",
-          [.text(name), .integer(Int64(Date().timeIntervalSince1970 * 1000))])
+          [.text(name), JournalWrite.now])
       }
-      newKeyword = ""
+      if newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == name {
+        newKeyword = ""
+      }
     }
   }
 
@@ -244,7 +209,6 @@ struct PhotoKeywordsView: View {
           try await store.withDataOperation(action)
         }
         store.changed()
-
       } catch { notice = error.localizedDescription }
     }
   }
@@ -252,7 +216,7 @@ struct PhotoKeywordsView: View {
   private func reload() async {
     do {
       keywords = try await store.database.read { db in
-        let values = try db.rows(
+        try db.rows(
           "SELECT id,keyword,enabled,isBuiltIn FROM food_keywords ORDER BY enabled DESC, keyword"
         )
         .compactMap { row -> Keyword? in
@@ -261,7 +225,6 @@ struct PhotoKeywordsView: View {
             id: id, name: name, enabled: row.int("enabled") == 1,
             builtIn: row.int("isBuiltIn") == 1)
         }
-        return values
       }
     } catch { notice = error.localizedDescription }
   }
@@ -274,6 +237,8 @@ struct PhotoKeywordsView: View {
         try db.rows("SELECT keyword FROM food_keywords WHERE enabled=1").compactMap {
           $0.string("keyword")?.lowercased()
         })
+      let decoder = JSONDecoder()
+      let encoder = JSONEncoder()
       var count = 0
       var cursor: Int64 = .min
       while true {
@@ -285,7 +250,7 @@ struct PhotoKeywordsView: View {
         for row in page {
           count += 1
           guard let id = row.string("id"), let raw = row.string("allLabels"),
-            let labels = try? JSONDecoder().decode(
+            let labels = try? decoder.decode(
               [PhotoFoodAnalyzer.Label].self, from: Data(raw.utf8))
           else { continue }
           let matches = labels.filter {
@@ -294,12 +259,12 @@ struct PhotoKeywordsView: View {
           let payload =
             matches.isEmpty
             ? SQLValue.null
-            : .text(String(decoding: try JSONEncoder().encode(matches), as: UTF8.self))
+            : .text(String(decoding: try encoder.encode(matches), as: UTF8.self))
           try db.execute(
             "UPDATE photos SET foodDetected=?,foodLabels=?,foodConfidence=? WHERE id=?",
             [
               .integer(matches.isEmpty ? 0 : 1), payload,
-              matches.map(\.confidence).max().map { .real(Double($0)) } ?? .null, .text(id),
+              matches.lazy.map(\.confidence).max().map { .real(Double($0)) } ?? .null, .text(id),
             ])
         }
         progress.yield(count)

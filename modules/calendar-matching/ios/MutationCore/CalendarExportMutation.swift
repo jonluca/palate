@@ -1,4 +1,4 @@
-public struct CalendarExportMutation: Equatable, Sendable {
+public struct CalendarExportMutation: CalendarBatchRequest, Equatable, Sendable {
   public static let maximumAbsoluteTimestampMilliseconds = 8_640_000_000_000_000.0
 
   public let requestID: String

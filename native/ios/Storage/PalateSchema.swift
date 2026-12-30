@@ -1,5 +1,13 @@
 // The native store opens the same schema as the Expo app in place.
 enum PalateSchema {
+  // The pending index and all scan scopes must use the same retry limit.
+  static let foodRetryLimit = 3
+  static let pendingVision = "foodDetected IS NULL AND foodDetectionFailureCount<\(foodRetryLimit)"
+  static let pendingVisionIndex = """
+    CREATE INDEX IF NOT EXISTS idx_photos_pending_vision ON photos(creationTime,id,visitId)
+    WHERE \(PalateSchema.pendingVision)
+    """
+
   // This additive table leaves the original photo rows readable by older clients.
   static let photoExclusions = """
     CREATE TABLE IF NOT EXISTS manually_unlinked_photos (
@@ -7,7 +15,8 @@ enum PalateSchema {
     )
     """
   static let availableForGrouping = """
-    p.visitId IS NULL AND p.latitude BETWEEN -90 AND 90 AND p.longitude BETWEEN -180 AND 180
+    p.visitId IS NULL AND p.id IS NOT NULL AND typeof(p.creationTime) IN ('integer','real')
+      AND p.latitude BETWEEN -90 AND 90 AND p.longitude BETWEEN -180 AND 180
       AND NOT EXISTS (SELECT 1 FROM manually_unlinked_photos e WHERE e.assetId=p.id)
     """
 

@@ -8,7 +8,7 @@ struct PhotoAssetClassificationImageRequestDeadlineTests {
   @Test("A missing PhotoKit callback times out once and frees the next pipeline slot")
   func missingCallback() throws {
     var scheduler = PhotoAssetClassificationPipelineScheduler(itemCount: 2, maximumInFlight: 1)
-    #expect(scheduler.fillAvailableSlots() == [0])
+    #expect(scheduler.fillAvailableSlots() == 0..<1)
     var timer: DispatchWorkItem?
     var timeouts = 0
     let deadline = PhotoAssetClassificationImageRequestDeadline(
@@ -27,7 +27,7 @@ struct PhotoAssetClassificationImageRequestDeadlineTests {
     scheduled.perform()
     scheduled.perform()
     #expect(timeouts == 1)
-    #expect(scheduler.fillAvailableSlots() == [1])
+    #expect(scheduler.fillAvailableSlots() == 1..<2)
     #expect(!deadline.receive(terminalResult))
     let released = scheduler.complete(index: 1)
     #expect(released)
@@ -42,7 +42,7 @@ struct PhotoAssetClassificationImageRequestDeadlineTests {
       schedule: { _, item in timer = item },
       onTimeout: { timeouts += 1 }
     )
-    let preview = PhotoAssetClassificationImageResult(
+    let preview = PhotoAssetImageResult(
       image: nil, isDegraded: true, isCancelled: false, errorDescription: nil
     )
     let scheduled = try #require(timer)
@@ -54,60 +54,46 @@ struct PhotoAssetClassificationImageRequestDeadlineTests {
     #expect(!deadline.receive(terminalResult))
   }
 
-  @Test("A final callback cancels the deadline and rejects duplicate callbacks")
-  func finalCallback() throws {
+  private func expectDisarmed(
+    by finish: (PhotoAssetClassificationImageRequestDeadline) -> Void
+  ) throws {
     var timer: DispatchWorkItem?
     var timeouts = 0
     let deadline = PhotoAssetClassificationImageRequestDeadline(
-      schedule: { _, item in timer = item },
-      onTimeout: { timeouts += 1 }
-    )
-    #expect(deadline.receive(terminalResult))
-    #expect(!deadline.receive(terminalResult))
-    let scheduled = try #require(timer)
-    #expect(scheduled.isCancelled)
-    scheduled.perform()
-    #expect(timeouts == 0)
+      schedule: { _, item in timer = item }, onTimeout: { timeouts += 1 })
+    try withExtendedLifetime(deadline) {
+      finish(deadline)
+      let scheduled = try #require(timer)
+      #expect(scheduled.isCancelled)
+      scheduled.perform()
+      #expect(timeouts == 0)
+    }
+  }
+
+  @Test("A final callback cancels the deadline and rejects duplicate callbacks")
+  func finalCallback() throws {
+    try expectDisarmed { deadline in
+      #expect(deadline.receive(terminalResult))
+      #expect(!deadline.receive(terminalResult))
+    }
   }
 
   @Test("Session cancellation disarms the deadline and ignores later PhotoKit results")
   func cancelledRequest() throws {
-    var timer: DispatchWorkItem?
-    var timeouts = 0
-    let deadline = PhotoAssetClassificationImageRequestDeadline(
-      schedule: { _, item in timer = item },
-      onTimeout: { timeouts += 1 }
-    )
-    deadline.cancel()
-    deadline.cancel()
-    #expect(!deadline.receive(terminalResult))
-    let scheduled = try #require(timer)
-    #expect(scheduled.isCancelled)
-    scheduled.perform()
-    #expect(timeouts == 0)
+    try expectDisarmed { deadline in
+      deadline.cancel()
+      deadline.cancel()
+      #expect(!deadline.receive(terminalResult))
+    }
   }
 
   @Test("Error and cancellation results finish even if PhotoKit marks them degraded")
   func degradedTerminalResults() throws {
     for result in [
-      PhotoAssetClassificationImageResult(
-        image: nil, isDegraded: true, isCancelled: true, errorDescription: nil
-      ),
-      PhotoAssetClassificationImageResult(
-        image: nil, isDegraded: true, isCancelled: false, errorDescription: "iCloud unavailable"
-      ),
+      PhotoAssetImageResult(image: nil, isDegraded: true, isCancelled: true, errorDescription: nil),
+      PhotoAssetImageResult(image: nil, isDegraded: true, isCancelled: false, errorDescription: "iCloud unavailable"),
     ] {
-      var timer: DispatchWorkItem?
-      var timeouts = 0
-      let deadline = PhotoAssetClassificationImageRequestDeadline(
-        schedule: { _, item in timer = item },
-        onTimeout: { timeouts += 1 }
-      )
-      #expect(deadline.receive(result))
-      let scheduled = try #require(timer)
-      #expect(scheduled.isCancelled)
-      scheduled.perform()
-      #expect(timeouts == 0)
+      try expectDisarmed { deadline in #expect(deadline.receive(result)) }
     }
   }
 
@@ -128,7 +114,7 @@ struct PhotoAssetClassificationImageRequestDeadlineTests {
     #expect(timeouts == 0)
   }
 
-  private var terminalResult: PhotoAssetClassificationImageResult {
+  private var terminalResult: PhotoAssetImageResult {
     .init(image: nil, isDegraded: false, isCancelled: false, errorDescription: nil)
   }
 }

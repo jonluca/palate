@@ -1,4 +1,5 @@
-import Foundation
+import CalendarMatchingCore
+import ProfilerCore
 
 struct CalendarProfilerArguments: Equatable, Sendable {
   static let defaultVisitCount = 1_000
@@ -13,58 +14,27 @@ struct CalendarProfilerArguments: Equatable, Sendable {
   let showHelp: Bool
 
   init(commandLineArguments: [String]) throws {
-    var visitCount = Self.defaultVisitCount
-    var eventCount = Self.defaultEventCount
-    var iterations = Self.defaultIterations
-    var warmupIterations = Self.defaultWarmupIterations
-    var showHelp = false
-    var index = 0
-
-    while index < commandLineArguments.count {
-      let argument = commandLineArguments[index]
-      if argument == "--help" || argument == "-h" {
-        showHelp = true
-        index += 1
-        continue
+    let options = try ProfilerOptions<CalendarProfilerArgumentsError>(
+      commandLineArguments, integers: ["--visits", "--events", "--iterations", "--warmup"], inline: true)
+    func count(_ option: String, default fallback: Int, maximum: Int) throws -> Int {
+      let value = options.integers[option] ?? fallback
+      guard value >= (option == "--warmup" ? 0 : 1), value <= maximum else {
+        throw CalendarProfilerArgumentsError.invalidInteger(option: option, value: String(value))
       }
-
-      let option: String
-      let value: String
-      if let separator = argument.firstIndex(of: "=") {
-        option = String(argument[..<separator])
-        value = String(argument[argument.index(after: separator)...])
-      } else {
-        option = argument
-        let valueIndex = index + 1
-        guard valueIndex < commandLineArguments.count else {
-          throw CalendarProfilerArgumentsError.missingValue(option: option)
-        }
-        value = commandLineArguments[valueIndex]
-        index = valueIndex
-      }
-
-      let parsedValue = try Self.positiveInteger(
-        value, option: option, allowZero: option == "--warmup")
-      switch option {
-      case "--visits":
-        visitCount = parsedValue
-      case "--events":
-        eventCount = parsedValue
-      case "--iterations":
-        iterations = parsedValue
-      case "--warmup":
-        warmupIterations = parsedValue
-      default:
-        throw CalendarProfilerArgumentsError.unknownOption(option)
-      }
-      index += 1
+      return value
     }
 
-    self.visitCount = visitCount
-    self.eventCount = eventCount
-    self.iterations = iterations
-    self.warmupIterations = warmupIterations
-    self.showHelp = showHelp
+    // The generator represents the timeline in integer milliseconds. Array storage
+    // and the visit/event comparison count must also fit before generating anything.
+    visitCount = try count("--visits", default: Self.defaultVisitCount,
+      maximum: (Int.max - 12 * 3_600_000) / CalendarProfilerDataset.visitSpacingMilliseconds)
+    eventCount = try count("--events", default: Self.defaultEventCount,
+      maximum: Int.max / max(visitCount, MemoryLayout<CalendarMatchingEvent>.stride))
+    iterations = try count("--iterations", default: Self.defaultIterations,
+      maximum: Int.max / MemoryLayout<Double>.stride)
+    warmupIterations = try count("--warmup", default: Self.defaultWarmupIterations,
+      maximum: Int.max - iterations)
+    showHelp = options.showHelp
   }
 
   static let usage = """
@@ -76,19 +46,4 @@ struct CalendarProfilerArguments: Equatable, Sendable {
       --warmup N       Unmeasured warmup iterations per strategy (default: \(defaultWarmupIterations))
       --help, -h       Print this help
     """
-
-  private static func positiveInteger(
-    _ value: String,
-    option: String,
-    allowZero: Bool
-  ) throws -> Int {
-    guard let parsed = Int(value), allowZero ? parsed >= 0 : parsed > 0 else {
-      throw CalendarProfilerArgumentsError.invalidInteger(
-        option: option,
-        value: value,
-        allowsZero: allowZero
-      )
-    }
-    return parsed
-  }
 }

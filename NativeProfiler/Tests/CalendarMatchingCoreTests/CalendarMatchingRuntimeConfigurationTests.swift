@@ -4,55 +4,44 @@ import Testing
 
 @Suite("Calendar matching runtime configuration")
 struct CalendarMatchingRuntimeConfigurationTests {
-  @Test("Defaults retain the proven broad query strategy")
+  private typealias Configuration = CalendarMatchingRuntimeConfiguration
+
+  @Test("Defaults retain the broad query strategy")
   func defaults() {
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: [:])
-
+    let configuration = Configuration.resolve(environment: [:])
     #expect(configuration.queryStrategy == .broad)
     #expect(configuration.sparseCoalescingGapDays == 7)
-    #expect(configuration.sparseCoalescingGapMilliseconds == 7 * 24 * 60 * 60 * 1_000)
+    #expect(configuration.sparseCoalescingGapMilliseconds == 7 * 86_400_000)
   }
 
-  @Test("Sparse strategy accepts bounded integral and fractional gaps")
-  func sparseOverrides() {
-    let integral = CalendarMatchingRuntimeConfiguration.resolve(environment: [
-      CalendarMatchingRuntimeConfiguration.queryStrategyEnvironmentKey: "sparse",
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "14",
+  @Test("Sparse queries accept integral, fractional and boundary gaps", arguments: [0.0, 0.5, 14, 365])
+  func sparseOverrides(days: Double) {
+    let configuration = Configuration.resolve(environment: [
+      Configuration.queryStrategyEnvironmentKey: "sparse",
+      Configuration.queryGapDaysEnvironmentKey: String(days),
     ])
-    let fractional = CalendarMatchingRuntimeConfiguration.resolve(environment: [
-      CalendarMatchingRuntimeConfiguration.queryStrategyEnvironmentKey: "sparse",
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "0.5",
-    ])
-
-    #expect(integral.queryStrategy == .sparse)
-    #expect(integral.sparseCoalescingGapDays == 14)
-    #expect(fractional.sparseCoalescingGapDays == 0.5)
+    #expect(configuration.queryStrategy == .sparse)
+    #expect(configuration.sparseCoalescingGapDays == days)
+    #expect(configuration.sparseCoalescingGapMilliseconds == days * 86_400_000)
   }
 
-  @Test(
-    "Invalid strategy and gap values fall back independently",
-    arguments: ["-1", "365.0001", "nan", "infinity", "not-a-number"]
-  )
-  func invalidOverrides(gap: String) {
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: [
-      CalendarMatchingRuntimeConfiguration.queryStrategyEnvironmentKey: "other",
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: gap,
+  @Test("Invalid gap values fall back independently", arguments: ["-1", "365.0001", "nan", "infinity", "invalid"])
+  func invalidGap(gap: String) {
+    let configuration = Configuration.resolve(environment: [
+      Configuration.queryStrategyEnvironmentKey: "sparse",
+      Configuration.queryGapDaysEnvironmentKey: gap,
     ])
-
-    #expect(configuration.queryStrategy == .broad)
+    #expect(configuration.queryStrategy == .sparse)
     #expect(configuration.sparseCoalescingGapDays == 7)
   }
 
-  @Test("The documented zero and maximum gaps are valid")
-  func boundaryOverrides() {
-    let zero = CalendarMatchingRuntimeConfiguration.resolve(environment: [
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "0"
+  @Test("An invalid query strategy leaves a valid gap intact")
+  func invalidStrategy() {
+    let configuration = Configuration.resolve(environment: [
+      Configuration.queryStrategyEnvironmentKey: "other",
+      Configuration.queryGapDaysEnvironmentKey: "14",
     ])
-    let maximum = CalendarMatchingRuntimeConfiguration.resolve(environment: [
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "365"
-    ])
-
-    #expect(zero.sparseCoalescingGapDays == 0)
-    #expect(maximum.sparseCoalescingGapDays == 365)
+    #expect(configuration.queryStrategy == .broad)
+    #expect(configuration.sparseCoalescingGapDays == 14)
   }
 }

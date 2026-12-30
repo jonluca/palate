@@ -22,18 +22,11 @@ final class PhotoAssetClassificationPipelineCoordinator: @unchecked Sendable {
     }
   }
 
-  func cancelSessions(ownerID: UUID) {
+  func removePending(sessionIDs: Set<UUID>) {
     stateQueue.async { [self] in
-      let ownedSessionIDs = Set(
-        sessions.values.lazy.filter { $0.ownerID == ownerID }.map(\.id)
-      )
-      let cancellations = scheduler.cancel(sessionIDs: ownedSessionIDs)
-
-      for sessionID in cancellations.pendingSessionIDs {
-        sessions.removeValue(forKey: sessionID)?.cancel(suppressCompletion: true)
-      }
-      if let activeSessionID = cancellations.activeSessionID {
-        sessions[activeSessionID]?.cancel(suppressCompletion: true)
+      // The active session keeps its place until its Vision work actually drains.
+      for id in scheduler.cancel(sessionIDs: sessionIDs).pendingSessionIDs {
+        sessions.removeValue(forKey: id)
       }
     }
   }

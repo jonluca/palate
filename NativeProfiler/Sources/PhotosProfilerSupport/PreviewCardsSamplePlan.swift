@@ -1,34 +1,37 @@
 import Foundation
 
 struct PreviewCardsSamplePlan: Sendable {
-  enum MediaType: String, Encodable, Equatable, Sendable {
-    case image
-    case video
-  }
+  typealias Asset = ProfileAsset
 
-  struct Asset: Equatable, Sendable {
-    let identifier: String
-    let mediaType: MediaType
-  }
-
-  struct Card: Equatable, Sendable {
-    let arity: Int
-    let assets: [Asset]
+  struct Card: Sendable {
+    let assets: ArraySlice<Asset>
+    var arity: Int { assets.count }
   }
 
   struct Assignment: Sendable {
+    let assets: ArraySlice<Asset>
     let cards: [Card]
     let identifierDigest: String
     let orderedIdentifierDigest: String
     let imageCount: Int
     let videoCount: Int
 
-    var assets: [Asset] {
-      cards.flatMap(\.assets)
-    }
+    var arities: [Int] { cards.map(\.arity) }
 
-    var arities: [Int] {
-      cards.map(\.arity)
+    init(assets: ArraySlice<Asset>, arities: [Int]) {
+      self.assets = assets
+      var remaining = assets
+      cards = arities.map { arity in
+        defer { remaining.removeFirst(arity) }
+        return Card(assets: remaining.prefix(arity))
+      }
+      let summary = Asset.summarize(assets)
+      identifierDigest = summary.digest
+      imageCount = summary.images
+      videoCount = summary.videos
+      var ordered = ThumbnailScrollOrderedIdentifierDigest()
+      for asset in assets { ordered.add(asset.identifier) }
+      orderedIdentifierDigest = ordered.signature
     }
   }
 
@@ -47,35 +50,32 @@ struct PreviewCardsSamplePlan: Sendable {
   let sampledVideoCount: Int
 
   var hasGloballyDisjointAssignments: Bool {
-    let identifiers = runs.flatMap { $0.assignment.assets.map(\.identifier) }
-    return identifiers.count == sampledIdentifierCount
-      && Set(identifiers).count == sampledIdentifierCount
+    var seen = Set<String>(minimumCapacity: sampledIdentifierCount)
+    for run in runs {
+      for asset in run.assignment.assets where !seen.insert(asset.identifier).inserted {
+        return false
+      }
+    }
+    return seen.count == sampledIdentifierCount
   }
 
   var isFullyCounterbalanced: Bool {
-    PreviewCardsBenchmarkStrategy.allProfilerCases.allSatisfy { strategy in
-      let strategyRuns = runs.filter { $0.strategy == strategy }
-      guard !strategyRuns.isEmpty, strategyRuns.count.isMultiple(of: 12) else {
-        return false
+    struct Cell: Hashable {
+      let arities: [Int]
+      let recency: Int
+      let execution: Int
+    }
+    return PreviewCardsBenchmarkStrategy.allCases.allSatisfy { strategy in
+      var counts: [Cell: Int] = [:]
+      for run in runs where run.strategy == strategy {
+        let cell = Cell(arities: run.assignment.arities, recency: run.recencySlot, execution: run.executionPosition)
+        counts[cell, default: 0] += 1
       }
-      var cellCounts: [String: Int] = [:]
-      for run in strategyRuns {
-        let cell = "\(run.assignment.arities)-\(run.recencySlot)-\(run.executionPosition)"
-        cellCounts[cell, default: 0] += 1
-      }
-      let expectedPerCell = strategyRuns.count / 12
-      return cellCounts.count == 12 && cellCounts.values.allSatisfy { $0 == expectedPerCell }
+      return counts.count == 12 && counts.values.allSatisfy { $0 == runs.count / 24 }
     }
   }
 
   init(assets: [Asset], visibleCardCount: Int, iterations: Int) throws {
-    guard visibleCardCount > 0 else {
-      throw PreviewCardsBenchmarkError.invalidVisibleCardCount
-    }
-    guard iterations > 0, iterations.isMultiple(of: 12) else {
-      throw PreviewCardsBenchmarkError.iterationsMustBeMultipleOfTwelve
-    }
-
     let required = try Self.requiredIdentifierCount(
       visibleCardCount: visibleCardCount,
       iterations: iterations
@@ -86,74 +86,39 @@ struct PreviewCardsSamplePlan: Sendable {
         available: assets.count
       )
     }
-    let sampledAssets = Array(assets.prefix(required))
-    guard Set(sampledAssets.map(\.identifier)).count == sampledAssets.count else {
+    var remaining = assets.prefix(required)
+    guard Set(remaining.lazy.map(\.identifier)).count == required else {
       throw PreviewCardsBenchmarkError.duplicateAssetIdentifier
     }
 
-    var nextAssetIndex = 0
+    let summary = Asset.summarize(remaining)
+    sampledIdentifierCount = required
+    sampledIdentifierDigest = summary.digest
+    sampledImageCount = summary.images
+    sampledVideoCount = summary.videos
+
     var runs: [Run] = []
     runs.reserveCapacity(iterations * 2)
-    for zeroBasedIteration in 0..<iterations {
-      let arities = Self.arities(
-        visibleCardCount: visibleCardCount,
-        rotation: zeroBasedIteration % PreviewCardsGeometry.supportedArities.count
-      )
-      let assignmentSize = try Self.sum(arities)
-      let first = Self.assignment(
-        assets: Array(sampledAssets[nextAssetIndex..<(nextAssetIndex + assignmentSize)]),
-        arities: arities
-      )
-      nextAssetIndex += assignmentSize
-      let second = Self.assignment(
-        assets: Array(sampledAssets[nextAssetIndex..<(nextAssetIndex + assignmentSize)]),
-        arities: arities
-      )
-      nextAssetIndex += assignmentSize
+    for index in 0..<iterations {
+      let arities = Self.arities(visibleCardCount: visibleCardCount, rotation: index % 3)
+      let count = arities.reduce(0, +)
+      let first = Assignment(assets: remaining.prefix(count), arities: arities)
+      remaining.removeFirst(count)
+      let second = Assignment(assets: remaining.prefix(count), arities: arities)
+      remaining.removeFirst(count)
 
-      let factorialState = zeroBasedIteration % 4
-      let baselineRecencySlot = factorialState / 2
-      let baselineExecutionPosition = factorialState % 2
-      let baseline = baselineRecencySlot == 0 ? first : second
-      let candidate = baselineRecencySlot == 0 ? second : first
-
-      let executionOrder:
-        [(
-          strategy: PreviewCardsBenchmarkStrategy,
-          recencySlot: Int,
-          assignment: Assignment
-        )] =
-          baselineExecutionPosition == 0
-          ? [
-            (.expoPhotoLibraryAssetLoaderPhotoKit, baselineRecencySlot, baseline),
-            (.photoAssetThumbnailStore, 1 - baselineRecencySlot, candidate),
-          ]
-          : [
-            (.photoAssetThumbnailStore, 1 - baselineRecencySlot, candidate),
-            (.expoPhotoLibraryAssetLoaderPhotoKit, baselineRecencySlot, baseline),
-          ]
-      for (executionPosition, execution) in executionOrder.enumerated() {
-        runs.append(
-          Run(
-            strategy: execution.strategy,
-            iteration: zeroBasedIteration + 1,
-            recencySlot: execution.recencySlot,
-            executionPosition: executionPosition,
-            assignment: execution.assignment
-          )
-        )
+      // Every four iterations, each strategy visits both recency slots in both positions.
+      let baselineSlot = (index % 4) / 2
+      for position in 0..<2 {
+        let baseline = position == index % 2
+        let slot = baseline ? baselineSlot : 1 - baselineSlot
+        runs.append(Run(
+          strategy: baseline ? .expoPhotoLibraryAssetLoaderPhotoKit : .photoAssetThumbnailStore,
+          iteration: index + 1, recencySlot: slot, executionPosition: position,
+          assignment: slot == 0 ? first : second))
       }
     }
-
-    var digest = StableIdentifierDigest()
-    for asset in sampledAssets {
-      digest.add(asset.identifier)
-    }
     self.runs = runs
-    sampledIdentifierCount = sampledAssets.count
-    sampledIdentifierDigest = digest.signature
-    sampledImageCount = sampledAssets.filter { $0.mediaType == .image }.count
-    sampledVideoCount = sampledAssets.filter { $0.mediaType == .video }.count
   }
 
   static func requiredIdentifierCount(visibleCardCount: Int, iterations: Int) throws -> Int {
@@ -163,16 +128,13 @@ struct PreviewCardsSamplePlan: Sendable {
     guard iterations > 0, iterations.isMultiple(of: 12) else {
       throw PreviewCardsBenchmarkError.iterationsMustBeMultipleOfTwelve
     }
-    var count = 0
-    for zeroBasedIteration in 0..<iterations {
-      let arities = arities(
-        visibleCardCount: visibleCardCount,
-        rotation: zeroBasedIteration % PreviewCardsGeometry.supportedArities.count
-      )
-      let assignmentSize = try sum(arities)
-      count = try added(count, try multiplied(assignmentSize, 2))
+    // Each card rotates through 1, 2 and 3 photos. Both strategies use each rotation.
+    let assetsPerCard = 2 * PreviewCardsGeometry.supportedArities.reduce(0, +)
+    let (cards, overflow) = visibleCardCount.multipliedReportingOverflow(by: iterations / 3)
+    guard !overflow, cards <= Int.max / assetsPerCard else {
+      throw PreviewCardsBenchmarkError.sampleSizeOverflow
     }
-    return count
+    return cards * assetsPerCard
   }
 
   static func arities(visibleCardCount: Int, rotation: Int) -> [Int] {
@@ -181,49 +143,5 @@ struct PreviewCardsSamplePlan: Sendable {
         (index + rotation) % PreviewCardsGeometry.supportedArities.count
       ]
     }
-  }
-
-  private static func assignment(assets: [Asset], arities: [Int]) -> Assignment {
-    var nextIndex = 0
-    let cards = arities.map { arity in
-      let cardAssets = Array(assets[nextIndex..<(nextIndex + arity)])
-      nextIndex += arity
-      return Card(arity: arity, assets: cardAssets)
-    }
-    var digest = StableIdentifierDigest()
-    var orderedDigest = ThumbnailScrollOrderedIdentifierDigest()
-    for asset in assets {
-      digest.add(asset.identifier)
-      orderedDigest.add(asset.identifier)
-    }
-    return Assignment(
-      cards: cards,
-      identifierDigest: digest.signature,
-      orderedIdentifierDigest: orderedDigest.signature,
-      imageCount: assets.filter { $0.mediaType == .image }.count,
-      videoCount: assets.filter { $0.mediaType == .video }.count
-    )
-  }
-
-  private static func sum(_ values: [Int]) throws -> Int {
-    try values.reduce(0) { partial, value in
-      try added(partial, value)
-    }
-  }
-
-  private static func added(_ left: Int, _ right: Int) throws -> Int {
-    let result = left.addingReportingOverflow(right)
-    guard !result.overflow else {
-      throw PreviewCardsBenchmarkError.sampleSizeOverflow
-    }
-    return result.partialValue
-  }
-
-  private static func multiplied(_ left: Int, _ right: Int) throws -> Int {
-    let result = left.multipliedReportingOverflow(by: right)
-    guard !result.overflow else {
-      throw PreviewCardsBenchmarkError.sampleSizeOverflow
-    }
-    return result.partialValue
   }
 }

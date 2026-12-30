@@ -1,9 +1,8 @@
 import Foundation
+import SQLite3
 
-struct PhotoAssetDatabaseIndex: Equatable, Sendable {
-  private static let selectSQL =
-    "SELECT id, creationTime, latitude, longitude FROM photos"
-
+package struct PhotoAssetDatabaseIndex: Equatable, Sendable {
+  private typealias IndexError = PhotoAssetDatabaseIndexError
   let metricsByIdentifier: [String: PhotoAssetScanStoredMetrics]
 
   init(databasePath: String, identifiers: [String]? = nil) throws {
@@ -11,276 +10,156 @@ struct PhotoAssetDatabaseIndex: Equatable, Sendable {
       metricsByIdentifier = [:]
       return
     }
-    var isDirectory = ObjCBool(false)
-    guard
-      !databasePath.isEmpty,
-      FileManager.default.fileExists(atPath: databasePath, isDirectory: &isDirectory),
-      !isDirectory.boolValue
-    else {
-      throw PhotoAssetDatabaseIndexError.invalidPath(databasePath)
-    }
 
-    var database: OpaquePointer?
-    let openResult = PhotoAssetSQLite.openReadOnlyDatabase(
-      path: databasePath,
-      database: &database
-    )
-    guard openResult == PhotoAssetSQLite.ok, let database else {
-      let message = PhotoAssetSQLite.errorMessage(database)
-      if let database {
-        _ = PhotoAssetSQLite.close(database)
+    try Self.validatePath(databasePath)
+    do {
+      metricsByIdentifier = try Self.load(databasePath, identifiers)
+    } catch let error as IndexError {
+      // Apple SQLite can't open a checkpointed WAL backup read-only without its
+      // sidecars. Never bypass a live WAL or tell SQLite a live file is immutable.
+      guard case .schemaReadFailed(SQLITE_CANTOPEN, _) = error else { throw error }
+      let file = URL(fileURLWithPath: databasePath).resolvingSymlinksInPath()
+      let manager = FileManager.default
+      func standaloneDate() throws -> Date? {
+        for suffix in ["-wal", "-shm", "-journal"] where manager.fileExists(atPath: file.path + suffix) {
+          return nil
+        }
+        return try manager.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
       }
-      throw PhotoAssetDatabaseIndexError.openFailed(code: openResult, message: message)
+      guard let modified = try standaloneDate() else { throw error }
+      let copy = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try manager.copyItem(at: file, to: copy)
+      defer { try? manager.removeItem(at: copy) }
+      guard try standaloneDate() == modified else { throw error }
+      metricsByIdentifier = try Self.load(copy.absoluteString + "?immutable=1", identifiers, uri: true)
     }
-    defer { _ = PhotoAssetSQLite.close(database) }
-    PhotoAssetSQLite.enableExtendedResultCodes(database)
-    PhotoAssetSQLite.setBusyTimeout(database, milliseconds: 1_000)
+  }
 
-    guard PhotoAssetSQLite.isReadOnly(database) else {
-      throw PhotoAssetDatabaseIndexError.openFailed(
-        code: PhotoAssetSQLite.readOnly,
-        message: "SQLite did not open the main database read-only"
-      )
+  private static func load(_ path: String, _ identifiers: [String]?, uri: Bool = false) throws
+    -> [String: PhotoAssetScanStoredMetrics]
+  {
+    try Task.checkCancellation()
+    var handle: OpaquePointer?
+    let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | (uri ? SQLITE_OPEN_URI : 0)
+    let code = sqlite3_open_v2(path, &handle, flags, nil)
+    defer { sqlite3_close_v2(handle) }
+    guard code == SQLITE_OK, let db = handle else {
+      throw IndexError.openFailed(code: code, message: String(cString: sqlite3_errmsg(handle)))
     }
+    guard sqlite3_db_readonly(db, "main") == 1 else {
+      throw IndexError.openFailed(code: SQLITE_READONLY, message: "Expected a read-only photo database")
+    }
+    sqlite3_extended_result_codes(db, 1)
+    sqlite3_busy_timeout(db, 1_000)
 
-    try Self.validateSchema(database: database)
+    // Keep schema validation and all lookup batches on the same committed WAL snapshot.
+    let begin = sqlite3_exec(db, "BEGIN", nil, nil, nil)
+    guard begin == SQLITE_OK else {
+      throw IndexError.schemaReadFailed(code: begin, message: String(cString: sqlite3_errmsg(db)))
+    }
+    defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+    try Self.validateSchema(db)
 
     var metrics: [String: PhotoAssetScanStoredMetrics] = [:]
     if let identifiers {
-      let uniqueIdentifiers = Array(Set(identifiers))
-      for offset in stride(from: 0, to: uniqueIdentifiers.count, by: 500) {
-        let batch = Array(uniqueIdentifiers[offset..<min(offset + 500, uniqueIdentifiers.count)])
-        try Self.readMetrics(database: database, identifiers: batch, into: &metrics)
+      let ids = Array(Set(identifiers))
+      metrics.reserveCapacity(ids.count)
+      for start in stride(from: 0, to: ids.count, by: 500) {
+        try Self.read(db, identifiers: ids[start..<min(start + 500, ids.count)], into: &metrics)
       }
     } else {
-      try Self.readMetrics(database: database, identifiers: nil, into: &metrics)
+      try Self.read(db, identifiers: nil, into: &metrics)
     }
-    metricsByIdentifier = metrics
+    return metrics
   }
 
-  private static func readMetrics(
-    database: OpaquePointer,
-    identifiers: [String]?,
+  package static func validatePath(_ databasePath: String) throws {
+    var directory: ObjCBool = false
+    guard !databasePath.utf8.contains(0),
+      FileManager.default.fileExists(atPath: databasePath, isDirectory: &directory), !directory.boolValue
+    else { throw IndexError.invalidPath(databasePath) }
+  }
+
+  private static func prepare(_ sql: String, in db: OpaquePointer) throws -> OpaquePointer {
+    var statement: OpaquePointer?
+    let code = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+    guard code == SQLITE_OK, let statement else {
+      throw IndexError.schemaReadFailed(code: code, message: String(cString: sqlite3_errmsg(db)))
+    }
+    return statement
+  }
+
+  private static func validateSchema(_ db: OpaquePointer) throws {
+    let statement = try prepare(
+      """
+      SELECT count(*) FROM pragma_table_info('photos')
+      WHERE EXISTS(SELECT 1 FROM sqlite_schema WHERE name='photos' AND type='table')
+        AND ((name='id' AND upper(type)='TEXT' AND pk>0)
+          OR (name='creationTime' AND upper(type)='INTEGER' AND "notnull"=1)
+          OR (name IN ('latitude','longitude') AND upper(type)='REAL' AND "notnull"=0))
+      """, in: db)
+    defer { sqlite3_finalize(statement) }
+    let code = sqlite3_step(statement)
+    guard code == SQLITE_ROW else {
+      throw IndexError.schemaReadFailed(code: code, message: String(cString: sqlite3_errmsg(db)))
+    }
+    guard sqlite3_column_int(statement, 0) == 4 else { throw IndexError.incompatibleSchema }
+  }
+
+  private static func read(
+    _ db: OpaquePointer, identifiers: ArraySlice<String>?,
     into metrics: inout [String: PhotoAssetScanStoredMetrics]
   ) throws {
-    let sql: String
+    var sql = "SELECT id,creationTime,latitude,longitude FROM photos"
     if let identifiers {
-      sql = Self.selectSQL + " WHERE id IN (" + identifiers.map { _ in "?" }.joined(separator: ",") + ")"
-    } else {
-      sql = Self.selectSQL
+      sql += " WHERE id IN (" + Array(repeating: "?", count: identifiers.count).joined(separator: ",") + ")"
     }
-
-    var statement: OpaquePointer?
-    let prepareResult = PhotoAssetSQLite.prepare(
-      database: database,
-      sql: sql,
-      statement: &statement
-    )
-    guard prepareResult == PhotoAssetSQLite.ok, let statement else {
-      throw PhotoAssetDatabaseIndexError.schemaReadFailed(
-        code: prepareResult,
-        message: PhotoAssetSQLite.errorMessage(database)
-      )
-    }
-    defer { _ = PhotoAssetSQLite.finalize(statement) }
-
-    for (index, identifier) in (identifiers ?? []).enumerated() {
-      let bindResult = PhotoAssetSQLite.bindText(statement, index: Int32(index + 1), value: identifier)
-      guard bindResult == PhotoAssetSQLite.ok else {
-        throw PhotoAssetDatabaseIndexError.rowReadFailed(
-          code: bindResult,
-          message: PhotoAssetSQLite.errorMessage(database)
-        )
+    let statement = try prepare(sql, in: db)
+    defer { sqlite3_finalize(statement) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    for (index, id) in (identifiers ?? []).enumerated() {
+      let code = sqlite3_bind_text64(statement, Int32(index + 1), id, UInt64(id.utf8.count), transient, UInt8(SQLITE_UTF8))
+      guard code == SQLITE_OK else {
+        throw IndexError.rowReadFailed(code: code, message: String(cString: sqlite3_errmsg(db)))
       }
     }
 
     var row = 0
-    while true {
-      let stepResult = PhotoAssetSQLite.step(statement)
-      switch stepResult {
-      case PhotoAssetSQLite.row:
-        row += 1
-        let identifier = try Self.requiredIdentifier(statement: statement, row: row)
-        guard metrics[identifier] == nil else {
-          throw PhotoAssetDatabaseIndexError.duplicateIdentifier(row: row)
+    var code = sqlite3_step(statement)
+    while code == SQLITE_ROW {
+      if row.isMultiple(of: 256) { try Task.checkCancellation() }
+      row += 1
+      guard sqlite3_column_type(statement, 0) == SQLITE_TEXT,
+        let bytes = sqlite3_column_text(statement, 0),
+        let id = String(bytes: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(statement, 0))),
+          encoding: .utf8), !id.isEmpty
+      else { throw IndexError.invalidIdentifier(row: row) }
+
+      func number(_ index: Int32, _ name: String) throws -> Double? {
+        switch sqlite3_column_type(statement, index) {
+        case SQLITE_NULL: nil
+        case SQLITE_INTEGER, SQLITE_FLOAT: sqlite3_column_double(statement, index)
+        default: throw IndexError.invalidColumnType(column: name, row: row)
         }
-        let creationTime = try Self.optionalNumber(
-          statement: statement,
-          columnIndex: 1,
-          columnName: "creationTime",
-          row: row
-        )
-        let latitude = try Self.optionalNumber(
-          statement: statement,
-          columnIndex: 2,
-          columnName: "latitude",
-          row: row
-        )
-        let longitude = try Self.optionalNumber(
-          statement: statement,
-          columnIndex: 3,
-          columnName: "longitude",
-          row: row
-        )
-        let hasValidLocation: Bool
-        if let latitude, let longitude {
-          hasValidLocation =
-            PhotoAssetLocation(
-              latitude: latitude,
-              longitude: longitude
-            ) != nil
-        } else {
-          hasValidLocation = false
-        }
-        metrics[identifier] = PhotoAssetScanStoredMetrics(
-          hasUsableCreationTime: creationTime?.isFinite == true,
-          hasValidLocation: hasValidLocation
-        )
-      case PhotoAssetSQLite.done:
-        return
-      default:
-        throw PhotoAssetDatabaseIndexError.rowReadFailed(
-          code: stepResult,
-          message: PhotoAssetSQLite.errorMessage(database)
-        )
       }
-    }
-  }
-
-  private static func requiredIdentifier(
-    statement: OpaquePointer,
-    row: Int
-  ) throws -> String {
-    guard let identifier = text(statement: statement, columnIndex: 0), !identifier.isEmpty else {
-      throw PhotoAssetDatabaseIndexError.invalidIdentifier(row: row)
-    }
-    return identifier
-  }
-
-  private static func optionalNumber(
-    statement: OpaquePointer,
-    columnIndex: Int32,
-    columnName: String,
-    row: Int
-  ) throws -> Double? {
-    switch PhotoAssetSQLite.columnType(statement, index: columnIndex) {
-    case PhotoAssetSQLite.null:
-      return nil
-    case PhotoAssetSQLite.integer, PhotoAssetSQLite.float:
-      return PhotoAssetSQLite.columnDouble(statement, index: columnIndex)
-    default:
-      throw PhotoAssetDatabaseIndexError.invalidColumnType(
-        column: columnName,
-        row: row
-      )
-    }
-  }
-
-  private static func validateSchema(database: OpaquePointer) throws {
-    var objectStatement: OpaquePointer?
-    let objectPrepareResult = PhotoAssetSQLite.prepare(
-      database: database,
-      sql: "SELECT type FROM sqlite_schema WHERE name = 'photos'",
-      statement: &objectStatement
-    )
-    guard objectPrepareResult == PhotoAssetSQLite.ok, let objectStatement else {
-      throw PhotoAssetDatabaseIndexError.schemaReadFailed(
-        code: objectPrepareResult,
-        message: PhotoAssetSQLite.errorMessage(database)
-      )
-    }
-    defer { _ = PhotoAssetSQLite.finalize(objectStatement) }
-
-    let objectStepResult = PhotoAssetSQLite.step(objectStatement)
-    guard objectStepResult == PhotoAssetSQLite.row else {
-      if objectStepResult == PhotoAssetSQLite.done {
-        throw PhotoAssetDatabaseIndexError.incompatibleSchema
+      let time = try number(1, "creationTime")
+      let latitude = try number(2, "latitude")
+      let longitude = try number(3, "longitude")
+      let located: Bool
+      if let latitude, let longitude {
+        located = PhotoAssetLocation(latitude: latitude, longitude: longitude) != nil
+      } else {
+        located = false
       }
-      throw PhotoAssetDatabaseIndexError.schemaReadFailed(
-        code: objectStepResult,
-        message: PhotoAssetSQLite.errorMessage(database)
-      )
-    }
-    guard
-      text(statement: objectStatement, columnIndex: 0) == "table",
-      PhotoAssetSQLite.step(objectStatement) == PhotoAssetSQLite.done
-    else {
-      throw PhotoAssetDatabaseIndexError.incompatibleSchema
-    }
-
-    var columnStatement: OpaquePointer?
-    let columnPrepareResult = PhotoAssetSQLite.prepare(
-      database: database,
-      sql: "PRAGMA table_info('photos')",
-      statement: &columnStatement
-    )
-    guard columnPrepareResult == PhotoAssetSQLite.ok, let columnStatement else {
-      throw PhotoAssetDatabaseIndexError.schemaReadFailed(
-        code: columnPrepareResult,
-        message: PhotoAssetSQLite.errorMessage(database)
-      )
-    }
-    defer { _ = PhotoAssetSQLite.finalize(columnStatement) }
-
-    var hasIdentifier = false
-    var hasCreationTime = false
-    var hasLatitude = false
-    var hasLongitude = false
-    while true {
-      let stepResult = PhotoAssetSQLite.step(columnStatement)
-      switch stepResult {
-      case PhotoAssetSQLite.row:
-        guard
-          let name = text(statement: columnStatement, columnIndex: 1),
-          let declaredType = text(statement: columnStatement, columnIndex: 2)
-        else {
-          throw PhotoAssetDatabaseIndexError.incompatibleSchema
-        }
-        let normalizedType = declaredType.uppercased()
-        let isNotNull = PhotoAssetSQLite.columnInt64(columnStatement, index: 3) == 1
-        let primaryKeyPosition = PhotoAssetSQLite.columnInt64(columnStatement, index: 5)
-        switch name {
-        case "id":
-          hasIdentifier = normalizedType == "TEXT" && primaryKeyPosition > 0
-        case "creationTime":
-          hasCreationTime = normalizedType == "INTEGER" && isNotNull
-        case "latitude":
-          hasLatitude = normalizedType == "REAL" && !isNotNull
-        case "longitude":
-          hasLongitude = normalizedType == "REAL" && !isNotNull
-        default:
-          break
-        }
-      case PhotoAssetSQLite.done:
-        guard hasIdentifier, hasCreationTime, hasLatitude, hasLongitude else {
-          throw PhotoAssetDatabaseIndexError.incompatibleSchema
-        }
-        return
-      default:
-        throw PhotoAssetDatabaseIndexError.schemaReadFailed(
-          code: stepResult,
-          message: PhotoAssetSQLite.errorMessage(database)
-        )
+      let value = PhotoAssetScanStoredMetrics(
+        hasUsableCreationTime: time?.isFinite == true, hasValidLocation: located)
+      guard metrics.updateValue(value, forKey: id) == nil else {
+        throw IndexError.duplicateIdentifier(row: row)
       }
+      code = sqlite3_step(statement)
+    }
+    guard code == SQLITE_DONE else {
+      throw IndexError.rowReadFailed(code: code, message: String(cString: sqlite3_errmsg(db)))
     }
   }
-
-  private static func text(
-    statement: OpaquePointer,
-    columnIndex: Int32
-  ) -> String? {
-    guard PhotoAssetSQLite.columnType(statement, index: columnIndex) == PhotoAssetSQLite.text else {
-      return nil
-    }
-    let byteCount = Int(PhotoAssetSQLite.columnBytes(statement, index: columnIndex))
-    guard byteCount >= 0, let bytes = PhotoAssetSQLite.columnText(statement, index: columnIndex)
-    else {
-      return byteCount == 0 ? "" : nil
-    }
-    return String(
-      bytes: UnsafeBufferPointer(start: bytes, count: byteCount),
-      encoding: .utf8
-    )
-  }
-
 }

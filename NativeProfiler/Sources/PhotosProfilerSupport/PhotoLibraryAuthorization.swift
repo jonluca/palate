@@ -1,64 +1,40 @@
-import Foundation
 @preconcurrency import Photos
-
-final class PhotoLibraryAuthorizationResolution: @unchecked Sendable {
-  private let lock = NSLock()
-  private var handler: (@Sendable (PHAuthorizationStatus) -> Void)?
-
-  init(handler: @escaping @Sendable (PHAuthorizationStatus) -> Void) {
-    self.handler = handler
-  }
-
-  @discardableResult
-  func resolve(_ status: PHAuthorizationStatus) -> Bool {
-    lock.lock()
-    let pendingHandler = handler
-    handler = nil
-    lock.unlock()
-    guard let pendingHandler else {
-      return false
-    }
-    pendingHandler(status)
-    return true
-  }
-}
 
 public enum PhotoLibraryAuthorization {
   public static func requestIfNeeded(timeoutMilliseconds: Int) async -> PHAuthorizationStatus {
     let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    guard current == .notDetermined else {
-      return current
+    guard current == .notDetermined else { return current }
+    return await waitForStatus(timeoutMilliseconds: timeoutMilliseconds) { receive in
+      PHPhotoLibrary.requestAuthorization(for: .readWrite, handler: receive)
     }
+  }
 
-    return await withCheckedContinuation { continuation in
-      let resolution = PhotoLibraryAuthorizationResolution { status in
-        continuation.resume(returning: status)
-      }
-      PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
-        resolution.resolve(status)
-      }
-      DispatchQueue.global(qos: .userInitiated).asyncAfter(
-        deadline: .now() + .milliseconds(timeoutMilliseconds)
-      ) {
-        resolution.resolve(.notDetermined)
-      }
+  static func waitForStatus(
+    timeoutMilliseconds: Int, request: (@escaping @Sendable (PHAuthorizationStatus) -> Void) -> Void
+  ) async -> PHAuthorizationStatus {
+    guard !Task.isCancelled, timeoutMilliseconds > 0 else { return .notDetermined }
+    let (stream, result) = AsyncStream<PHAuthorizationStatus>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let timeout = Task {
+      try await Task.sleep(for: .milliseconds(timeoutMilliseconds))
+      result.finish()
     }
+    defer { timeout.cancel() }
+    request { status in
+      result.yield(status)
+      result.finish()
+    }
+    var iterator = stream.makeAsyncIterator()
+    return await iterator.next() ?? .notDetermined
   }
 
   public static func name(for status: PHAuthorizationStatus) -> String {
     switch status {
-    case .notDetermined:
-      return "notDetermined"
-    case .restricted:
-      return "restricted"
-    case .denied:
-      return "denied"
-    case .authorized:
-      return "authorized"
-    case .limited:
-      return "limited"
-    @unknown default:
-      return "unknown"
+    case .notDetermined: "notDetermined"
+    case .restricted: "restricted"
+    case .denied: "denied"
+    case .authorized: "authorized"
+    case .limited: "limited"
+    @unknown default: "unknown"
     }
   }
 

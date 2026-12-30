@@ -9,8 +9,9 @@ struct JournalAddVisitView: View {
   @State private var saving = false
   @State private var error: String?
   @State private var input = ""
-  private let days = [0, 1, 2, 7]
-  private let labels = ["Today", "Yesterday", "2 days ago", "Last week"]
+  private static let choices: [(days: Int, label: String)] = [
+    (0, "Today"), (1, "Yesterday"), (2, "2 days ago"), (7, "Last week"),
+  ]
   private func displayDate(_ date: Date, in calendar: Calendar) -> String {
     if calendar.isDateInToday(date) { return "Today" }
     if calendar.isDateInYesterday(date) { return "Yesterday" }
@@ -41,9 +42,9 @@ struct JournalAddVisitView: View {
           }
           section("When did you visit?") {
             PalateWrapLayout {
-              ForEach(days.indices, id: \.self) { index in
-                chip(labels[index], selected: daysAgo == days[index]) {
-                  daysAgo = days[index]
+              ForEach(Self.choices, id: \.days) { option in
+                chip(option.label, selected: daysAgo == option.days) {
+                  daysAgo = option.days
                   input = ""
                 }
               }

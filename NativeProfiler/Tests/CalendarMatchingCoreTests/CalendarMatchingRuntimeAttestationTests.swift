@@ -5,6 +5,9 @@ import Testing
 
 @Suite("Calendar matching runtime attestation")
 struct CalendarMatchingRuntimeAttestationTests {
+  private typealias Attestation = CalendarMatchingRuntimeAttestation
+  private typealias Configuration = CalendarMatchingRuntimeConfiguration
+
   private struct Payload: Decodable {
     let schemaVersion: Int
     let runId: String
@@ -12,124 +15,52 @@ struct CalendarMatchingRuntimeAttestationTests {
     let resolvedGapDays: Double
   }
 
-  @Test("A complete validation environment atomically writes the resolved configuration")
+  private let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+  private func write(_ environment: [String: String]) -> Bool {
+    Attestation.writeIfRequested(
+      configuration: .resolve(environment: environment), environment: environment)
+  }
+
+  @Test("An atomic replacement records the resolved configuration")
   func writesResolvedConfiguration() throws {
-    let temporary = try TemporaryAttestationFile()
-    defer { temporary.remove() }
-    try Data("stale".utf8).write(to: temporary.fileURL)
-    let environment = [
-      CalendarMatchingRuntimeConfiguration.queryStrategyEnvironmentKey: "sparse",
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "14.5",
-      CalendarMatchingRuntimeAttestation.validationRunIDEnvironmentKey: "calendar-run-123",
-      CalendarMatchingRuntimeAttestation.validationAttestationPathEnvironmentKey:
-        temporary.fileURL.path,
-    ]
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: environment)
-
-    #expect(
-      CalendarMatchingRuntimeAttestation.writeIfRequested(
-        configuration: configuration,
-        environment: environment
-      )
-    )
-
-    let payload = try JSONDecoder().decode(Payload.self, from: Data(contentsOf: temporary.fileURL))
-    #expect(payload.schemaVersion == 1)
-    #expect(payload.runId == "calendar-run-123")
-    #expect(payload.resolvedStrategy == "sparse")
-    #expect(payload.resolvedGapDays == 14.5)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data("stale".utf8).write(to: file)
+    for (strategy, gap, expected, days) in [("sparse", "14.5", "sparse", 14.5), ("invalid", "999", "broad", 7)] {
+      let environment = [
+        Configuration.queryStrategyEnvironmentKey: strategy,
+        Configuration.queryGapDaysEnvironmentKey: gap,
+        Attestation.validationRunIDEnvironmentKey: "run-\(strategy)",
+        Attestation.validationAttestationPathEnvironmentKey: file.path,
+      ]
+      try #require(write(environment))
+      let payload = try JSONDecoder().decode(Payload.self, from: Data(contentsOf: file))
+      #expect(payload.schemaVersion == 1)
+      #expect(payload.runId == "run-\(strategy)")
+      #expect(payload.resolvedStrategy == expected)
+      #expect(payload.resolvedGapDays == days)
+    }
   }
 
-  @Test("Attestation records defaults after invalid tuning values are resolved")
-  func writesResolvedDefaults() throws {
-    let temporary = try TemporaryAttestationFile()
-    defer { temporary.remove() }
-    let environment = [
-      CalendarMatchingRuntimeConfiguration.queryStrategyEnvironmentKey: "invalid",
-      CalendarMatchingRuntimeConfiguration.queryGapDaysEnvironmentKey: "999",
-      CalendarMatchingRuntimeAttestation.validationRunIDEnvironmentKey: "default-run",
-      CalendarMatchingRuntimeAttestation.validationAttestationPathEnvironmentKey:
-        temporary.fileURL.path,
-    ]
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: environment)
-
-    #expect(
-      CalendarMatchingRuntimeAttestation.writeIfRequested(
-        configuration: configuration,
-        environment: environment
-      )
-    )
-
-    let payload = try JSONDecoder().decode(Payload.self, from: Data(contentsOf: temporary.fileURL))
-    #expect(payload.resolvedStrategy == "broad")
-    #expect(payload.resolvedGapDays == 7)
-  }
-
-  @Test("Both validation environment values are required")
-  func requiresRunIDAndPath() throws {
-    let temporary = try TemporaryAttestationFile()
-    defer { temporary.remove() }
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: [:])
-
-    #expect(
-      !CalendarMatchingRuntimeAttestation.writeIfRequested(
-        configuration: configuration,
-        environment: [
-          CalendarMatchingRuntimeAttestation.validationAttestationPathEnvironmentKey:
-            temporary.fileURL.path
-        ]
-      )
-    )
-    #expect(!FileManager.default.fileExists(atPath: temporary.fileURL.path))
-    #expect(
-      !CalendarMatchingRuntimeAttestation.writeIfRequested(
-        configuration: configuration,
-        environment: [
-          CalendarMatchingRuntimeAttestation.validationRunIDEnvironmentKey: "run-without-path"
-        ]
-      )
-    )
+  @Test("Both validation environment values must be nonempty")
+  func requiresRunIDAndPath() {
+    defer { try? FileManager.default.removeItem(at: file) }
+    let id = Attestation.validationRunIDEnvironmentKey
+    let path = Attestation.validationAttestationPathEnvironmentKey
+    #expect(!write([path: file.path]))
+    #expect(!write([id: "", path: file.path]))
+    #expect(!write([id: "run", path: ""]))
+    #expect(!write([id: "run"]))
+    #expect(!FileManager.default.fileExists(atPath: file.path))
   }
 
   @Test("An unwritable destination is ignored")
-  func ignoresWriteFailure() throws {
-    let temporary = try TemporaryAttestationFile()
-    defer { temporary.remove() }
-    let missingParentPath = temporary.directoryURL
-      .appendingPathComponent("missing", isDirectory: true)
-      .appendingPathComponent("attestation.json")
-      .path
-    let configuration = CalendarMatchingRuntimeConfiguration.resolve(environment: [:])
-
-    #expect(
-      !CalendarMatchingRuntimeAttestation.writeIfRequested(
-        configuration: configuration,
-        environment: [
-          CalendarMatchingRuntimeAttestation.validationRunIDEnvironmentKey: "failed-run",
-          CalendarMatchingRuntimeAttestation.validationAttestationPathEnvironmentKey:
-            missingParentPath,
-        ]
-      )
-    )
-    #expect(!FileManager.default.fileExists(atPath: missingParentPath))
-  }
-
-  private struct TemporaryAttestationFile {
-    let directoryURL: URL
-    let fileURL: URL
-
-    init() throws {
-      directoryURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent(UUID().uuidString, isDirectory: true)
-      fileURL = directoryURL.appendingPathComponent("calendar-attestation.json")
-      try FileManager.default.createDirectory(
-        at: directoryURL,
-        withIntermediateDirectories: false
-      )
-    }
-
-    func remove() {
-      try? FileManager.default.removeItem(at: directoryURL)
-    }
+  func ignoresWriteFailure() {
+    let path = file.appendingPathComponent("attestation.json").path
+    #expect(!write([
+      Attestation.validationRunIDEnvironmentKey: "failed-run",
+      Attestation.validationAttestationPathEnvironmentKey: path,
+    ]))
+    #expect(!FileManager.default.fileExists(atPath: path))
   }
 }

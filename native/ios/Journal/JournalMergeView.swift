@@ -32,7 +32,7 @@ struct JournalMergeView: View {
               VStack(alignment: .leading, spacing: 4) {
                 Text(v.name ?? v.suggestion ?? "Unknown Location").font(
                   .subheadline.weight(.medium))
-                Text(v.start.formatted(date: .complete, time: .omitted)).font(.caption)
+                Text(JournalTimeZone.date(v, long: true)).font(.caption)
                   .foregroundStyle(.secondary)
                 HStack {
                   Label("\(v.photoCount) photos", systemImage: "photo")
@@ -55,13 +55,9 @@ struct JournalMergeView: View {
         .task(id: store.revision) {
           defer { loading = false }
           do {
-            let (id, ms) = (visit.id, visit.start.timeIntervalSince1970 * 1000)
-            choices = try await store.database.read { db in
-              try db.rows(
-                "\(JournalRead.visitSQL) WHERE v.id<>? ORDER BY abs(v.startTime-?),v.id LIMIT 50",
-                [.text(id), .real(ms)]
-              ).map(JournalVisit.init)
-            }
+            let visit = visit
+            let matches = try await store.database.read { try JournalRead.mergeCandidates($0, for: visit) }
+            if !Task.isCancelled { choices = matches }
           } catch { self.error = error.localizedDescription }
         }
     }

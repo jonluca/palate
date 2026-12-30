@@ -66,6 +66,9 @@ enum JournalPagingTests {
     precondition(conflicting.options.recommended?.id == "A")
     precondition(conflicting.choice(in: conflicting.options, selectedID: nil)?.id == "B")
     precondition(conflicting.choice(in: conflicting.options, selectedID: "A")?.id == "A")
+    let matched = current.matching(food: false, restaurant: true)
+    precondition(matched.contains { $0.id == "v010" }, "Primary-only suggestion was filtered out")
+    precondition(!matched.contains { $0.id == "v004" }, "A visit without a match passed the filter")
     let primaryOnly = cards.first { $0.id == "v010" }!
     precondition(primaryOnly.choice(in: primaryOnly.options, selectedID: nil)?.id == "A")
 
@@ -83,6 +86,67 @@ enum JournalPagingTests {
     precondition(restoredQueue.exactCount == 0 && restoredQueue.keys.first?.id == "v007")
     precondition(restoredQueue.keys.dropFirst().allSatisfy(\.food))
     precondition(JournalNearby.nameKey("東京") != JournalNearby.nameKey("寿司"))
+    try db.script(
+      """
+      INSERT INTO michelin_restaurants(id,name,latitude,longitude) VALUES
+        ('literal','Kiku %_ Café',0,0),('plain','Kiku Bar',0,0);
+      """)
+    for term in ["%_", "CAFÉ", "cafe\u{301}", "KIKU %"] {
+      let rows = try JournalRead.search(db, term)
+      precondition(rows.map(\.id) == ["literal"], "Incorrect literal search for \(term)")
+    }
+    let rows = try JournalRead.search(db, "Kiku")
+    let page = JournalRead.GuideSearchPage(revision: 0, query: "Kiku", results: rows)
+    let narrowed = try JournalRead.search(db, "Kiku B", revision: 0, previous: page)
+    precondition(narrowed.map(\.id) == ["plain"])
+    try db.execute("DELETE FROM michelin_restaurants WHERE id='plain'")
+    let fresh = try JournalRead.search(db, "Kiku", revision: 1, previous: page)
+    precondition(fresh.map(\.id) == ["literal"], "Reused guide results across revisions")
+    try checkHome(db)
     print("Passed page retries, stale reads, refresh depth and Review filtering")
+  }
+
+  private static func checkHome(_ db: SQLiteConnection) throws {
+    try db.script(
+      """
+      SAVEPOINT home;
+      INSERT INTO restaurants(id,name,latitude,longitude) VALUES
+        ('h1','Test Zulu',40,-74),('h2','Test Alpha',40,-74),('h3','Test Bravo',40,-74);
+      INSERT INTO michelin_restaurants(id,name,latitude,longitude,award) VALUES
+        ('h1','Test Zulu',40,-74,'1 Star'),('h2','Test Alpha',40,-74,'2 Stars'),('h3','Test Bravo',40,-74,'3 Stars');
+      INSERT INTO visits(id,restaurantId,status,startTime,endTime,centerLat,centerLon,awardAtVisit,updatedAt) VALUES
+        ('home1','h1','confirmed',1000,1000,40,-74,'2 Stars',4000),
+        ('home2','h2','confirmed',2000,2000,40,-74,'1 Star',3000),
+        ('home3','h3','confirmed',3000,3000,40,-74,'3 Stars',2000),
+        ('home4','h2','confirmed',1000,1000,40,-74,'1 Star',1000);
+      """)
+    func expect(_ ids: [String], sort: String = "Recent", stars: String = "All") throws {
+      for (index, id) in ids.enumerated() {
+        let page = try JournalRead.home(db, query: "TEST ", sort: sort, stars: stars, offset: index, limit: 1)
+        precondition(page.map(\.id) == [id] && page.first?.matchCount == ids.count, "\(sort) \(stars)")
+        let expected = page[0].lastVisit!
+          .formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: TimeZone(identifier: "America/New_York")!))
+        precondition(page.first?.lastVisitLabel == expected)
+      }
+    }
+    try expect(["h3","h2","h1"])
+    try expect(["h2","h3","h1"], sort: "A–Z")
+    try expect(["h2","h3","h1"], sort: "Most Visits")
+    try expect(["h1","h2","h3"], sort: "Recently Confirmed")
+    for (index, stars) in ["1 star","2 stars","3 stars"].enumerated() {
+      try expect(["h\(index+1)"], stars: stars)
+    }
+    try expect(["h1"], stars: "Lost Stars")
+    try expect(["h2"], stars: "Gained Stars")
+    let search = JournalPlaceSearch("Café Kiku")
+    precondition(search.score("Cafe Kiku") > search.score("Café Kiku A"))
+    precondition(JournalPlaceSearch("寿司").score("寿司") == 1)
+    let guide = JournalPlace(try db.first("SELECT 'michelin-1' id,'Kiku' name,0 latitude,179.9999 longitude")!)
+    let near = JournalPlace(try db.first("SELECT 'near' id,'Kiku' name,0 latitude,-179.9999 longitude")!)
+    let far = JournalPlace(try db.first("SELECT 'far' id,'Kiku' name,0 latitude,0 longitude")!)
+    let preferred = JournalNearby.preferGuide([guide], for: [near, far, near])
+    precondition(preferred.map(\.id) == ["michelin-1", "far"])
+    try db.script("ROLLBACK TO home; RELEASE home;")
+    print("Passed Home sorts, star filters, venue dates, search scores and same-name branches")
   }
 }

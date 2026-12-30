@@ -173,6 +173,6 @@ enum ExhaustiveCalendarMatcher {
     if first.preparedEvent.event.endDateMs != second.preparedEvent.event.endDateMs {
       return first.preparedEvent.event.endDateMs < second.preparedEvent.event.endDateMs
     }
-    return first.preparedEvent.originalIndex < second.preparedEvent.originalIndex
+    return first.preparedEvent.event.id < second.preparedEvent.event.id
   }
 }

@@ -3,6 +3,7 @@ import Foundation
 
 struct CalendarProfilerDataset: Sendable {
   static let seed: UInt64 = 0xCA1E_4D4A_7C11_2026
+  static let visitSpacingMilliseconds = 45 * 60_000
   static let bufferMilliseconds = 30 * 60 * 1_000.0
 
   let visits: [CalendarMatchingVisit]
@@ -34,7 +35,7 @@ struct CalendarProfilerDataset: Sendable {
       )
     }
     let bulkBaseTime = baseTime + 12 * 24 * 60 * 60 * 1_000
-    let visitSpacing = 45 * 60 * 1_000.0
+    let visitSpacing = Double(visitSpacingMilliseconds)
     let visitDuration = 90 * 60 * 1_000.0
     let bulkVisits = (0..<bulkVisitCount).map { index in
       let start = bulkBaseTime + Double(index) * visitSpacing
@@ -72,7 +73,7 @@ struct CalendarProfilerDataset: Sendable {
     }
 
     let timelineStart = bulkBaseTime - 6 * 60 * 60 * 1_000
-    let timelineSpan = max(1, bulkVisitCount) * Int(visitSpacing) + 12 * 60 * 60 * 1_000
+    let timelineSpan = max(1, bulkVisitCount) * visitSpacingMilliseconds + 12 * 60 * 60 * 1_000
     for index in exactEventCount..<remainingEventCount {
       let startOffset = random.integer(upperBound: timelineSpan)
       let durationMinutes = 20 + random.integer(upperBound: 461)
@@ -94,9 +95,7 @@ struct CalendarProfilerDataset: Sendable {
 
     let visits = selectedCoverage.map(\.visit) + bulkVisits
     let events = selectedCoverage.flatMap(\.events) + bulkEvents
-    let restaurantIds = Set(
-      visits.flatMap { visit in visit.suggestedRestaurants.map(\.id) }
-    )
+    let restaurantIds = Set(visits.lazy.flatMap(\.suggestedRestaurants).map(\.id))
     return CalendarProfilerDataset(
       visits: visits,
       events: events,

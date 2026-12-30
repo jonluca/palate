@@ -1,37 +1,21 @@
 public struct PhotoAssetThumbnailAssetFetchSchedulerMetrics: Equatable, Sendable {
-  public static let zero = PhotoAssetThumbnailAssetFetchSchedulerMetrics(
-    supersededPreheatBatchCount: 0,
-    supersededPreheatIdentifierCount: 0,
-    visiblePromotionIdentifierCount: 0,
-    removedQueuedVisibleIdentifierCount: 0,
-    invalidatedInFlightBatchCount: 0,
-    invalidatedInFlightIdentifierCount: 0,
-    maximumQueuedPreheatIdentifierCount: 0,
-    maximumQueuedVisibleIdentifierCount: 0,
-    preheatBatchCount: 0,
-    preheatBatchIdentifierCount: 0,
-    visibleBatchCount: 0,
-    visibleBatchIdentifierCount: 0,
-    activeBatchPriority: nil,
-    queuedPreheatIdentifierCount: 0,
-    queuedVisibleIdentifierCount: 0
-  )
+  public static let zero = Self()
 
-  public let supersededPreheatBatchCount: Int
-  public let supersededPreheatIdentifierCount: Int
-  public let visiblePromotionIdentifierCount: Int
-  public let removedQueuedVisibleIdentifierCount: Int
-  public let invalidatedInFlightBatchCount: Int
-  public let invalidatedInFlightIdentifierCount: Int
-  public let maximumQueuedPreheatIdentifierCount: Int
-  public let maximumQueuedVisibleIdentifierCount: Int
-  public let preheatBatchCount: Int
-  public let preheatBatchIdentifierCount: Int
-  public let visibleBatchCount: Int
-  public let visibleBatchIdentifierCount: Int
-  public let activeBatchPriority: PhotoAssetThumbnailAssetFetchPriority?
-  public let queuedPreheatIdentifierCount: Int
-  public let queuedVisibleIdentifierCount: Int
+  public internal(set) var supersededPreheatBatchCount = 0
+  public internal(set) var supersededPreheatIdentifierCount = 0
+  public internal(set) var visiblePromotionIdentifierCount = 0
+  public internal(set) var removedQueuedVisibleIdentifierCount = 0
+  public internal(set) var invalidatedInFlightBatchCount = 0
+  public internal(set) var invalidatedInFlightIdentifierCount = 0
+  public internal(set) var maximumQueuedPreheatIdentifierCount = 0
+  public internal(set) var maximumQueuedVisibleIdentifierCount = 0
+  public internal(set) var preheatBatchCount = 0
+  public internal(set) var preheatBatchIdentifierCount = 0
+  public internal(set) var visibleBatchCount = 0
+  public internal(set) var visibleBatchIdentifierCount = 0
+  public internal(set) var activeBatchPriority: PhotoAssetThumbnailAssetFetchPriority?
+  public internal(set) var queuedPreheatIdentifierCount = 0
+  public internal(set) var queuedVisibleIdentifierCount = 0
 
   /// True only after the serialized physical fetch worker and both demand queues are empty.
   public var isQuiescent: Bool {

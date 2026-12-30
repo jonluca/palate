@@ -1,5 +1,3 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerCurrentOrchestrator {
   func run(
     dataset: CalendarBatchMutationProfilerDataset,
@@ -9,25 +7,24 @@ struct CalendarBatchMutationProfilerCurrentOrchestrator {
     outcomes.reserveCapacity(dataset.createRequests.count + dataset.deleteRequests.count)
     var counts = CalendarBatchMutationProfilerExecutionCounts()
 
+    // The historical Expo path crossed the bridge twice per item, including permission checks.
+    let beforeCreate = store.committedMutationCount
     for request in dataset.createRequests {
       counts.create.mutationItems += 1
-      // Existing JavaScript first checks permission, then calls expo-calendar. Both cross the
-      // JS/native boundary and both perform an authorization check.
       counts.create.jsToNativeCalls += 2
       counts.create.authorizationChecks += 2
-      let commitsBefore = store.committedMutationCount
-      outcomes.append(store.create(request))
-      counts.create.eventKitCommits += store.committedMutationCount - commitsBefore
+      outcomes.append(store.create(request, commit: true))
     }
+    counts.create.eventKitCommits = store.committedMutationCount - beforeCreate
 
+    let beforeDelete = store.committedMutationCount
     for request in dataset.deleteRequests {
       counts.delete.mutationItems += 1
       counts.delete.jsToNativeCalls += 2
       counts.delete.authorizationChecks += 2
-      let commitsBefore = store.committedMutationCount
-      outcomes.append(store.delete(request))
-      counts.delete.eventKitCommits += store.committedMutationCount - commitsBefore
+      outcomes.append(store.delete(request, commit: true))
     }
+    counts.delete.eventKitCommits = store.committedMutationCount - beforeDelete
 
     return CalendarBatchMutationProfilerOrchestrationResult(
       orderedOutcomes: outcomes,

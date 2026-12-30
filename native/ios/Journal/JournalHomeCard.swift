@@ -27,9 +27,9 @@ struct JournalHomeCard: View {
             if !place.location.isEmpty {
               Text(place.location).font(.footnote).lineLimit(1).foregroundStyle(PalateStyle.muted)
             }
-          } else if let last = place.lastVisit {
+          } else if let last = place.lastVisitLabel {
             let previous = place.visitedAwardBadge.map { " · Visited at " + $0 } ?? ""
-            Text("Last visit: \(last.formatted(date: .abbreviated, time: .omitted))\(previous)")
+            Text("Last visit: \(last)\(previous)")
               .font(.footnote).foregroundStyle(PalateStyle.muted)
           }
         }.frame(maxWidth: .infinity, alignment: .leading)

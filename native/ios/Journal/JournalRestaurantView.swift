@@ -86,7 +86,7 @@ struct JournalRestaurantView: View {
           VStack(alignment: .leading, spacing: 4) {
             Text(visit.start.formatted(date)).font(.subheadline.weight(.medium)).foregroundStyle(
               .white)
-            Text("at \(JournalVisitRow.time(visit.start, in: visit.timeZone))")
+            if !visit.allDay { Text("at \(JournalVisitRow.time(visit.start, in: visit.timeZone))") }
           }
           Spacer()
           Label("\(visit.photoCount.formatted()) photos", systemImage: "photo")
@@ -113,14 +113,14 @@ struct JournalRestaurantView: View {
         let p = append ? nil : try JournalRead.place(db, id: id)
         let g = append ? JournalGuideDetails() : try JournalGuideDetails.load(db, id: id)
         let page = try JournalRead.visits(
-          db, filter: "Confirmed", after: after, restaurantID: id, limit: limit)
+          db, after: after, restaurantID: id, limit: limit)
         let number =
           append
           ? 0
-          : try db.rows(
+          : try db.first(
             "SELECT count(*) AS n FROM visits WHERE restaurantId=? AND status='confirmed'",
             [.text(id)]
-          ).first?.int("n") ?? 0
+          )?.int("n") ?? 0
         return (p, g, page, number, try JournalReviewManifest.previewVideos(db, visits: page))
       }
       try Task.checkCancellation()

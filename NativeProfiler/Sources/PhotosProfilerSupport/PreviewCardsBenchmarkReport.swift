@@ -1,4 +1,5 @@
 import Foundation
+import ProfilerCore
 
 public struct PreviewCardsBenchmarkReport: Encodable, Sendable {
   public struct CardLayout: Encodable, Equatable, Sendable {
@@ -78,37 +79,20 @@ public struct PreviewCardsBenchmarkReport: Encodable, Sendable {
     public let sampledPeakDeltaBytes: Int64
     public let sampleCount: Int
 
-    init(_ snapshot: PreviewCardsResidentMemorySampler.Snapshot) {
+    init(_ snapshot: ResidentMemorySampler.Snapshot) {
       source = "mach_task_basic_info.resident_size"
       units = "bytes"
       sameProcessAllocatorAndPhotoKitCachesMayCarryAcrossRuns = true
       baselineRssBytes = snapshot.baselineBytes
-      allStripRenderableRssBytes = snapshot.allStripRenderableBytes
-      allFinalRssBytes = snapshot.allFinalBytes
-      afterTeardownRssBytes = snapshot.afterTeardownBytes
+      allStripRenderableRssBytes = snapshot.readings[.allStripRenderable]
+      allFinalRssBytes = snapshot.readings[.allFinal]
+      afterTeardownRssBytes = snapshot.readings[.afterTeardown]
       sampledPeakRssBytes = snapshot.sampledPeakBytes
-      allStripRenderableDeltaBytes = Self.delta(
-        snapshot.allStripRenderableBytes,
-        from: snapshot.baselineBytes
-      )
-      allFinalDeltaBytes = Self.delta(snapshot.allFinalBytes, from: snapshot.baselineBytes)
-      afterTeardownDeltaBytes = Self.delta(
-        snapshot.afterTeardownBytes,
-        from: snapshot.baselineBytes
-      )
-      sampledPeakDeltaBytes = Self.delta(snapshot.sampledPeakBytes, from: snapshot.baselineBytes)
+      allStripRenderableDeltaBytes = snapshot.readings[.allStripRenderable].map(snapshot.delta)
+      allFinalDeltaBytes = snapshot.readings[.allFinal].map(snapshot.delta)
+      afterTeardownDeltaBytes = snapshot.readings[.afterTeardown].map(snapshot.delta)
+      sampledPeakDeltaBytes = snapshot.delta(snapshot.sampledPeakBytes)
       sampleCount = snapshot.sampleCount
-    }
-
-    private static func delta(_ value: UInt64?, from baseline: UInt64) -> Int64? {
-      value.map { delta($0, from: baseline) }
-    }
-
-    private static func delta(_ value: UInt64, from baseline: UInt64) -> Int64 {
-      if value >= baseline {
-        return Int64(min(value - baseline, UInt64(Int64.max)))
-      }
-      return -Int64(min(baseline - value, UInt64(Int64.max)))
     }
   }
 
@@ -182,21 +166,13 @@ public struct PreviewCardsBenchmarkReport: Encodable, Sendable {
     let candidate = aggregate(
       measurements.filter { $0.strategy == .photoAssetThumbnailStore }
     )
+    let speedup = SampleStatistics.speedups(from: baseline, to: candidate)
     return Comparison(
       baseline: baseline,
       candidate: candidate,
-      candidateAllStripRenderableSpeedup: speedup(
-        baseline.medianAllStripRenderableMilliseconds,
-        candidate.medianAllStripRenderableMilliseconds
-      ),
-      candidateAllFinalSpeedup: speedup(
-        baseline.medianAllFinalMilliseconds,
-        candidate.medianAllFinalMilliseconds
-      ),
-      candidateFinalP95Speedup: speedup(
-        baseline.medianFinalP95Milliseconds,
-        candidate.medianFinalP95Milliseconds
-      ),
+      candidateAllStripRenderableSpeedup: speedup(\.medianAllStripRenderableMilliseconds),
+      candidateAllFinalSpeedup: speedup(\.medianAllFinalMilliseconds),
+      candidateFinalP95Speedup: speedup(\.medianFinalP95Milliseconds),
       candidateToBaselineDecodedPixelRatio: ratio(
         candidate.totalDecodedPixels,
         baseline.totalDecodedPixels
@@ -214,50 +190,20 @@ public struct PreviewCardsBenchmarkReport: Encodable, Sendable {
       totalDecodedPixels: measurements.reduce(into: Int64(0)) { total, measurement in
         total += measurement.load.finalDimensions?.totalDecodedPixels ?? 0
       },
-      medianAllStripRenderableMilliseconds: medianWhenComplete(
-        measurements.map(\.load.allStripRenderableMilliseconds),
-        expectedCount: measurements.count
+      medianAllStripRenderableMilliseconds: SampleStatistics.medianWhenComplete(
+        measurements.map(\.load.allStripRenderableMilliseconds)
       ),
-      medianAllFinalMilliseconds: medianWhenComplete(
-        measurements.map(\.load.allFinalMilliseconds),
-        expectedCount: measurements.count
+      medianAllFinalMilliseconds: SampleStatistics.medianWhenComplete(
+        measurements.map(\.load.allFinalMilliseconds)
       ),
-      medianFinalP95Milliseconds: medianWhenComplete(
-        measurements.map { $0.load.finalLatency?.p95Milliseconds },
-        expectedCount: measurements.count
+      medianFinalP95Milliseconds: SampleStatistics.medianWhenComplete(
+        measurements.map { $0.load.finalLatency?.p95Milliseconds }
       ),
-      medianSampledPeakRssDeltaBytes: median(
+      medianSampledPeakRssDeltaBytes: SampleStatistics.median(
         measurements.map { Double($0.memory.sampledPeakDeltaBytes) }
       ),
       maximumSampledPeakRssDeltaBytes: measurements.map(\.memory.sampledPeakDeltaBytes).max()
     )
-  }
-
-  private static func medianWhenComplete(_ values: [Double?], expectedCount: Int) -> Double? {
-    let complete = values.compactMap { $0 }
-    guard complete.count == expectedCount else {
-      return nil
-    }
-    return median(complete)
-  }
-
-  private static func median(_ values: [Double]) -> Double? {
-    guard !values.isEmpty else {
-      return nil
-    }
-    let sorted = values.sorted()
-    if sorted.count.isMultiple(of: 2) {
-      let upper = sorted.count / 2
-      return (sorted[upper - 1] + sorted[upper]) / 2
-    }
-    return sorted[sorted.count / 2]
-  }
-
-  private static func speedup(_ baseline: Double?, _ candidate: Double?) -> Double? {
-    guard let baseline, let candidate, candidate > 0 else {
-      return nil
-    }
-    return baseline / candidate
   }
 
   private static func ratio(_ numerator: Int64, _ denominator: Int64) -> Double? {

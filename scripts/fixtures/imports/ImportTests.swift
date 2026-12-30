@@ -5,8 +5,140 @@ struct ImportTests {
   static func main() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let database = PalateDatabase(documentsURL: dir, resourcesURL: dir)
+    try checkPages()
     try await providerReview(database)
+    try await checkGrouping(database)
+    try await checkGuideReader(database)
     try await calendarImport(database)
+    try await checkExports(database)
+    try await checkExportReceipts(database)
+    try await GuideTests.run(database, directory: dir)
+  }
+
+  private static func checkExportReceipts(_ database: PalateDatabase) async throws {
+    try await database.write { db in
+      try db.script(
+        """
+        INSERT INTO visits(id,startTime,endTime,centerLat,centerLon,calendarEventId,exportedToCalendarId)
+          VALUES ('early',1000,2000,0,0,NULL,NULL),('later',2501,3000,0,0,'export','calendar');
+        INSERT INTO app_metadata VALUES
+          ('calendar_export_intent:duplicate',json_object('eventID','export')),
+          ('calendar_export_intent:removed',json_object('eventID','other'));
+        """)
+      try JournalWrite.merge(db, target: "early", source: "later")
+      let requests = try PalateCalendar.exportedEvents(db)
+      precondition(requests.map(\.eventID).sorted() == ["export", "other"])
+      precondition(requests.allSatisfy { $0.instanceStartMs == nil && !$0.futureEvents })
+    }
+    print("Passed exported event lookup after a merge, excluding imported events")
+  }
+
+  private static func checkGrouping(_ database: PalateDatabase) async throws {
+    try await database.write { db in
+      try db.script(
+        """
+        INSERT INTO michelin_restaurants(id,name,latitude,longitude,datasetVersion)
+        SELECT 'date-line','Dinner',0,-179.9999,value FROM app_metadata WHERE key='michelin_dataset_version';
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO photos(id,uri,creationTime,latitude,longitude)
+        SELECT 'batch-'||i,'file',1000.5+i,0,CASE WHEN i%2=0 THEN 179.9999 ELSE -179.9999 END FROM n;
+        INSERT INTO photos(id,uri,creationTime,latitude,longitude) VALUES ('excluded','file',1,0,179.9999);
+        INSERT INTO manually_unlinked_photos VALUES('excluded');
+        """)
+    }
+    let count = try await PhotoVisitGrouper.run(database: database)
+    let again = try await PhotoVisitGrouper.run(database: database)
+    precondition(count == 1 && again == 0)
+    for refresh in [false, true] {
+      if refresh { _ = try await database.recomputeSuggestions() }
+      let group = try await database.read { db in
+        try db.first("SELECT * FROM visits WHERE suggestedRestaurantId='date-line'")
+      }
+      precondition(group?.int("photoCount") == 1002 && group?.double("startTime") == 1000.5)
+      precondition(abs(group!.double("centerLon")!) > 179.999)
+    }
+    print("Passed multi-page photo grouping, manual exclusions and date-line suggestions")
+  }
+
+  private static func checkGuideReader(_ database: PalateDatabase) async throws {
+    let reader = ReservationGuideReader()
+    let url = await database.databaseURL!
+    let name = "寿司試験店"
+    func lookup() async throws -> String? {
+      try await reader.read(["=" + name], from: database, url: url) { _, matches in
+        matches["=" + name]?.id
+      }
+    }
+    try await database.write { db in
+      try db.execute("UPDATE michelin_restaurants SET name=? WHERE id='date-line'", [.text(name)])
+    }
+    for _ in 0..<2 {
+      let found = try await lookup()
+      precondition(found == "date-line")
+    }
+    try await database.write { db in
+      try db.execute(
+        """
+        INSERT INTO michelin_restaurants(id,name,latitude,longitude,datasetVersion)
+        SELECT 'namesake',name,10,20,datasetVersion FROM michelin_restaurants WHERE id='date-line'
+        """)
+    }
+    let ambiguous = try await lookup()
+    precondition(ambiguous == nil)
+    try await database.write { try $0.execute("DELETE FROM michelin_restaurants WHERE id='namesake'") }
+    let restored = try await lookup()
+    precondition(restored == "date-line")
+    print("Passed cold and warm reservation lookup, ambiguous names and guide changes")
+  }
+
+  private static func checkExports(_ database: PalateDatabase) async throws {
+    try await database.write { db in
+      try db.script(
+        """
+        UPDATE restaurants SET name='A, "Café"' WHERE id='east';
+        UPDATE visits SET updatedAt=1700000000123,photoCount=99 WHERE calendarEventId='default';
+        INSERT INTO visits(id,status,startTime,endTime,centerLat,centerLon) VALUES ('skip','pending',0,1,0,0);
+        INSERT INTO photos(id,uri,creationTime,visitId,foodDetected,foodLabels)
+        SELECT 'photo','file',1,id,1,'[{"label":"meal","confidence":0.95}]' FROM visits WHERE calendarEventId='default';
+        """)
+    }
+    let csv = try await database.export(format: .csv)
+    let text = try String(contentsOf: csv, encoding: .utf8)
+    precondition(text.contains(#""A, ""Café""""#) && !text.contains("skip"))
+    for photos in [true, false] {
+      let url = try await database.export(format: .json, includePhotos: photos)
+      let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+      let stats = json["stats"] as! [String: Int]
+      let visits = json["visits"] as! [[String: Any]]
+      precondition(stats["totalVisits"] == visits.count && stats["totalPhotos"] == 1)
+      precondition(visits.allSatisfy { $0["status"] as? String == "confirmed" })
+      let visit = visits.first { $0["photoCount"] as? Int == 1 }!
+      precondition(visit["updatedAt"] as? String == "2023-11-14T22:13:20.123Z")
+      let items = visit["photos"] as! [[String: Any]]
+      precondition(items.count == (photos ? 1 : 0))
+      if photos { precondition(items[0]["foodDetected"] as? Bool == true) }
+    }
+    print("Passed CSV quoting, confirmed exports, exact photo counts and optional JSON records")
+  }
+
+  private static func checkPages() throws {
+    let card = """
+      <div class="AccountReservationCard">
+        <h2 class="ReservationSummary__title">Café &amp; Bistro</h2>
+        <span class="ReservationSummary__time-slot">Sun, Nov 3, 2024 1:30 AM</span>
+        <div>2 guests</div>
+      </div>
+      """
+    let html = Data("<div class='AccountReservations__past'>\(card)\(card)</div>".utf8)
+    let page = try ResyReservations.page(html: html, skipping: 1)
+    precondition(page.count == 2 && page.bookings.count == 1 && !page.loading)
+    let row = page.bookings[0]
+    precondition(row.partySize == 2 && row.restaurantName == "Café & Bistro")
+    let zone = TimeZone(identifier: "America/New_York")!
+    let repeated = ReservationFields.instant(row.localStart!, in: zone)
+    precondition(repeated == Date(timeIntervalSince1970: 1_730_611_800))
+    precondition(ReservationFields.instant("2024-03-10T02:30:00", in: zone) == nil)
+    print("Passed provider page parsing, pagination and local daylight-saving transitions")
   }
 
   private static func providerReview(_ database: PalateDatabase) async throws {
@@ -33,6 +165,14 @@ struct ImportTests {
       try db.rows("SELECT key FROM app_metadata WHERE key GLOB 'reservation_review:resy:*'")
     }
     precondition(pending.isEmpty, "Completed bookings must leave saved review")
+    let stale = try await ReservationImport.apply(
+      [located], provider: .resy, dismiss: true, database: database)
+    let action = try await database.read { db in
+      try db.first(
+        "SELECT action FROM reservation_import_review_exclusions WHERE fingerprint=?",
+        [.text(located.fingerprint)])?.string("action")
+    }
+    precondition(stale == [located.id] && action == "approved")
     print("Passed partial reservation approval, saved review and dismissal")
   }
 
@@ -79,8 +219,13 @@ struct ImportTests {
     print("Passed bulk calendar import with same-name restaurant choices")
 
     let event = candidate("manual", days: 0)
+    let duplicates = try PalateCalendar.deduplicate([
+      event.event, candidate("better", days: 0, location: "east").event, batch[0].event,
+    ])
+    precondition(duplicates.map { $0.0.id } == ["better", "selected"])
+    let revision = store.revision
     let duplicate = try await calendar.accept([event], selections: [:], store: store)
-    precondition(duplicate == 0, "A confirmed manual visit must not be imported twice")
+    precondition(duplicate == 0 && store.revision == revision, "A confirmed manual visit must not be imported twice")
     try await database.write { db in
       try db.execute(
         """
@@ -119,7 +264,7 @@ struct ImportTests {
       restaurants: [.init(id: "michelin-901234567", name: "Past", location: "", address: "", award: "", cuisine: "")])
     let count = try await calendar.accept([past], selections: [:], store: store)
     let recorded = try await database.read { db in
-      try db.rows("SELECT awardAtVisit FROM visits WHERE calendarEventId='historical'").first
+      try db.first("SELECT awardAtVisit FROM visits WHERE calendarEventId='historical'")
     }
     precondition(count == 1 && recorded?.string("awardAtVisit") == "1 Star, Green Star")
     print("Passed calendar visit with a historical Michelin award")

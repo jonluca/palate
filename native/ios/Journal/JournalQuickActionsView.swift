@@ -14,16 +14,13 @@ struct JournalQuickActionsView: View {
   @Environment(JournalToastCenter.self) private var toasts
   @State private var error: String?
 
-  private enum BulkAction: String, Identifiable {
+  private enum BulkAction: String {
     case approve = "Auto-Approve Calendar Matches"
     case threshold = "Ignore Visits"
-    case
-      nonfood = "Skip Non-Food Visits"
+    case nonfood = "Skip Non-Food Visits"
     case unmatched = "Skip Unmatched Visits"
-    case
-      labels = "Skip Visits by Food Label"
+    case labels = "Skip Visits by Food Label"
     case all = "Skip All Pending Visits"
-    var id: Self { self }
     var button: String {
       self == .approve ? "Approve All" : self == .all ? "Skip All" : "Skip Visits"
     }
@@ -113,7 +110,7 @@ struct JournalQuickActionsView: View {
             "Skip Non-Michelin Visits", "Ignore visits without a Michelin restaurant match", "star",
             .pink)
           actionRow(
-            .unmatched, records: entries.filter { !$0.primary && $0.suggestionCount == 0 },
+            .unmatched, records: entries.filter { !$0.matched },
             caption: "No Michelin restaurant nearby")
         }
         if !labels.isEmpty {
@@ -123,7 +120,7 @@ struct JournalQuickActionsView: View {
               "tag.fill", .mint)
             VStack(alignment: .leading, spacing: 8) {
               Text("Select food labels to skip:").font(.caption).foregroundStyle(PalateStyle.muted)
-              ReviewLabelLayout {
+              PalateWrapLayout(spacing: 6, fillWidth: false) {
                 ForEach(orderedLabels, id: \.self) { label in
                   let active = selected.contains(label)
                   Button {
@@ -177,6 +174,7 @@ struct JournalQuickActionsView: View {
         entries = rows
         labels = counts
         orderedLabels = labelOrder
+        selected.removeAll { counts[$0] == nil }
         loading = false
       } catch {
         if !Task.isCancelled {
@@ -236,7 +234,7 @@ struct JournalQuickActionsView: View {
   ) -> some View {
     HStack {
       VStack(alignment: .leading, spacing: 3) {
-        Text(count(records.count)).font(.subheadline.weight(.medium))
+        Text(JournalStats.visitCount(records.count)).font(.subheadline.weight(.medium))
         Text(caption).font(.caption2).foregroundStyle(PalateStyle.muted)
       }
       Spacer()
@@ -252,9 +250,8 @@ struct JournalQuickActionsView: View {
     }.padding(12).background(.black.opacity(0.45), in: .rect(cornerRadius: 12))
   }
 
-  private func count(_ n: Int) -> String { "\(n.formatted()) \(n == 1 ? "visit" : "visits")" }
   private func explanation(_ choice: BulkAction) -> String {
-    let n = count(targets.count)
+    let n = JournalStats.visitCount(targets.count)
     let text: String
     switch choice {
     case .approve:
@@ -267,7 +264,7 @@ struct JournalQuickActionsView: View {
         "This will skip \(n) containing photos labeled: \(selected.joined(separator: ", "))."
     case .all:
       text =
-        "This will skip ALL \(targets.count.formatted()) pending \(targets.count == 1 ? "visit" : "visits")."
+        "This will skip all \(n) in your pending queue."
     }
     return text + " This action cannot be undone."
   }
@@ -282,10 +279,12 @@ struct JournalQuickActionsView: View {
           if choice == .approve {
             try JournalReviewManifest.approve(db, records: records)
           } else {
-            let json = String(decoding: try JSONEncoder().encode(records.map(\.id)), as: UTF8.self)
             try db.execute(
               "UPDATE visits SET status='rejected',updatedAt=? WHERE status='pending' AND id IN (SELECT value FROM json_each(?))",
-              [JournalWrite.now, .text(json)])
+              [JournalWrite.now, .json(records.map(\.id))])
+            guard db.changes == records.count else {
+              throw StorageError("The pending visits changed. Review them again.")
+            }
           }
         }
         if choice == .labels { selected.removeAll() }
@@ -308,38 +307,5 @@ struct JournalQuickActionsView: View {
             : "Failed to skip visits. Please try again.", failed: true)
       }
     }
-  }
-
-}
-
-private struct ReviewLabelLayout: Layout {
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    arrange(width: proposal.width ?? .infinity, subviews: subviews, origin: nil)
-  }
-  func placeSubviews(
-    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-  ) {
-    _ = arrange(width: bounds.width, subviews: subviews, origin: bounds.origin)
-  }
-  private func arrange(width: CGFloat, subviews: Subviews, origin: CGPoint?) -> CGSize {
-    var x: CGFloat = 0
-    var y: CGFloat = 0
-    var height: CGFloat = 0
-    var used: CGFloat = 0
-    for subview in subviews {
-      let size = subview.sizeThatFits(.unspecified)
-      if x > 0 && x + size.width > width {
-        y += height + 6
-        x = 0
-        height = 0
-      }
-      if let origin {
-        subview.place(at: CGPoint(x: origin.x + x, y: origin.y + y), proposal: .init(size))
-      }
-      used = max(used, x + size.width)
-      x += size.width + 6
-      height = max(height, size.height)
-    }
-    return CGSize(width: used, height: y + height)
   }
 }

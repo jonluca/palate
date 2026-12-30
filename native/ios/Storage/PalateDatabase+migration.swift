@@ -4,17 +4,12 @@ extension PalateDatabase {
   static func migrate(_ db: SQLiteConnection) throws {
     try db.execute(
       "CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    let current = try db.rows("SELECT value FROM app_metadata WHERE key = 'palate_native_schema'")
-      .first?.string("value")
+    let current = try db.first("SELECT value FROM app_metadata WHERE key = 'palate_native_schema'")?.string("value")
     guard current != "3" else { return }
     if let current, current != "1" && current != "2" {
       throw StorageError(
         "This journal was saved by a different version of Palate. Update Palate to open it.")
     }
-    let pendingVisionIndex = """
-      CREATE INDEX IF NOT EXISTS idx_photos_pending_vision ON photos(creationTime,id,visitId)
-      WHERE foodDetected IS NULL AND foodDetectionFailureCount<3
-      """
     let importedReview = """
       CREATE TABLE IF NOT EXISTS legacy_review_selections (
         visitId TEXT PRIMARY KEY NOT NULL REFERENCES visits(id) ON DELETE CASCADE
@@ -27,7 +22,7 @@ extension PalateDatabase {
       "INSERT OR IGNORE INTO legacy_review_selections SELECT id FROM visits WHERE status='pending'"
     if current == "1" || current == "2" {
       try db.transaction {
-        if current == "1" { try db.execute(pendingVisionIndex) }
+        if current == "1" { try db.execute(PalateSchema.pendingVisionIndex) }
         try db.script(importedReview)
         try db.execute(retainPendingSelections)
         try setMetadata(db, key: "palate_native_schema", value: "3")
@@ -61,22 +56,22 @@ extension PalateDatabase {
         }
       }
       try db.script(PalateSchema.spatial)
-      if try !db.rows(PalateSchema.spatialMismatch).isEmpty {
+      if try db.hasRow(PalateSchema.spatialMismatch) {
         try db.script(PalateSchema.repairSpatial)
       }
       try db.execute(
         "CREATE INDEX IF NOT EXISTS idx_michelin_dataset_name ON michelin_restaurants(datasetVersion, name COLLATE NOCASE)"
       )
-      if try db.rows(
+      if try !db.hasRow(
         "SELECT 1 FROM app_metadata WHERE key='atomic_visit_photo_counts_v1' AND value='1'"
-      ).isEmpty {
+      ) {
         try db.execute(
           "UPDATE visits SET photoCount = (SELECT COUNT(*) FROM photos WHERE photos.visitId = visits.id)"
         )
         try setMetadata(db, key: "atomic_visit_photo_counts_v1", value: "1")
       }
       try seedKeywords(db)
-      try db.execute(pendingVisionIndex)
+      try db.execute(PalateSchema.pendingVisionIndex)
       try setMetadata(db, key: "palate_native_schema", value: "3")
     }
   }

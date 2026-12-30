@@ -9,7 +9,6 @@ struct JournalPhotoStrip: View {
   var minimumThumbnailWidth: CGFloat? = nil
   /// Duration in seconds. A negative value identifies a video with unknown duration.
   var videos: [String: Double] = [:]
-  var visitID: String?
   var openPhoto: ((String) -> Void)? = nil
   var visible: ((CGSize) -> Void)? = nil
 
@@ -25,45 +24,36 @@ struct JournalPhotoStrip: View {
           height: height)
         HStack(spacing: spacing) {
           ForEach(ids.prefix(slots), id: \.self) { id in
+            let photo = tile(id, size: size).contentShape(.rect)
+            let label = videos[id] == nil ? "Open photo" : "Open video"
             if let openPhoto {
-              Button {
-                openPhoto(id)
-              } label: {
-                tile(id, size: size).contentShape(.rect)
-              }
-              .buttonStyle(.plain).accessibilityLabel(
-                videos[id] == nil ? "Open photo" : "Open video")
-            } else if let visitID {
-              NavigationLink {
-                JournalVisitView(id: visitID, initialAssetID: id)
-              } label: {
-                tile(id, size: size)
-                  .contentShape(.rect)
-              }.buttonStyle(.plain).accessibilityLabel(
-                videos[id] == nil ? "Open photo" : "Open video")
+              Button { openPhoto(id) } label: { photo }.accessibilityLabel(label)
             } else {
-              tile(id, size: size)
-                .accessibilityHidden(true)
+              photo.accessibilityHidden(true)
             }
           }
         }
-        .onAppear { visible?(stripSize) }
-        .onChange(of: stripSize) { _, next in visible?(next) }
+        .buttonStyle(.plain)
+        .onChange(of: stripSize, initial: true) { _, next in visible?(next) }
+        .onChange(of: ids) { visible?(stripSize) }
       }.frame(height: height).clipShape(.rect(cornerRadius: cornerRadius))
     }
+  }
+
+  static func videoLabel(_ duration: Double) -> some View {
+    HStack(spacing: 3) {
+      Image(systemName: "play.fill")
+      if let seconds = Int64(exactly: duration.rounded(.down)), seconds >= 0 {
+        Text(Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)))
+      }
+    }.font(.caption2.bold()).foregroundStyle(.white)
   }
 
   private func tile(_ id: String, size: CGSize) -> some View {
     PhotoThumbnail(assetID: id, requestSize: size).frame(width: size.width, height: size.height)
       .overlay(alignment: .bottomLeading) {
         if let duration = videos[id] {
-          HStack(spacing: 3) {
-            Image(systemName: "play.fill")
-            if duration >= 0 {
-              Text(
-                Duration.seconds(duration.rounded(.down)).formatted(.time(pattern: .minuteSecond)))
-            }
-          }.font(.caption2.bold()).foregroundStyle(.white)
+          Self.videoLabel(duration)
             .padding(.horizontal, 5).padding(.vertical, 2).background(
               .black.opacity(0.65), in: .rect(cornerRadius: 4)
             )

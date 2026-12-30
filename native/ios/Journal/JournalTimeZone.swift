@@ -13,10 +13,14 @@ enum JournalTimeZone {
   }()
 
   static func find(latitude: Double, longitude: Double) -> TimeZone? {
+    identifier(latitude: latitude, longitude: longitude).flatMap(TimeZone.init(identifier:))
+  }
+
+  static func identifier(latitude: Double, longitude: Double) -> String? {
     guard (-90...90).contains(latitude), (-180...180).contains(longitude), let index else {
       return nil
     }
-    if latitude == 90 { return TimeZone(secondsFromGMT: 0) }
+    if latitude == 90 { return "GMT" }
     var x = (180 + longitude) * 48 / 360.0.nextUp
     var y = (90 - latitude) * 24 / 180.0.nextUp
     var offset = Int(y) * 96 + Int(x) * 2
@@ -25,7 +29,7 @@ enum JournalTimeZone {
       let child = Int(index.nodes[offset]) * 56 + Int(index.nodes[offset + 1]) - 1995
       let zone = child + index.zones.count - 3136
       if zone >= 0 {
-        return zone < index.zones.count ? TimeZone(identifier: index.zones[zone]) : nil
+        return zone < index.zones.count ? index.zones[zone] : nil
       }
       parent += child + 1
       x = (x - x.rounded(.down)) * 2

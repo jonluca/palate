@@ -35,7 +35,8 @@ actor JournalGooglePlaces {
     -> [Place]
   {
     let location = "\(latitude),\(longitude)"
-    let nearby = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nearby = query.isEmpty
     var items = ["location": location, "radius": nearby ? "150" : "5000", "type": "restaurant"]
     if !nearby { items["query"] = query }
     return try await request(nearby ? "nearbysearch" : "textsearch", items: items, apiKey: apiKey)
@@ -60,9 +61,11 @@ actor JournalGooglePlaces {
     url.queryItems = items.sorted { $0.key < $1.key }.map {
       URLQueryItem(name: $0.key, value: $0.value)
     }
-    let key = url.string ?? ""
+    // A literal plus in a restaurant name must survive form-style query decoding.
+    guard let key = url.string else { throw URLError(.badURL) }
     if let hit = cache[key], Date().timeIntervalSince(hit.0) < 900 { return hit.1 }
     url.queryItems?.append(.init(name: "key", value: apiKey))
+    url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     guard let endpoint = url.url else { throw URLError(.badURL) }
     let (data, response) = try await session.data(
       for: URLRequest(url: endpoint, timeoutInterval: 10))
@@ -73,7 +76,10 @@ actor JournalGooglePlaces {
     guard payload.status == "OK" || payload.status == "ZERO_RESULTS" else {
       throw StorageError("Google Places returned \(payload.status).")
     }
-    let values = payload.results ?? payload.result.map { [$0] } ?? []
+    var seen = Set<String>()
+    let values = (payload.results ?? payload.result.map { [$0] } ?? []).filter {
+      !$0.placeID.isEmpty && seen.insert($0.placeID).inserted
+    }
     if cache.count >= 100, let oldest = cache.min(by: { $0.value.0 < $1.value.0 })?.key {
       cache.removeValue(forKey: oldest)
     }

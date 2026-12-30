@@ -22,7 +22,8 @@ struct JournalStats: Sendable {
   }
   var count = 0
   var restaurants = [String: Destination]()
-  var pinCount = 0
+  private(set) var pins = [Destination]()
+  var pinCount: Int { pins.count }
   private(set) var uniqueRestaurants = 0
   private(set) var returningVisits = 0
   private(set) var favorite: Destination?
@@ -36,7 +37,7 @@ struct JournalStats: Sendable {
   }
   private(set) var years = [Int: Year]()
   var cities = [String: Int](), countries = [String: Int](), cuisines = [String: Int]()
-  var topCities = [Ranked]()
+  private(set) var topCities = [Ranked](), topCountries = [Ranked](), topCuisines = [Ranked]()
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
   var weekends = 0, photos = 0, maxPhotos = 0, streak = 0, stars = 0, green = 0
   var mostPhotographed = "", start: Date?, streakStart: Date?, streakEnd: Date?
@@ -126,7 +127,7 @@ struct JournalStats: Sendable {
     }
   }
 
-  static func ranking(_ dictionary: [String: Int]) -> [Ranked] {
+  private static func ranking(_ dictionary: [String: Int]) -> [Ranked] {
     dictionary.map { Ranked(label: $0.key, count: $0.value) }.sorted {
       $0.count == $1.count ? $0.label < $1.label : $0.count > $1.count
     }
@@ -202,7 +203,7 @@ struct JournalStats: Sendable {
           id: id, name: name, latitude: place.latitude, longitude: place.longitude,
           count: place.visits)
         restaurants[id] = destination
-        if destination.isMapPoint { pinCount += 1 }
+        if destination.isMapPoint { pins.append(destination) }
         if place.visits > (favorite?.count ?? 1) { favorite = destination }
         if place.photos > maxPhotos {
           maxPhotos = place.photos
@@ -235,7 +236,13 @@ struct JournalStats: Sendable {
         addAwards(id: id, place: place, types: &awardTypes)
       }
     }
+    pins.sort {
+      if $0.count != $1.count { return $0.count > $1.count }
+      return $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name
+    }
     topCities = Array(Self.ranking(cities).prefix(10))
+    topCountries = Array(Self.ranking(countries).prefix(5))
+    topCuisines = Array(Self.ranking(cuisines).prefix(5))
     for bucket in awards.keys {
       awards[bucket]?.sort {
         if $0.visitCount != $1.visitCount { return $0.visitCount > $1.visitCount }

@@ -63,7 +63,7 @@ enum JournalStatsTests {
       """)
     let all = try JournalStats.load(db, year: nil)
     let history = try JournalRead.visits(
-      db, filter: "Confirmed", after: nil, restaurantID: "michelin-651")
+      db, after: nil, restaurantID: "michelin-651")
     precondition(history.count == 4 && all.count == 4 && all.guideVisits == 4)
     precondition(all.stars == 9 && all.starredVisits == 4 && all.guideRestaurants == 1)
     precondition(all.returningVisits == 3 && all.favorite?.count == 4)

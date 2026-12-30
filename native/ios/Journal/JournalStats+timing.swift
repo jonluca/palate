@@ -4,17 +4,21 @@ extension JournalStats {
   // Use the same coordinates as JournalVisit. A trip can cross midnight or New Year
   // at a different instant from the device, or even visit local dates out of order.
   struct VisitCalendar {
-    private var calendar = Calendar(identifier: .gregorian)
-    private var latitude = Double.nan
-    private var longitude = Double.nan
+    // Reuse one Gregorian calendar per time zone even when adjacent visits
+    // have different GPS coordinates. The cache lives for just this query.
+    private var calendars = [String: Calendar]()
 
     mutating func components(_ row: SQLRow) -> DateComponents {
-      let lat = row.double("centerLat") ?? 0
-      let lon = row.double("centerLon") ?? 0
-      if lat != latitude || lon != longitude {
-        calendar = JournalTimeZone.calendar(latitude: lat, longitude: lon)
-        latitude = lat
-        longitude = lon
+      let zone = JournalTimeZone.identifier(
+        latitude: row.double("centerLat") ?? 0, longitude: row.double("centerLon") ?? 0
+      ) ?? TimeZone.current.identifier
+      var calendar: Calendar
+      if let cached = calendars[zone] {
+        calendar = cached
+      } else {
+        calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone) ?? .current
+        calendars[zone] = calendar
       }
       let date = Date(timeIntervalSince1970: (row.double("startTime") ?? 0) / 1_000)
       return calendar.dateComponents([.year, .month, .day, .hour], from: date)
@@ -66,14 +70,19 @@ extension JournalStats {
     // Reconstruct the civil dates in one calendar for display and streak arithmetic.
     let calendar = Calendar(identifier: .gregorian)
     var dates = [Date]()
+    dates.reserveCapacity(visits.count)
+    var monthStarts = [Int: Date]()
     for (parts, count) in visits {
       guard let day = calendar.date(from: parts) else { continue }
       dates.append(day)
       let weekday = calendar.component(.weekday, from: day)
       days[weekday, default: 0] += count
       if weekday == 1 || weekday == 7 { weekends += count }
-      if let month = calendar.dateInterval(of: .month, for: day)?.start {
-        months[month, default: 0] += count
+      if let year = parts.year, let month = parts.month {
+        let key = year * 12 + month
+        let first = monthStarts[key] ?? calendar.dateInterval(of: .month, for: day)?.start
+        monthStarts[key] = first
+        if let first { months[first, default: 0] += count }
       }
     }
     dates.sort()

@@ -1,6 +1,7 @@
+import ProfilerCore
 import Foundation
 
-public enum CalendarEventKitMutationProfilerArgumentsError: Error, Equatable, LocalizedError {
+public enum CalendarEventKitMutationProfilerArgumentsError: Error, Equatable, LocalizedError, OptionError {
   case duplicateOption(String)
   case invalidInteger(option: String, value: String)
   case missingValue(option: String)

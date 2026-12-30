@@ -23,7 +23,7 @@ struct JournalVisitPhotos: View {
     VStack(alignment: .leading, spacing: 9) {
       Text("Photos (\(ids.count))").textCase(.uppercase).font(.footnote.weight(.semibold))
         .foregroundStyle(.secondary)
-      PalateWrapLayout(spacing: 8) {
+      PalateWrapLayout {
         if editing {
           Button("Cancel") {
             editing = false
@@ -72,6 +72,10 @@ struct JournalVisitPhotos: View {
       matching: .any(of: [.images, .videos]),
       photoLibrary: .shared()
     )
+    .onChange(of: ids) { _, current in
+      selection.formIntersection(current)
+      if current.isEmpty { editing = false }
+    }
     .onChange(of: picked) { _, items in
       guard !items.isEmpty else { return }
       let ids = items.compactMap(\.itemIdentifier)
@@ -118,10 +122,7 @@ struct JournalVisitPhotos: View {
         )
         .overlay(alignment: .bottomLeading) {
           if let seconds = videos[id] {
-            Label(
-              Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)),
-              systemImage: "play.fill"
-            ).font(.caption2.bold()).foregroundStyle(.white).padding(3).background(
+            JournalPhotoStrip.videoLabel(seconds).padding(3).background(
               .black.opacity(0.6), in: .capsule)
           }
         }

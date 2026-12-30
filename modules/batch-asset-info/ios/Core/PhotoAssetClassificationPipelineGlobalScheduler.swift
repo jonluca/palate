@@ -2,7 +2,7 @@ import Foundation
 
 struct PhotoAssetClassificationPipelineGlobalScheduler: Sendable {
   private(set) var activeSessionID: UUID?
-  private(set) var pendingSessionIDs: [UUID] = []
+  private(set) var pendingSessionIDs: ArraySlice<UUID> = []
 
   mutating func enqueue(sessionID: UUID) -> UUID? {
     guard activeSessionID == nil else {
@@ -17,7 +17,7 @@ struct PhotoAssetClassificationPipelineGlobalScheduler: Sendable {
     guard activeSessionID == sessionID else {
       return nil
     }
-    activeSessionID = pendingSessionIDs.isEmpty ? nil : pendingSessionIDs.removeFirst()
+    activeSessionID = pendingSessionIDs.popFirst()
     return activeSessionID
   }
 
@@ -26,8 +26,12 @@ struct PhotoAssetClassificationPipelineGlobalScheduler: Sendable {
     pendingSessionIDs: [UUID]
   ) {
     let activeCancellation = activeSessionID.flatMap { sessionIDs.contains($0) ? $0 : nil }
-    let pendingCancellations = pendingSessionIDs.filter(sessionIDs.contains)
-    pendingSessionIDs.removeAll(where: sessionIDs.contains)
+    var pendingCancellations: [UUID] = []
+    pendingSessionIDs.removeAll { id in
+      guard sessionIDs.contains(id) else { return false }
+      pendingCancellations.append(id)
+      return true
+    }
     return (activeCancellation, pendingCancellations)
   }
 }

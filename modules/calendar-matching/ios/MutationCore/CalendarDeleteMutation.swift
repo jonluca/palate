@@ -1,4 +1,4 @@
-public struct CalendarDeleteMutation: Equatable, Sendable {
+public struct CalendarDeleteMutation: CalendarBatchRequest, Equatable, Sendable {
   public let requestID: String
   public let eventID: String
   public let instanceStartMs: Double?

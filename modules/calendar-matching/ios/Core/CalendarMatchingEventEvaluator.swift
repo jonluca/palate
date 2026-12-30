@@ -1,67 +1,33 @@
 import Foundation
 
 internal enum CalendarMatchingEventEvaluator {
+  // List the travel symbols alone. Emoji variation selectors are shared with food icons.
   private static let nonReservationTitlePatterns = [
-    CalendarMatchingRegularExpression(#"[✈️✈︎🛫🛬🛩️🚆🚄🚅🚇🚈🚉🚌🚍🚎🚗🚕🚖🚘🚙🛻🚲🚴🚤⛴️🚢🚋🚝🚞🚊🛳️]"#),
+    CalendarMatchingRegularExpression(#"[✈🛫🛬🛩🚆🚄🚅🚇🚈🚉🚌🚍🚎🚗🚕🚖🚘🚙🛻🚲🚴🚤⛴🚢🚋🚝🚞🚊🛳]"#),
     CalendarMatchingRegularExpression(
       #"(?<![A-Za-z0-9_])(airbnb|check(?:-|\s)?in|check(?:-|\s)?out)(?![A-Za-z0-9_])"#,
       options: [.caseInsensitive]
     ),
   ]
 
-  private static let reservationPattern = CalendarMatchingRegularExpression(
-    [
-      #"reserv(ation|e|ed)"#,
-      #"resy"#,
-      #"opentable"#,
-      #"yelp"#,
-      #"tock"#,
-      #"seated"#,
-      #"bookatable"#,
-      #"quandoo"#,
-      #"the\s*fork"#,
-      #"dinner"#,
-      #"lunch"#,
-      #"brunch"#,
-      #"breakfast"#,
-      #"restaurant"#,
-      #"bistro"#,
-      #"cafe"#,
-      #"table\s+(at|for)"#,
-      #"party\s+of\s+[0-9]+"#,
-      #"[0-9]+\s*(people|guests|pax)"#,
-    ].map { "(?:\($0))" }.joined(separator: "|"), options: [.caseInsensitive])
+  private static let reservation = [
+    #"reserv(?:ation|e)"#, "resy", "opentable", "yelp", "tock", "seated", "bookatable",
+    "quandoo", #"the\s*fork"#, "dinner", "lunch", "brunch", "breakfast", "restaurant",
+    "bistro", "cafe", #"table\s+(?:at|for)"#, #"party\s+of\s+[0-9]+"#,
+    #"[0-9]+\s*(?:people|guests|pax)"#,
+  ].joined(separator: "|")
+  private static let asciiReservation = CalendarMatchingRegularExpression(reservation)
+  private static let unicodeReservation = CalendarMatchingRegularExpression(reservation, options: [.caseInsensitive])
 
   private static let domainPattern = CalendarMatchingRegularExpression(
     #"^[a-z0-9-]+\.(com|org|net|io|co|app|ly|me|us|uk|ca|de|fr|it|es|au|jp|cn)(?![A-Za-z0-9_])"#
   )
 
   internal static func isEligible(_ event: CalendarMatchingEvent) -> Bool {
-    !event.isAllDay && hasValidTitle(event.title) && !isLikelyNonReservationTitle(event.title)
-  }
-
-  internal static func hasValidTitle(_ title: String) -> Bool {
-    let trimmed = CalendarJavaScriptWhitespace.trim(title)
-    guard !trimmed.isEmpty else {
-      return false
-    }
-
-    let normalized = trimmed.lowercased()
-    return normalized != "untitled event" && normalized != "custom"
-  }
-
-  internal static func isLikelyNonReservationTitle(_ title: String) -> Bool {
-    nonReservationTitlePatterns.contains { $0.matches(title) }
-  }
-
-  internal static func overlaps(
-    visitStartMs: Double,
-    visitEndMs: Double,
-    eventStartMs: Double,
-    eventEndMs: Double,
-    bufferMilliseconds: Double
-  ) -> Bool {
-    visitStartMs < eventEndMs + bufferMilliseconds && visitEndMs > eventStartMs - bufferMilliseconds
+    guard !event.isAllDay else { return false }
+    let title = CalendarJavaScriptWhitespace.trim(event.title).lowercased()
+    return !title.isEmpty && title != "untitled event" && title != "custom"
+      && !nonReservationTitlePatterns.contains { $0.matches(event.title) }
   }
 
   internal static func score(
@@ -124,7 +90,8 @@ internal enum CalendarMatchingEventEvaluator {
 
   private static func looksLikeReservation(_ event: CalendarMatchingEvent) -> Bool {
     let text = "\(event.title) \(event.location ?? "") \(event.notes ?? "")"
-    return reservationPattern.matches(text)
+    return text.utf8.allSatisfy { $0 < 128 }
+      ? asciiReservation.matches(text.lowercased()) : unicodeReservation.matches(text)
   }
 
   private static func looksLikeURL(_ value: String) -> Bool {

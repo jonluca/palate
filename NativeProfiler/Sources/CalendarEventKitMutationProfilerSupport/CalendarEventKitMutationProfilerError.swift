@@ -8,6 +8,8 @@ public enum CalendarEventKitMutationProfilerError: Error, LocalizedError {
   case eventIdentifierLookupFailed(identifier: String)
   case eventIdentifiersChangedAfterCommit(created: [String], readBack: [String])
   case eventsRemainAfterDelete(count: Int)
+  case invalidSampleDates
+  case identifierMappingChanged(phase: String)
   case invalidEventIdentifiers(phase: String, expectedCount: Int, actualCount: Int)
   case noWritableCalendarSource(attemptedSourceCount: Int)
   case semanticParityMismatch(
@@ -51,13 +53,17 @@ public enum CalendarEventKitMutationProfilerError: Error, LocalizedError {
     case .candidateIdentifiersNotObservedBeforeCommit:
       return
         "The candidate path did not expose nonempty, unique event identifiers before its final commit."
-    case .eventIdentifierLookupFailed(let identifier):
-      return "The staged EventKit event \(identifier) was unavailable for deletion."
+    case .eventIdentifierLookupFailed:
+      return "The staged event was unavailable in the temporary calendar."
     case .eventIdentifiersChangedAfterCommit(let created, let readBack):
       return
         "EventKit changed the created identifier set after commit (created: \(created.count), read back: \(readBack.count))."
     case .eventsRemainAfterDelete(let count):
       return "The temporary profiler calendar retained \(count) event(s) after deletion."
+    case .invalidSampleDates:
+      return "Every sample needs events with valid dates."
+    case .identifierMappingChanged(let phase):
+      return "Event identifiers did not match their expected events during \(phase)."
     case .invalidEventIdentifiers(let phase, let expectedCount, let actualCount):
       return
         "The \(phase) phase produced \(actualCount) nonempty, unique identifiers; expected \(expectedCount)."
@@ -77,16 +83,14 @@ public enum CalendarEventKitMutationProfilerError: Error, LocalizedError {
         "Benchmark failed (\(benchmark)); profiler cleanup also failed (\(cleanup))."
     case .temporaryCalendarCleanupFailed(let message):
       return "Profiler cleanup failed: \(message)"
-    case .temporaryCalendarCleanupLookupFailed(let identifier):
-      return
-        "EventKit cannot resolve saved temporary calendar \(identifier) for verified removal."
-    case .temporaryCalendarCleanupVerificationFailed(let identifier):
-      return
-        "EventKit still resolves temporary calendar \(identifier) after committed removal."
+    case .temporaryCalendarCleanupLookupFailed:
+      return "EventKit could not identify the temporary calendar for removal."
+    case .temporaryCalendarCleanupVerificationFailed:
+      return "EventKit still resolves the temporary calendar after removal."
     case .temporaryCalendarIdentifierUnavailable:
       return "EventKit saved the temporary profiler calendar without a nonempty identifier."
-    case .temporaryCalendarUnavailable(let identifier):
-      return "EventKit cannot resolve temporary profiler calendar \(identifier)."
+    case .temporaryCalendarUnavailable:
+      return "EventKit cannot resolve the temporary profiler calendar."
     case .unexpectedCommitCount(let strategy, let phase, let expected, let actual):
       return "The \(strategy) \(phase) path made \(actual) commits; expected \(expected)."
     case .unstableExecutionCounts(let eventCount, let strategy):

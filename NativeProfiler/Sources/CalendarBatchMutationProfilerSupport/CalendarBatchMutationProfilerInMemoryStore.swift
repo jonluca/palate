@@ -1,156 +1,63 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerInMemoryStore: Sendable {
-  private var eventsByIdentifier: [String: CalendarBatchMutationProfilerDataset.Event]
-  private var stagedMutationCount = 0
+  private typealias Dataset = CalendarBatchMutationProfilerDataset
+  private var eventsByIdentifier: [String: Dataset.Event]
+  private var hasPendingMutations = false
   private(set) var committedMutationCount = 0
 
   init(initialEvents: [CalendarBatchMutationProfilerDataset.Event]) {
-    eventsByIdentifier = Dictionary(
-      uniqueKeysWithValues: initialEvents.map { ($0.identifier, $0) }
-    )
-    precondition(eventsByIdentifier.count == initialEvents.count)
+    eventsByIdentifier = Dictionary(uniqueKeysWithValues: initialEvents.lazy.map { ($0.identifier, $0) })
   }
 
   mutating func create(
-    _ request: CalendarBatchMutationProfilerDataset.CreateRequest
+    _ request: CalendarBatchMutationProfilerDataset.CreateRequest, commit: Bool
   ) -> CalendarBatchMutationProfilerOutcome {
-    precondition(stagedMutationCount == 0)
-    let result = applyCreate(request)
-    if result.didMutate {
-      committedMutationCount += 1
+    let id = "created-event:\(request.clientIdentifier)"
+    guard !request.shouldFail, eventsByIdentifier[id] == nil else {
+      return .init(phase: .create, requestIdentifier: request.clientIdentifier, eventIdentifier: nil, status: .failed)
     }
-    return result.outcome
-  }
-
-  mutating func stageCreate(
-    _ request: CalendarBatchMutationProfilerDataset.CreateRequest
-  ) -> CalendarBatchMutationProfilerOutcome {
-    let result = applyCreate(request)
-    if result.didMutate {
-      stagedMutationCount += 1
-    }
-    return result.outcome
+    eventsByIdentifier[id] = .init(
+      identifier: id, title: request.title,
+      startMilliseconds: request.startMilliseconds, endMilliseconds: request.endMilliseconds,
+      location: request.location, notes: request.notes)
+    recordMutation(commit: commit)
+    return .init(phase: .create, requestIdentifier: request.clientIdentifier, eventIdentifier: id, status: .created)
   }
 
   mutating func delete(
-    _ request: CalendarBatchMutationProfilerDataset.DeleteRequest
+    _ request: CalendarBatchMutationProfilerDataset.DeleteRequest, commit: Bool
   ) -> CalendarBatchMutationProfilerOutcome {
-    precondition(stagedMutationCount == 0)
-    let result = applyDelete(request)
-    if result.didMutate {
-      committedMutationCount += 1
+    let status: CalendarBatchMutationProfilerOutcome.Status
+    if request.shouldFail {
+      status = .failed
+    } else if eventsByIdentifier.removeValue(forKey: request.eventIdentifier) != nil {
+      recordMutation(commit: commit)
+      status = .deleted
+    } else {
+      status = .alreadyAbsent
     }
-    return result.outcome
+    return .init(
+      phase: .delete, requestIdentifier: request.requestIdentifier,
+      eventIdentifier: request.eventIdentifier, status: status)
   }
 
-  mutating func stageDelete(
-    _ request: CalendarBatchMutationProfilerDataset.DeleteRequest
-  ) -> CalendarBatchMutationProfilerOutcome {
-    let result = applyDelete(request)
-    if result.didMutate {
-      stagedMutationCount += 1
+  private mutating func recordMutation(commit: Bool) {
+    if commit {
+      precondition(!hasPendingMutations)
+      committedMutationCount += 1
+    } else {
+      hasPendingMutations = true
     }
-    return result.outcome
   }
 
   mutating func commitStagedMutations() -> Int {
-    guard stagedMutationCount > 0 else {
-      return 0
-    }
-
-    stagedMutationCount = 0
+    guard hasPendingMutations else { return 0 }
+    hasPendingMutations = false
     committedMutationCount += 1
     return 1
   }
 
-  func sortedEvents() -> [CalendarBatchMutationProfilerDataset.Event] {
-    precondition(stagedMutationCount == 0)
-    return eventsByIdentifier.values.sorted()
-  }
-
-  private mutating func applyCreate(
-    _ request: CalendarBatchMutationProfilerDataset.CreateRequest
-  ) -> (outcome: CalendarBatchMutationProfilerOutcome, didMutate: Bool) {
-    guard !request.shouldFail else {
-      return (
-        CalendarBatchMutationProfilerOutcome(
-          phase: .create,
-          requestIdentifier: request.clientIdentifier,
-          eventIdentifier: nil,
-          status: .failed
-        ),
-        false
-      )
-    }
-
-    let eventIdentifier = "created-event:\(request.clientIdentifier)"
-    guard eventsByIdentifier[eventIdentifier] == nil else {
-      return (
-        CalendarBatchMutationProfilerOutcome(
-          phase: .create,
-          requestIdentifier: request.clientIdentifier,
-          eventIdentifier: nil,
-          status: .failed
-        ),
-        false
-      )
-    }
-
-    eventsByIdentifier[eventIdentifier] = CalendarBatchMutationProfilerDataset.Event(
-      identifier: eventIdentifier,
-      title: request.title,
-      startMilliseconds: request.startMilliseconds,
-      endMilliseconds: request.endMilliseconds,
-      location: request.location,
-      notes: request.notes
-    )
-    return (
-      CalendarBatchMutationProfilerOutcome(
-        phase: .create,
-        requestIdentifier: request.clientIdentifier,
-        eventIdentifier: eventIdentifier,
-        status: .created
-      ),
-      true
-    )
-  }
-
-  private mutating func applyDelete(
-    _ request: CalendarBatchMutationProfilerDataset.DeleteRequest
-  ) -> (outcome: CalendarBatchMutationProfilerOutcome, didMutate: Bool) {
-    guard !request.shouldFail else {
-      return (
-        CalendarBatchMutationProfilerOutcome(
-          phase: .delete,
-          requestIdentifier: request.requestIdentifier,
-          eventIdentifier: request.eventIdentifier,
-          status: .failed
-        ),
-        false
-      )
-    }
-
-    guard eventsByIdentifier.removeValue(forKey: request.eventIdentifier) != nil else {
-      return (
-        CalendarBatchMutationProfilerOutcome(
-          phase: .delete,
-          requestIdentifier: request.requestIdentifier,
-          eventIdentifier: request.eventIdentifier,
-          status: .alreadyAbsent
-        ),
-        false
-      )
-    }
-
-    return (
-      CalendarBatchMutationProfilerOutcome(
-        phase: .delete,
-        requestIdentifier: request.requestIdentifier,
-        eventIdentifier: request.eventIdentifier,
-        status: .deleted
-      ),
-      true
-    )
+  func committedEvents() -> [String: CalendarBatchMutationProfilerDataset.Event] {
+    precondition(!hasPendingMutations)
+    return eventsByIdentifier
   }
 }

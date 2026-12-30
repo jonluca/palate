@@ -1,10 +1,8 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerDataset: Sendable {
   static let seed: UInt64 = 0xc4a1_e7da_5eed_2026
   static let untouchedEventCount = 32
 
-  struct Event: Comparable, Equatable, Sendable {
+  struct Event: Comparable, Sendable {
     let identifier: String
     let title: String
     let startMilliseconds: Int64
@@ -132,34 +130,27 @@ struct CalendarBatchMutationProfilerDataset: Sendable {
 
   private static func identifier(prefix: String, index: Int) -> String {
     let suffix = index.isMultiple(of: 173) ? "-雪's" : ""
-    return String(format: "%@-%08d%@", prefix, index, suffix)
+    let digits = String(index)
+    let padding = String(repeating: "0", count: max(0, 8 - digits.utf8.count))
+    return "\(prefix)-\(padding)\(digits)\(suffix)"
   }
 
   private static func title(index: Int) -> String {
     switch index % 5 {
-    case 0:
-      return "Dinner at L'Atelier \(index)"
-    case 1:
-      return "寿司 reservation \(index)"
-    case 2:
-      return "Café & Bistro \(index)"
-    case 3:
-      return "🍽️ Tasting Menu \(index)"
-    default:
-      return "Restaurant Visit \(index)"
+    case 0: "Dinner at L'Atelier \(index)"
+    case 1: "寿司 reservation \(index)"
+    case 2: "Café & Bistro \(index)"
+    case 3: "🍽️ Tasting Menu \(index)"
+    default: "Restaurant Visit \(index)"
     }
   }
 
   private static func notes(index: Int) -> String? {
     switch index % 4 {
-    case 0:
-      return nil
-    case 1:
-      return ""
-    case 2:
-      return "Window table requested\n\n[Palate Export] Visit ID: \(index)"
-    default:
-      return "Guest's note 雪"
+    case 0: nil
+    case 1: ""
+    case 2: "Window table requested\n\n[Palate Export] Visit ID: \(index)"
+    default: "Guest's note 雪"
     }
   }
 }

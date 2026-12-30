@@ -26,15 +26,13 @@ actor PhotoMetadataScanner {
           OR length(trim(json_extract(value,'$.revision')))=0 ELSE 1 END
         """)
       guard
-        let path = try db.rows("PRAGMA database_list").first(where: { $0.string("name") == "main" }
-        )?.string(
-          "file"),
-        let state = try db.rows(
+        let path = db.filePath,
+        let state = try db.first(
           """
           SELECT json_extract(value,'$.token') token,json_extract(value,'$.revision') generation
           FROM app_metadata WHERE key='photo_library_change_checkpoint'
           """
-        ).first, let revision = state.string("generation")
+        ), let revision = state.string("generation")
       else {
         throw PhotoScanError.invalidCheckpoint
       }
@@ -64,9 +62,9 @@ actor PhotoMetadataScanner {
             var values: [SQLValue] = []
             values.reserveCapacity(batch.count * 7)
             for asset in batch {
-              guard let time = asset.creationTime, time.isFinite else { continue }
+              guard let time = asset.creationTime, let stamp = Int64(exactly: time.rounded(.towardZero)) else { continue }
               values.append(contentsOf: [
-                .text(asset.id), .text(asset.uri), .integer(Int64(time)),
+                .text(asset.id), .text(asset.uri), .integer(stamp),
                 asset.latitude.map(SQLValue.real) ?? .null,
                 asset.longitude.map(SQLValue.real) ?? .null, .text(asset.mediaType.rawValue),
                 asset.duration.map(SQLValue.real) ?? .null,
@@ -75,21 +73,23 @@ actor PhotoMetadataScanner {
             guard !values.isEmpty else { continue }
             let tuples = Array(repeating: "(?,?,?,?,?,?,?)", count: values.count / 7).joined(
               separator: ",")
-            let added = try db.rows(
-              """
+            let insert = """
               INSERT OR IGNORE INTO photos (id,uri,creationTime,latitude,longitude,mediaType,duration)
-              VALUES \(tuples) RETURNING id
-              """, values
-            ).compactMap { $0.string("id") }
-            if automatic && !added.isEmpty {
-              let ids = String(decoding: try JSONEncoder().encode(added), as: UTF8.self)
+              VALUES \(tuples)
+              """
+            if automatic {
+              let added = try db.rows(insert + " RETURNING id", values).compactMap { $0.string("id") }
+              guard !added.isEmpty else { continue }
+              count += added.count
               try db.execute(
                 """
                 INSERT OR IGNORE INTO automatic_photo_deep_scan_queue(assetId)
                 SELECT value FROM json_each(?)
-                """, [.text(ids)])
+                """, [.json(added)])
+            } else {
+              try db.execute(insert, values)
+              count += db.changes
             }
-            count += added.count
           }
           if count > 0 {
             try db.execute(
@@ -111,25 +111,24 @@ actor PhotoMetadataScanner {
         UPDATE app_metadata SET value=json_object('token',?,'revision',lower(hex(randomblob(16))))
         WHERE key='photo_library_change_checkpoint'
         """, [snapshot.token.map(SQLValue.text) ?? .null])
-      return try db.rows(
+      return try db.hasRow(
         """
         SELECT 1 FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete' AND value='1'
-        UNION ALL SELECT 1 FROM photos p WHERE \(PalateSchema.availableForGrouping) LIMIT 1
+        UNION ALL SELECT 1 FROM photos p WHERE \(PalateSchema.availableForGrouping)
         """
-      ).first != nil
+      )
     }
-    return ImportSummary(
-      inserted: inserted, needsGrouping: pending)
+    return ImportSummary(inserted: inserted, needsGrouping: pending)
   }
 
   private static func checkGeneration(_ generation: String, db: SQLiteConnection) throws {
     guard
-      try db.rows(
+      try db.hasRow(
         """
         SELECT 1 FROM app_metadata WHERE key='photo_library_change_checkpoint'
           AND json_extract(value,'$.revision')=?
         """, [.text(generation)]
-      ).first != nil
+      )
     else { throw PhotoScanError.databaseReplaced }
   }
 }

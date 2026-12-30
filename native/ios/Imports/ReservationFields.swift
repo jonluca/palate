@@ -6,7 +6,7 @@ enum ReservationFields {
     return String(abs(Int64(hash)), radix: 36)
   }
 
-  static func id(_ value: String) -> String {
+  private static func id(_ value: String) -> String {
     String(
       value.lowercased().replacingOccurrences(
         of: "[^a-z0-9_-]+", with: "-", options: .regularExpression
@@ -14,9 +14,8 @@ enum ReservationFields {
       .trimmingCharacters(in: CharacterSet(charactersIn: "-")).prefix(80))
   }
 
-  static func captures(_ pattern: String, _ value: String) -> [String]? {
-    guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-      let match = expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))
+  static func captures(_ expression: NSRegularExpression?, _ value: String) -> [String]? {
+    guard let match = expression?.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))
     else { return nil }
     return (0..<match.numberOfRanges).map { i in
       Range(match.range(at: i), in: value).map { String(value[$0]) } ?? ""
@@ -29,17 +28,17 @@ enum ReservationFields {
     longitude: Double? = nil, website: String? = nil, localStart: String? = nil
   ) -> ProviderBooking {
     let ms = date.timeIntervalSince1970 * 1000
-    let raw = id(sourceID)
+    let raw = id(sourceID), venue = id(venueID)
     let source = provider.source + ":" + (raw.isEmpty ? hash(sourceID) : raw)
     return ProviderBooking(
       id: provider.source + "-" + hash(source + ":" + String(Int64(ms.rounded()))),
       sourceEventId: source, sourceName: provider.source, restaurantName: name,
-      restaurantId: provider.source + "-" + id(venueID), address: address, startTime: ms,
+      restaurantId: provider.source + "-" + (venue.isEmpty ? hash(venueID) : venue), address: address, startTime: ms,
       endTime: ms + 7_200_000, partySize: seats, latitude: latitude, longitude: longitude,
       website: website, localStart: localStart)
   }
 
-  static func formatter(_ pattern: String, zone: TimeZone = .gmt) -> DateFormatter {
+  private static func formatter(_ pattern: String, zone: TimeZone = .gmt) -> DateFormatter {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)

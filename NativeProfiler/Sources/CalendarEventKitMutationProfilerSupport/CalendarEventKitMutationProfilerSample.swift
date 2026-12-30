@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarEventKitMutationProfilerSample: Equatable, Sendable {
   public let eventCount: Int
   public let strategy: CalendarEventKitMutationProfilerStrategy

@@ -2,14 +2,8 @@ import SwiftUI
 
 struct RestaurantGuideCards: View {
   let guide: JournalGuideDetails
-  private var facilities: [String] {
-    guide.facilities.split(separator: ",").map {
-      $0.trimmingCharacters(in: .whitespacesAndNewlines)
-    }.filter { !$0.isEmpty }
-  }
   var body: some View {
-    if !guide.description.isEmpty || !guide.facilities.isEmpty || !guide.guideURL.isEmpty
-    {
+    if guide.currentListing != nil || !guide.description.isEmpty || !guide.facilities.isEmpty || guide.guideURL != nil {
       VStack(alignment: .leading, spacing: 16) {
         title("Michelin Guide", "book.fill")
         if let listing = guide.currentListing { block("Current listing") { Text(listing) } }
@@ -23,17 +17,17 @@ struct RestaurantGuideCards: View {
               PalateStyle.surface.opacity(0.3), in: .rect(cornerRadius: 8))
           }
         }
-        if !facilities.isEmpty {
+        if !guide.facilities.isEmpty {
           block("Facilities & Services") {
             PalateWrapLayout {
-              ForEach(Array(facilities.enumerated()), id: \.offset) { _, facility in
-                Text(facility).font(.caption).padding(.horizontal, 10).padding(.vertical, 6)
+              ForEach(guide.facilities.indices, id: \.self) { index in
+                Text(guide.facilities[index]).font(.caption).padding(.horizontal, 10).padding(.vertical, 6)
                   .background(PalateStyle.surface, in: .capsule)
               }
             }
           }
         }
-        if let url = URL(string: guide.guideURL), url.scheme == "https" {
+        if let url = guide.guideURL {
           Link(destination: url) {
             HStack {
               Label("View on Michelin Guide", systemImage: "link")

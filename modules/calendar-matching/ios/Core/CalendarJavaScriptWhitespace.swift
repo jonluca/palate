@@ -20,22 +20,14 @@ internal enum CalendarJavaScriptWhitespace {
       upper = previous
     }
 
+    if lower == scalars.startIndex, upper == scalars.endIndex { return value }
     return String(scalars[lower..<upper])
   }
 
   private static func contains(_ value: UInt32) -> Bool {
     switch value {
-    case 0x0009...0x000D,
-      0x0020,
-      0x00A0,
-      0x1680,
-      0x2000...0x200A,
-      0x2028,
-      0x2029,
-      0x202F,
-      0x205F,
-      0x3000,
-      0xFEFF:
+    case 0x0009...0x000D, 0x0020, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029,
+      0x202F, 0x205F, 0x3000, 0xFEFF:
       true
     default:
       false

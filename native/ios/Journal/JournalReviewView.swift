@@ -3,9 +3,9 @@ import SwiftUI
 private struct ReviewNotice: Identifiable {
   let id = UUID()
   let text: String
-  let confirm: Bool?
-  let visit: JournalVisit?
-  let stamp: Int?
+  let confirm: Bool
+  let visitID: String
+  let stamp: Int
 }
 
 struct JournalReviewView: View {
@@ -297,33 +297,26 @@ struct JournalReviewView: View {
       return
     }
     run(
-      undoVisit: v, message: place.map { "Confirmed \($0.name)" } ?? "Visit skipped",
-      confirm: confirm, removing: [v.id], event: confirm ? "visit_confirmed" : "visit_rejected",
-      swipe: swipe
-    ) {
-      db in
+      message: place.map { "Confirmed \($0.name)" } ?? "Visit skipped", removing: [v.id],
+      review: (v.id, confirm), swipe: swipe
+    ) { db in
       if confirm, let place {
         try JournalWrite.confirm(db, visitID: v.id, date: v.start, place: place)
       } else {
-        try db.execute(
-          "UPDATE visits SET status='rejected',updatedAt=? WHERE id=? AND status='pending'",
-          [JournalWrite.now, .text(v.id)])
-      }
-      guard try db.rows("SELECT changes() n").first?.int("n") == 1 else {
-        throw StorageError("This visit has already been reviewed.")
+        try JournalWrite.reject(db, id: v.id)
       }
     }
   }
   private func run(
-    undoVisit: JournalVisit? = nil, message: String = "", confirm: Bool? = nil,
-    removing: Set<String> = [], event: String? = nil, swipe: ReviewSwipeState? = nil,
+    message: String, removing: Set<String>,
+    review: (id: String, confirm: Bool)? = nil, swipe: ReviewSwipeState? = nil,
     _ body: @escaping @Sendable (SQLiteConnection) throws -> Void
   ) {
     guard !pending else {
       swipe?.restore()
       return
     }
-    if let id = undoVisit?.id, let confirm {
+    if let (id, confirm) = review {
       guard rowActions[id] == nil else {
         swipe?.restore()
         return
@@ -336,31 +329,32 @@ struct JournalReviewView: View {
     let previous = store.revision
     Task {
       defer {
-        if let id = undoVisit?.id { rowActions.removeValue(forKey: id) } else { pending = false }
+        if let id = review?.id { rowActions[id] = nil } else { pending = false }
       }
       do {
         // Save during the exit. Keep the card displaced until both have finished.
         async let saved = store.database.write { db -> Int? in
           try body(db)
-          guard let undoVisit else { return nil }
-          return try db.rows("SELECT updatedAt FROM visits WHERE id=?", [.text(undoVisit.id)])
-            .first?.int("updatedAt")
+          guard let review else { return nil }
+          return try db.first("SELECT updatedAt FROM visits WHERE id=?", [.text(review.id)])?.int("updatedAt")
         }
         await swipe?.finishExit()
         let stamp = try await saved
         withAnimation(swipe?.removal) {
           removeReviewed(removing, revision: previous)
         }
-        if undoVisit == nil {
+        if let review {
+          if !hideUndo, let stamp {
+            feedback.notice = ReviewNotice(
+              text: message, confirm: review.confirm, visitID: review.id, stamp: stamp)
+          }
+          PalateReporting.event(review.confirm ? "visit_confirmed" : "visit_rejected")
+        } else {
           toasts.show(message)
-        } else if !hideUndo {
-          feedback.notice = ReviewNotice(
-            text: message, confirm: confirm ?? true, visit: undoVisit, stamp: stamp)
         }
-        if let event { PalateReporting.event(event) }
       } catch {
         swipe?.restore()
-        if undoVisit == nil {
+        if review == nil {
           toasts.show("Failed to confirm visits. Please try again.", failed: true)
         } else {
           self.error = error.localizedDescription
@@ -522,27 +516,27 @@ struct JournalReviewFeedbackOverlay: ViewModifier {
         } catch {}
       }
       .onChange(of: hidden) { _, value in
-        if value && feedback.notice?.visit != nil { feedback.notice = nil }
+        if value { feedback.notice = nil }
       }
       .modifier(JournalErrorModifier(message: $error))
   }
 
   private func restore(_ notice: ReviewNotice) {
-    guard feedback.notice?.id == notice.id, let visit = notice.visit, let stamp = notice.stamp
-    else { return }
+    guard feedback.notice?.id == notice.id else { return }
     feedback.notice = nil
     Task {
       do {
         try await store.database.write { db in
           try db.execute(
-            "UPDATE visits SET status='pending',updatedAt=? WHERE id=? AND updatedAt=?",
-            [JournalWrite.now, .text(visit.id), .integer(Int64(stamp))])
-          guard try db.rows("SELECT changes() n").first?.int("n") == 1 else {
+            "UPDATE visits SET status='pending',updatedAt=? WHERE id=? AND updatedAt=? AND status=?",
+            [JournalWrite.now, .text(notice.visitID), .integer(Int64(notice.stamp)),
+             .text(notice.confirm ? "confirmed" : "rejected")])
+          guard db.changes == 1 else {
             throw StorageError("This visit has changed since the review action.")
           }
         }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        feedback.restoredID = visit.id
+        feedback.restoredID = notice.visitID
         store.changed()
       } catch { self.error = error.localizedDescription }
     }
@@ -561,17 +555,14 @@ private struct ReviewNoticeBanner: View {
       }
       .frame(height: 3)
       HStack(spacing: 10) {
-        let confirm = notice.confirm == true
-        Image(systemName: confirm ? "checkmark.circle.fill" : "xmark.circle.fill")
-          .foregroundStyle(confirm ? Color.green : .red)
+        Image(systemName: notice.confirm ? "checkmark.circle.fill" : "xmark.circle.fill")
+          .foregroundStyle(notice.confirm ? Color.green : .red)
         Text(notice.text).font(.subheadline).lineLimit(2)
         Spacer(minLength: 0)
-        if notice.visit != nil {
-          Button("Undo", action: undo).font(.subheadline.bold()).buttonStyle(.borderedProminent)
-            .tint(PalateStyle.blue)
-        }
+        Button("Undo", action: undo).font(.subheadline.bold()).buttonStyle(.borderedProminent)
+          .tint(PalateStyle.blue)
       }.padding(.horizontal, 16).padding(.vertical, 10)
-    }.palateCard().shadow(radius: 8).padding(12).id(notice.id)
+    }.palateCard().shadow(radius: 8).padding(12)
       .accessibilityAction(named: "Dismiss", dismiss)
       .gesture(
         DragGesture(minimumDistance: 12).onEnded { if $0.translation.height > 28 { dismiss() } }

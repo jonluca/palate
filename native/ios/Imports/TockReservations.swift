@@ -101,7 +101,7 @@ enum TockReservations {
           absolute == nil
           ? ReservationFields.wallDate(
             time, patterns: ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"]) : nil
-        guard let date = absolute ?? local?.0, date <= .now else { continue }
+        guard let date = absolute ?? local?.0, absolute == nil || date <= .now else { continue }
         let fallback = ReservationFields.hash(
           name + ":" + String(Int64((date.timeIntervalSince1970 * 1000).rounded())))
         let venue =

@@ -20,7 +20,7 @@ struct CalendarLibraryStableDigestTests {
     let reverse = CalendarLibraryStableDigest.signature(for: [second, first])
 
     #expect(forward == reverse)
-    #expect(forward.count == 64)
+    #expect(forward == "2c66087c9078d888bd75bd767ddf840d1ef1a33a210e9b21c0b278332423becf")
     #expect(!forward.contains("private"))
   }
 

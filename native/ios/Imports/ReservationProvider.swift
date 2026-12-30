@@ -15,8 +15,12 @@ enum ReservationProvider: String, CaseIterable, Identifiable, Sendable {
     }
   }
 
-  func accepts(_ url: URL, signIn: Bool = false) -> Bool {
-    guard url.scheme == "https", url.user == nil, url.password == nil,
+  func isAccount(_ url: URL?) -> Bool {
+    accepts(url) && url?.path == account.path
+  }
+
+  func accepts(_ url: URL?, signIn: Bool = false) -> Bool {
+    guard let url, url.scheme == "https", url.user == nil, url.password == nil,
       url.port == nil || url.port == 443,
       let host = url.host?.lowercased()
     else { return false }

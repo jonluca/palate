@@ -14,16 +14,18 @@ enum GuideDelta {
   }
 
   static func verified(_ file: URL, size: Int, hash: String) throws {
-    let values = try file.resourceValues(forKeys: [.fileSizeKey])
-    guard values.fileSize == size else { throw Failure.invalidRelease }
     let handle = try FileHandle(forReadingFrom: file)
     defer { try? handle.close() }
+    // URL resource values can retain a previous size after a file is replaced.
+    var count = 0
     var digest = SHA256()
     while let block = try handle.read(upToCount: 262144), !block.isEmpty {
       try Task.checkCancellation()
+      count += block.count
+      guard count <= size else { throw Failure.invalidRelease }
       digest.update(data: block)
     }
-    guard hex(digest.finalize()) == hash else { throw Failure.invalidRelease }
+    guard count == size, hex(digest.finalize()) == hash else { throw Failure.invalidRelease }
   }
 
   static func apply(_ step: Step, source: URL, patch: URL, destination: URL) throws {
@@ -37,8 +39,10 @@ enum GuideDelta {
       return position..<(position + count)
     }
     func number() throws -> Int {
-      let bytes = try take(4)
-      return bytes.enumerated().reduce(0) { $0 | (Int(delta[$1.element]) << ($1.offset * 8)) }
+      let offset = try take(4).lowerBound
+      return delta.withUnsafeBytes {
+        Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+      }
     }
     guard try String(decoding: delta[take(8)], as: UTF8.self) == "MGCATD01",
       try hex(delta[take(32)]) == step.fromVersion,
@@ -49,7 +53,13 @@ enum GuideDelta {
       throw CocoaError(.fileWriteUnknown)
     }
     let out = try FileHandle(forWritingTo: destination)
-    defer { try? out.close() }
+    var finished = false
+    defer {
+      if !finished {
+        try? out.close()
+        try? FileManager.default.removeItem(at: destination)
+      }
+    }
     var written = 0
     while position < delta.count {
       try Task.checkCancellation()
@@ -73,6 +83,7 @@ enum GuideDelta {
         range = try take(count)
       }
       for start in stride(from: range.lowerBound, to: range.upperBound, by: 262144) {
+        try Task.checkCancellation()
         try out.write(contentsOf: data[start..<min(start + 262144, range.upperBound)])
       }
       written += count
@@ -80,5 +91,6 @@ enum GuideDelta {
     guard written == step.targetByteLength else { throw Failure.invalidRelease }
     try out.close()
     try verified(destination, size: written, hash: step.toVersion)
+    finished = true
   }
 }

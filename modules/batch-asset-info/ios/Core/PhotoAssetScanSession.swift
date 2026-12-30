@@ -54,12 +54,7 @@ public final class PhotoAssetScanSession {
 
   private init(exclusionSource: ExclusionSource, assetIdentifiers: [String]? = nil) throws {
     let authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    switch authorizationStatus {
-    case .authorized, .limited:
-      break
-    case .denied, .restricted, .notDetermined:
-      throw PhotoAssetScanError.photoLibraryAccessRequired(status: authorizationStatus.rawValue)
-    @unknown default:
+    guard authorizationStatus == .authorized || authorizationStatus == .limited else {
       throw PhotoAssetScanError.photoLibraryAccessRequired(status: authorizationStatus.rawValue)
     }
 
@@ -98,14 +93,12 @@ public final class PhotoAssetScanSession {
     fetchResult = fetchedAssets
     libraryTotalCount = fetchedAssets.count
 
+    let plan: PhotoAssetIncrementalScanPlan?
     switch exclusionSource {
     case .none:
-      assetIndexes = nil
-      excludedVisibleCount = 0
-      excludedPhotosWithLocation = 0
-      excludedSkippedAssets = 0
+      plan = nil
     case .identifiers(let existingAssetIdentifiers):
-      let plan = PhotoAssetIncrementalScanPlan(
+      plan = PhotoAssetIncrementalScanPlan(
         assetCount: fetchedAssets.count,
         existingAssetIdentifiers: existingAssetIdentifiers,
         assetAt: { index in
@@ -122,23 +115,19 @@ public final class PhotoAssetScanSession {
           )
         }
       )
-      assetIndexes = plan.unknownAssetIndexes
-      excludedVisibleCount = plan.excludedVisibleCount
-      excludedPhotosWithLocation = plan.excludedPhotosWithLocation
-      excludedSkippedAssets = plan.excludedSkippedAssets
     case .database(let databaseIndex):
-      let plan = PhotoAssetIncrementalScanPlan(
+      plan = PhotoAssetIncrementalScanPlan(
         assetCount: fetchedAssets.count,
         storedMetricsByIdentifier: databaseIndex.metricsByIdentifier,
         identifierAt: { index in
           fetchedAssets.object(at: index).localIdentifier
         }
       )
-      assetIndexes = plan.unknownAssetIndexes
-      excludedVisibleCount = plan.excludedVisibleCount
-      excludedPhotosWithLocation = plan.excludedPhotosWithLocation
-      excludedSkippedAssets = plan.excludedSkippedAssets
     }
+    assetIndexes = plan?.unknownAssetIndexes
+    excludedVisibleCount = plan?.excludedVisibleCount ?? 0
+    excludedPhotosWithLocation = plan?.excludedPhotosWithLocation ?? 0
+    excludedSkippedAssets = plan?.excludedSkippedAssets ?? 0
   }
 
   /// An optional lookup skips metadata for saved assets. Offsets always count
@@ -159,16 +148,17 @@ public final class PhotoAssetScanSession {
     var assets: [PhotoAssetScanRecord] = []
     assets.reserveCapacity(pageCount)
 
-    if let fetchResult, let knownIdentifiers {
+    if pageCount > 0, let fetchResult, let knownIdentifiers {
       try autoreleasepool {
         let indexes = assetIndexes.map { IndexSet($0[offset..<endOffset]) }
           ?? IndexSet(integersIn: offset..<endOffset)
         let batch = fetchResult.objects(at: indexes)
         try Task.checkCancellation()
-        let known = try knownIdentifiers(batch.map(\.localIdentifier))
-        for asset in batch where !known.contains(asset.localIdentifier) {
+        let identifiers = batch.map(\.localIdentifier)
+        let known = try knownIdentifiers(identifiers)
+        for (asset, id) in zip(batch, identifiers) where !known.contains(id) {
           try Task.checkCancellation()
-          assets.append(try PhotoAssetScanRecord(metadata: PhotoAssetMetadata(asset: asset)))
+          assets.append(try PhotoAssetScanRecord(asset: asset, identifier: id))
         }
       }
     } else if let fetchResult {
@@ -176,20 +166,17 @@ public final class PhotoAssetScanSession {
         try Task.checkCancellation()
         let record = try autoreleasepool {
           let assetIndex = assetIndexes?[index] ?? index
-          let metadata = PhotoAssetMetadata(asset: fetchResult.object(at: assetIndex))
-          return try PhotoAssetScanRecord(metadata: metadata)
+          return try PhotoAssetScanRecord(asset: fetchResult.object(at: assetIndex))
         }
         assets.append(record)
       }
     }
 
-    let hasNextPage = endOffset < totalCount
     return PhotoAssetScanPage(
       assets: assets,
       offset: offset,
-      nextOffset: hasNextPage ? endOffset : nil,
-      totalCount: totalCount,
-      hasNextPage: hasNextPage
+      nextOffset: endOffset < totalCount ? endOffset : nil,
+      totalCount: totalCount
     )
   }
 }

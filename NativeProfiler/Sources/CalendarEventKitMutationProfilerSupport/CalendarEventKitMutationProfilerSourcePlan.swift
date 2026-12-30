@@ -1,5 +1,3 @@
-import Foundation
-
 public enum CalendarEventKitMutationProfilerSourcePlan {
   public struct Source: Equatable, Sendable {
     public let identifier: String
@@ -24,34 +22,14 @@ public enum CalendarEventKitMutationProfilerSourcePlan {
   }
 
   public static func orderedIdentifiers(from sources: [Source]) -> [String] {
-    var seenIdentifiers = Set<String>()
-    return
-      sources
-      .filter { source in
-        !source.identifier.isEmpty
-          && source.isEligibleType
-          && source.hasVisibleWritableCalendar
-      }
-      .sorted { left, right in
-        let leftRank = preferenceRank(left)
-        let rightRank = preferenceRank(right)
-        if leftRank != rightRank {
-          return leftRank < rightRank
-        }
-        return left.identifier < right.identifier
-      }
-      .compactMap { source in
-        seenIdentifiers.insert(source.identifier).inserted ? source.identifier : nil
-      }
-  }
-
-  private static func preferenceRank(_ source: Source) -> Int {
-    if source.isLocal {
-      return 0
+    func preference(_ source: Source) -> (Int, String) {
+      let rank = source.isLocal ? 0 : (source.isDefault ? 1 : 2)
+      return (rank, source.identifier)
     }
-    if source.isDefault {
-      return 1
-    }
-    return 2
+    var seen = Set<String>()
+    return sources
+      .filter { !$0.identifier.isEmpty && $0.isEligibleType && $0.hasVisibleWritableCalendar }
+      .sorted { preference($0) < preference($1) }
+      .compactMap { seen.insert($0.identifier).inserted ? $0.identifier : nil }
   }
 }

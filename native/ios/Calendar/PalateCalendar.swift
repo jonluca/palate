@@ -36,7 +36,7 @@ actor PalateCalendar {
         UIColor(cgColor: color).getRed(&red, green: &green, blue: &blue, alpha: nil)
       }
       return Choice(
-        id: calendar.calendarIdentifier, title: calendar.title, source: calendar.source.title,
+        id: calendar.calendarIdentifier, title: calendar.title, source: calendar.source?.title ?? "",
         writable: calendar.allowsContentModifications,
         primary: calendar.calendarIdentifier == primary,
         red: red, green: green, blue: blue)
@@ -58,15 +58,20 @@ actor PalateCalendar {
 
   var available: [EKCalendar] {
     events.calendars(for: .event).filter {
-      $0.type != .birthday && $0.source.sourceType != .birthdays
+      $0.type != .birthday && $0.source?.sourceType != .birthdays
     }
   }
 
-  nonisolated var selectedIDs: [String]? {
-    UserDefaults.standard.stringArray(forKey: "selectedCalendarIds")
+  static var selectedIDs: Set<String>? {
+    get { UserDefaults.standard.stringArray(forKey: "selectedCalendarIds").map(Set.init) }
+    set {
+      UserDefaults.standard.set(newValue.map { $0.sorted() }, forKey: "selectedCalendarIds")
+      Task { await shared.invalidate() }
+    }
   }
+
   nonisolated var context: String {
-    revision.withLock { $0.uuidString } + (selectedIDs?.sorted().joined(separator: "|") ?? "*")
+    revision.withLock { $0.uuidString } + (Self.selectedIDs?.sorted().joined(separator: "|") ?? "*")
   }
 
   private nonisolated func validateEnrichment(_ expected: String) throws {
@@ -75,7 +80,7 @@ actor PalateCalendar {
   }
 
   private var selectedCalendars: [EKCalendar] {
-    let selection = selectedIDs.map(Set.init)
+    let selection = Self.selectedIDs
     return available.filter { selection?.contains($0.calendarIdentifier) ?? true }
   }
 
@@ -93,7 +98,8 @@ actor PalateCalendar {
 
   private static func record(_ event: EKEvent) -> CalendarMatchingEvent? {
     guard !event.isAllDay, event.recurrenceRules?.isEmpty ?? true, let title = event.title,
-      let start = event.startDate, let end = event.endDate
+      let start = event.startDate, let end = event.endDate, start <= end,
+      let calendar = event.calendar
     else { return nil }
     let notes = event.notes
     guard notes?.contains("[Palate Export] Visit ID: ") != true else { return nil }
@@ -103,7 +109,7 @@ actor PalateCalendar {
       notes: notes, location: event.location,
       startDateMs: (start.timeIntervalSince1970 * 1000).rounded(),
       endDateMs: (end.timeIntervalSince1970 * 1000).rounded(), isAllDay: false,
-      calendarTitle: event.calendar.title)
+      calendarTitle: calendar.title)
     return CalendarMatchingEventEvaluator.isEligible(record) ? record : nil
   }
 
@@ -204,7 +210,6 @@ actor PalateCalendar {
     let windows = try CalendarVisitEventQueryWindowPlanner.windows(
       visits: visits, bufferMilliseconds: buffer, coalescingGapMilliseconds: 86_400_000)
     let calendars = selectedCalendars
-    let visitTimes = Intervals(visits.map { ($0.startTimeMs, $0.endTimeMs) })
     var seen = Set<String>()
     var candidates: [CalendarMatchingEvent] = []
     for window in windows {
@@ -214,6 +219,7 @@ actor PalateCalendar {
       // earlier non-overlapping occurrence of the same ID still determines the winner.
       let possibleIDs: Set<String>?
       if windows.count == 1 {
+        let visitTimes = Intervals(visits.map { ($0.startTimeMs, $0.endTimeMs) })
         possibleIDs = Set(
           raw.compactMap { event -> String? in
             guard !event.isAllDay, let start = event.startDate, let end = event.endDate,
@@ -233,13 +239,13 @@ actor PalateCalendar {
         candidates.append(record)
       }
     }
-    let eventTimes = Intervals(candidates.map { ($0.startDateMs - buffer, $0.endDateMs + buffer) })
+    let matcher = CalendarMatcher(events: candidates, buffer: buffer, eligible: true)
     try Task.checkCancellation()
     guard context == key else { return }
     var possible: [CalendarMatchingVisit] = []
     var misses: [CalendarMatchingVisit] = []
     for visit in visits {
-      if eventTimes.overlaps(start: visit.startTimeMs, end: visit.endTimeMs) {
+      if matcher.overlaps(visit) {
         possible.append(visit)
       } else {
         misses.append(visit)
@@ -250,6 +256,7 @@ actor PalateCalendar {
     var snapshots: [Data: (CalendarMatchingVisit, String)] = [:]
     // Yield the journal actor between batches. Restaurant matching and JSON decoding
     // belong on the calendar actor, so a foreground journal read can proceed during ranking.
+    let decoder = JSONDecoder()
     for start in stride(from: 0, to: possible.count, by: 128) {
       try Task.checkCancellation()
       let page = possible[start..<min(start + 128, possible.count)]
@@ -259,15 +266,14 @@ actor PalateCalendar {
             .text(visit.id), .real(visit.startTimeMs), .real(visit.endTimeMs),
           ]
           guard
-            let json = try db.rows(
+            let json = try db.first(
               "SELECT \(Self.suggestionSnapshotSQL) suggestions FROM visits v WHERE \(Self.currentVisitSQL)",
               params
-            ).first?.string("suggestions")
+            )?.string("suggestions")
           else { return nil }
           return (visit, json)
         }
       }
-      let decoder = JSONDecoder()
       for (visit, json) in rows {
         let pairs = try decoder.decode([[String]].self, from: Data(json.utf8))
         detailed.append(
@@ -279,7 +285,7 @@ actor PalateCalendar {
         snapshots[Data(visit.id.utf8)] = (visit, json)
       }
     }
-    let matches = CalendarMatcher.matchEligibleEvents(visits: detailed, events: candidates)
+    let matches = matcher.matches(detailed)
     let expected = snapshots
     try Task.checkCancellation()
     do {
@@ -290,11 +296,11 @@ actor PalateCalendar {
         for (index, match) in matches.enumerated() {
           if index.isMultiple(of: 128) { try Task.checkCancellation() }
           guard let (visit, snapshot) = expected[Data(match.visitId.utf8)] else { continue }
-          let updated = try db.rows(
+          try db.execute(
             """
             UPDATE visits AS v SET calendarEventId=?,calendarEventTitle=?,calendarEventLocation=?,calendarEventIsAllDay=0,
             suggestedRestaurantId=COALESCE(?,suggestedRestaurantId),updatedAt=?
-            WHERE \(Self.currentVisitSQL) AND \(Self.suggestionSnapshotSQL)=? RETURNING id
+            WHERE \(Self.currentVisitSQL) AND \(Self.suggestionSnapshotSQL)=?
             """,
             [
               .text(match.event.id), .text(match.event.title),
@@ -302,7 +308,7 @@ actor PalateCalendar {
               match.suggestedRestaurantId.map(SQLValue.text) ?? .null, .real(now), .text(visit.id),
               .real(visit.startTimeMs), .real(visit.endTimeMs), .text(snapshot),
             ])
-          linked = linked || !updated.isEmpty
+          linked = linked || db.changes > 0
         }
         try self.validateEnrichment(key)
         return linked

@@ -4,96 +4,43 @@ import Testing
 
 @Suite("Calendar matcher overlap boundaries")
 struct CalendarMatcherOverlapTests {
-  @Test("Unbuffered overlap excludes events that only touch either boundary")
-  func strictUnbufferedBoundaries() {
-    let visit = CalendarMatchingTestFixtures.visit()
-    let endingAtStart = CalendarMatchingTestFixtures.event(
-      id: "ending-at-start",
-      startDateMs: 500,
-      endDateMs: visit.startTimeMs
-    )
-    let startingAtEnd = CalendarMatchingTestFixtures.event(
-      id: "starting-at-end",
-      startDateMs: visit.endTimeMs,
-      endDateMs: 2_500
-    )
+  private typealias Fixtures = CalendarMatchingTestFixtures
 
-    #expect(CalendarMatchingTestFixtures.match(event: endingAtStart, visit: visit) == nil)
-    #expect(CalendarMatchingTestFixtures.match(event: startingAtEnd, visit: visit) == nil)
-
-    let endingInside = CalendarMatchingTestFixtures.event(
-      id: "ending-inside",
-      startDateMs: 500,
-      endDateMs: visit.startTimeMs + 1
-    )
-    let startingInside = CalendarMatchingTestFixtures.event(
-      id: "starting-inside",
-      startDateMs: visit.endTimeMs - 1,
-      endDateMs: 2_500
-    )
-
-    #expect(
-      CalendarMatchingTestFixtures.match(event: endingInside, visit: visit)?.event.id
-        == "ending-inside")
-    #expect(
-      CalendarMatchingTestFixtures.match(event: startingInside, visit: visit)?.event.id
-        == "starting-inside")
+  @Test("An event touching the start must extend into the visit", arguments: [0.0, 0.5, 100])
+  func strictStart(buffer: Double) {
+    let visit = Fixtures.visit()
+    let boundary = visit.startTimeMs - buffer
+    let edge = Fixtures.event(id: "edge", startDateMs: 500, endDateMs: boundary)
+    let inside = Fixtures.event(id: "inside", startDateMs: 500, endDateMs: boundary + 1)
+    #expect(Fixtures.match(event: edge, visit: visit, bufferMilliseconds: buffer) == nil)
+    #expect(Fixtures.match(event: inside, visit: visit, bufferMilliseconds: buffer)?.event == inside)
   }
 
-  @Test("Buffered overlap remains strict at the expanded boundaries")
-  func strictBufferedBoundaries() {
-    let visit = CalendarMatchingTestFixtures.visit()
-    let buffer = 100.0
-    let endingAtBufferedStart = CalendarMatchingTestFixtures.event(
-      id: "ending-at-buffered-start",
-      startDateMs: 500,
-      endDateMs: visit.startTimeMs - buffer
-    )
-    let startingAtBufferedEnd = CalendarMatchingTestFixtures.event(
-      id: "starting-at-buffered-end",
-      startDateMs: visit.endTimeMs + buffer,
-      endDateMs: 2_500
-    )
+  @Test("An event touching the end must start inside the visit", arguments: [0.0, 0.5, 100])
+  func strictEnd(buffer: Double) {
+    let visit = Fixtures.visit()
+    let boundary = visit.endTimeMs + buffer
+    let edge = Fixtures.event(id: "edge", startDateMs: boundary, endDateMs: 2_500)
+    let inside = Fixtures.event(id: "inside", startDateMs: boundary - 1, endDateMs: 2_500)
+    #expect(Fixtures.match(event: edge, visit: visit, bufferMilliseconds: buffer) == nil)
+    #expect(Fixtures.match(event: inside, visit: visit, bufferMilliseconds: buffer)?.event == inside)
+  }
 
-    #expect(
-      CalendarMatchingTestFixtures.match(
-        event: endingAtBufferedStart,
-        visit: visit,
-        bufferMilliseconds: buffer
-      ) == nil
-    )
-    #expect(
-      CalendarMatchingTestFixtures.match(
-        event: startingAtBufferedEnd,
-        visit: visit,
-        bufferMilliseconds: buffer
-      ) == nil
-    )
-
-    let endingInsideBuffer = CalendarMatchingTestFixtures.event(
-      id: "ending-inside-buffer",
-      startDateMs: 500,
-      endDateMs: visit.startTimeMs - buffer + 1
-    )
-    let startingInsideBuffer = CalendarMatchingTestFixtures.event(
-      id: "starting-inside-buffer",
-      startDateMs: visit.endTimeMs + buffer - 1,
-      endDateMs: 2_500
-    )
-
-    #expect(
-      CalendarMatchingTestFixtures.match(
-        event: endingInsideBuffer,
-        visit: visit,
-        bufferMilliseconds: buffer
-      )?.event.id == "ending-inside-buffer"
-    )
-    #expect(
-      CalendarMatchingTestFixtures.match(
-        event: startingInsideBuffer,
-        visit: visit,
-        bufferMilliseconds: buffer
-      )?.event.id == "starting-inside-buffer"
-    )
+  @Test("A long event survives intervening expired events, invalid dates and unsorted visits")
+  func nestedIntervals() {
+    let long = Fixtures.event(id: "long", startDateMs: 0, endDateMs: 20_000)
+    let visits = [
+      Fixtures.visit(id: "late", startTimeMs: 18_000, endTimeMs: 19_000),
+      Fixtures.visit(id: "bad", startTimeMs: .nan),
+      Fixtures.visit(id: "early", startTimeMs: 10, endTimeMs: 20),
+    ]
+    var events = (1...100).map {
+      Fixtures.event(id: "short-\($0)", startDateMs: Double($0 + 100), endDateMs: Double($0 + 200))
+    }
+    events.append(Fixtures.event(id: "bad", title: "Dinner", startDateMs: .nan))
+    events.append(long)
+    let matches = CalendarMatcher.match(visits: visits, events: events, bufferMilliseconds: 0)
+    #expect(matches.map(\.visitId) == ["late", "early"])
+    #expect(matches.map(\.event) == [long, long])
   }
 }

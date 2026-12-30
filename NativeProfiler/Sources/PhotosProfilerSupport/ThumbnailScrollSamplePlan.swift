@@ -1,18 +1,10 @@
 import Foundation
 
 struct ThumbnailScrollSamplePlan: Sendable {
-  enum MediaType: String, Encodable, Equatable, Sendable {
-    case image
-    case video
-  }
-
-  struct Asset: Equatable, Sendable {
-    let identifier: String
-    let mediaType: MediaType
-  }
+  typealias Asset = ProfileAsset
 
   struct Assignment: Sendable {
-    let assets: [Asset]
+    let assets: ArraySlice<Asset>
     let columnCount: Int
     let visibleRowCount: Int
     let aheadRowCount: Int
@@ -32,43 +24,34 @@ struct ThumbnailScrollSamplePlan: Sendable {
 
     func visibleAssets(at transition: Int) -> [Asset] {
       let firstRow = behindRowCount + transition * visibleRowCount
-      return assets(inRows: firstRow..<(firstRow + visibleRowCount))
+      return Array(assets(inRows: firstRow..<(firstRow + visibleRowCount)))
     }
 
     func candidateAssets(
       for arm: ThumbnailScrollBenchmarkArm,
       at transition: Int
     ) -> [Asset] {
-      guard arm != .control else {
-        return []
-      }
+      guard arm != .control else { return [] }
+      let first = behindRowCount + transition * visibleRowCount
+      let end = first + visibleRowCount
+      let ahead = assets(inRows: end..<(end + aheadRowCount))
+      if arm == .futureOnly { return Array(ahead) }
 
-      let firstVisibleRow = behindRowCount + transition * visibleRowCount
-      let visible = assets(inRows: firstVisibleRow..<(firstVisibleRow + visibleRowCount))
-      let aheadStart = firstVisibleRow + visibleRowCount
-      let ahead = assets(inRows: aheadStart..<(aheadStart + aheadRowCount))
-      let behindStart = max(0, firstVisibleRow - behindRowCount)
-      var behind: [Asset] = []
-      for row in stride(from: firstVisibleRow - 1, through: behindStart, by: -1) {
-        behind.append(contentsOf: assets(inRows: row..<(row + 1)))
+      var result: [Asset] = []
+      result.reserveCapacity((visibleRowCount + aheadRowCount + behindRowCount) * columnCount)
+      let visible = assets(inRows: first..<end)
+      if arm == .currentVisibleFirst { result.append(contentsOf: visible) }
+      result.append(contentsOf: ahead)
+      for row in ((first - behindRowCount)..<first).reversed() {
+        result.append(contentsOf: assets(inRows: row..<(row + 1)))
       }
-
-      switch arm {
-      case .control:
-        return []
-      case .currentVisibleFirst:
-        return visible + ahead + behind
-      case .aheadBehindFirst:
-        return ahead + behind + visible
-      case .futureOnly:
-        return ahead
-      }
+      if arm == .aheadBehindFirst { result.append(contentsOf: visible) }
+      return result
     }
 
-    private func assets(inRows rows: Range<Int>) -> [Asset] {
-      let lowerBound = rows.lowerBound * columnCount
-      let upperBound = rows.upperBound * columnCount
-      return Array(assets[lowerBound..<upperBound])
+    private func assets(inRows rows: Range<Int>) -> ArraySlice<Asset> {
+      let start = assets.startIndex
+      return assets[(start + rows.lowerBound * columnCount)..<(start + rows.upperBound * columnCount)]
     }
   }
 
@@ -96,16 +79,6 @@ struct ThumbnailScrollSamplePlan: Sendable {
     flingTransitionCount: Int,
     iterations: Int
   ) throws {
-    guard columnCount > 0, visibleRowCount > 0, aheadRowCount > 0, behindRowCount > 0,
-      flingTransitionCount > 0
-    else {
-      throw ThumbnailScrollBenchmarkError.invalidGrid
-    }
-    guard iterations > 0, iterations.isMultiple(of: ThumbnailScrollBenchmarkArm.allCases.count)
-    else {
-      throw ThumbnailScrollBenchmarkError.iterationsMustBeMultipleOfFour
-    }
-
     let required = try Self.requiredIdentifierCount(
       columnCount: columnCount,
       visibleRowCount: visibleRowCount,
@@ -121,18 +94,17 @@ struct ThumbnailScrollSamplePlan: Sendable {
       )
     }
 
-    let sampledAssets = Array(assets.prefix(required))
-    guard Set(sampledAssets.map(\.identifier)).count == sampledAssets.count else {
+    let sampledAssets = assets.prefix(required)
+    guard Set(sampledAssets.lazy.map(\.identifier)).count == required else {
       throw ThumbnailScrollBenchmarkError.duplicateAssetIdentifier
     }
+    let summary = Asset.summarize(sampledAssets)
+    sampledIdentifierCount = required
+    sampledIdentifierDigest = summary.digest
+    sampledImageCount = summary.images
+    sampledVideoCount = summary.videos
+    assetsPerAssignment = required / iterations / ThumbnailScrollBenchmarkArm.allCases.count
 
-    let totalRowCount = try Self.totalRowCount(
-      visibleRowCount: visibleRowCount,
-      aheadRowCount: aheadRowCount,
-      behindRowCount: behindRowCount,
-      flingTransitionCount: flingTransitionCount
-    )
-    let assignmentSize = try Self.multiplied(totalRowCount, columnCount)
     let recencyOrders: [[ThumbnailScrollBenchmarkArm]] = [
       [.control, .currentVisibleFirst, .aheadBehindFirst, .futureOnly],
       [.futureOnly, .control, .currentVisibleFirst, .aheadBehindFirst],
@@ -146,64 +118,29 @@ struct ThumbnailScrollSamplePlan: Sendable {
       [.futureOnly, .aheadBehindFirst, .currentVisibleFirst, .control],
     ]
 
-    var nextAssetIndex = 0
     var runs: [Run] = []
     runs.reserveCapacity(iterations * ThumbnailScrollBenchmarkArm.allCases.count)
-    for zeroBasedIteration in 0..<iterations {
-      var assignmentByArm: [ThumbnailScrollBenchmarkArm: (Int, Assignment)] = [:]
-      for (recencySlot, arm) in recencyOrders[zeroBasedIteration % recencyOrders.count].enumerated()
-      {
-        let endIndex = nextAssetIndex + assignmentSize
-        let assignmentAssets = Array(sampledAssets[nextAssetIndex..<endIndex])
-        nextAssetIndex = endIndex
-        var digest = StableIdentifierDigest()
-        for asset in assignmentAssets {
-          digest.add(asset.identifier)
-        }
-        assignmentByArm[arm] = (
-          recencySlot,
-          Assignment(
-            assets: assignmentAssets,
-            columnCount: columnCount,
-            visibleRowCount: visibleRowCount,
-            aheadRowCount: aheadRowCount,
-            behindRowCount: behindRowCount,
-            flingTransitionCount: flingTransitionCount,
-            identifierDigest: digest.signature,
-            imageCount: assignmentAssets.filter { $0.mediaType == .image }.count,
-            videoCount: assignmentAssets.filter { $0.mediaType == .video }.count
-          )
-        )
-      }
-
-      for (executionPosition, arm) in executionOrders[
-        zeroBasedIteration % executionOrders.count
-      ].enumerated() {
-        guard let (recencySlot, assignment) = assignmentByArm[arm] else {
+    for index in 0..<iterations {
+      let recency = recencyOrders[index % recencyOrders.count]
+      let execution = executionOrders[index % executionOrders.count]
+      for (position, arm) in execution.enumerated() {
+        guard let slot = recency.firstIndex(of: arm) else {
           preconditionFailure("Every benchmark arm must have one recency assignment")
         }
-        runs.append(
-          Run(
-            arm: arm,
-            iteration: zeroBasedIteration + 1,
-            recencySlot: recencySlot,
-            executionPosition: executionPosition,
-            assignment: assignment
-          )
-        )
+        let start = (index * recency.count + slot) * assetsPerAssignment
+        let sample = sampledAssets[start..<(start + assetsPerAssignment)]
+        let summary = Asset.summarize(sample)
+        let assignment = Assignment(
+          assets: sample, columnCount: columnCount, visibleRowCount: visibleRowCount,
+          aheadRowCount: aheadRowCount, behindRowCount: behindRowCount,
+          flingTransitionCount: flingTransitionCount, identifierDigest: summary.digest,
+          imageCount: summary.images, videoCount: summary.videos)
+        runs.append(Run(
+          arm: arm, iteration: index + 1, recencySlot: slot, executionPosition: position,
+          assignment: assignment))
       }
     }
-
-    var sampledDigest = StableIdentifierDigest()
-    for asset in sampledAssets {
-      sampledDigest.add(asset.identifier)
-    }
     self.runs = runs
-    sampledIdentifierCount = sampledAssets.count
-    sampledIdentifierDigest = sampledDigest.signature
-    sampledImageCount = sampledAssets.filter { $0.mediaType == .image }.count
-    sampledVideoCount = sampledAssets.filter { $0.mediaType == .video }.count
-    assetsPerAssignment = assignmentSize
   }
 
   static func requiredIdentifierCount(
@@ -214,26 +151,21 @@ struct ThumbnailScrollSamplePlan: Sendable {
     flingTransitionCount: Int,
     iterations: Int
   ) throws -> Int {
-    let rows = try totalRowCount(
-      visibleRowCount: visibleRowCount,
-      aheadRowCount: aheadRowCount,
-      behindRowCount: behindRowCount,
-      flingTransitionCount: flingTransitionCount
-    )
-    let assignmentSize = try multiplied(rows, columnCount)
-    let perIteration = try multiplied(assignmentSize, ThumbnailScrollBenchmarkArm.allCases.count)
-    return try multiplied(perIteration, iterations)
-  }
+    guard columnCount > 0, visibleRowCount > 0, aheadRowCount > 0, behindRowCount > 0,
+      flingTransitionCount > 0
+    else {
+      throw ThumbnailScrollBenchmarkError.invalidGrid
+    }
+    guard iterations > 0, iterations.isMultiple(of: ThumbnailScrollBenchmarkArm.allCases.count)
+    else {
+      throw ThumbnailScrollBenchmarkError.iterationsMustBeMultipleOfFour
+    }
 
-  private static func totalRowCount(
-    visibleRowCount: Int,
-    aheadRowCount: Int,
-    behindRowCount: Int,
-    flingTransitionCount: Int
-  ) throws -> Int {
-    let visibleWindowCount = try added(flingTransitionCount, 1)
-    let traversedVisibleRows = try multiplied(visibleRowCount, visibleWindowCount)
-    return try added(try added(behindRowCount, traversedVisibleRows), aheadRowCount)
+    let windows = try added(flingTransitionCount, 1)
+    let visibleRows = try multiplied(visibleRowCount, windows)
+    let rows = try added(try added(behindRowCount, visibleRows), aheadRowCount)
+    let perArm = try multiplied(rows, columnCount)
+    return try multiplied(try multiplied(perArm, ThumbnailScrollBenchmarkArm.allCases.count), iterations)
   }
 
   private static func added(_ left: Int, _ right: Int) throws -> Int {

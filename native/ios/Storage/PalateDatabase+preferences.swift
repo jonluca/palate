@@ -24,11 +24,11 @@ extension PalateDatabase {
     if !migrated, FileManager.default.fileExists(atPath: file.path) {
       let legacy = try SQLiteConnection(url: file, readOnly: true)
       let key = databaseURL.lastPathComponent.contains("_dev") ? "app-store-dev" : "app-store"
-      let hasTable = try !legacy.rows(
+      let hasTable = try legacy.hasRow(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage'"
-      ).isEmpty
+      )
       if hasTable,
-        let text = try legacy.rows("SELECT value FROM storage WHERE key=?", [.text(key)]).first?
+        let text = try legacy.first("SELECT value FROM storage WHERE key=?", [.text(key)])?
           .string("value")
       {
         guard let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
@@ -52,14 +52,14 @@ extension PalateDatabase {
     if onboarding == nil || scan == nil {
       let db = try open()
       let journalExists =
-        try db.rows(
+        try db.hasRow(
           """
           SELECT 1 WHERE EXISTS(SELECT 1 FROM visits)
             OR EXISTS(SELECT 1 FROM app_metadata WHERE key='photo_library_change_checkpoint'
               AND CASE WHEN json_valid(value) THEN json_type(value,'$.token')='text'
                 AND length(trim(json_extract(value,'$.token')))>0 ELSE 0 END)
           """
-        ).first != nil
+        )
       // Record an empty journal's incomplete state before the first scan can write partial visits.
       if onboarding == nil { defaults.set(journalExists, forKey: "hasCompletedOnboarding") }
       if scan == nil {

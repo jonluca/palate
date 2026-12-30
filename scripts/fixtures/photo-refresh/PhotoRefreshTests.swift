@@ -117,5 +117,52 @@ struct PhotoRefreshTests {
     }
     precondition(retried.map(\.assetId) == ["new"])
     print("Passed cancellation during food analysis, late result isolation and retry")
+    try await checkAnalysis(db, analyzer)
+  }
+
+  private static func checkAnalysis(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.execute(PalateSchema.pendingVisionIndex)
+      try $0.script(
+        """
+        ALTER TABLE photos ADD COLUMN allLabels TEXT;
+        INSERT INTO food_keywords(keyword,createdAt) VALUES(' plate ',1);
+        INSERT INTO visits(id,status,startTime,endTime,centerLat,centerLon) VALUES
+          ('small','pending',1,2,1,1),('skip','rejected',3,4,1,1),('large','confirmed',5,6,1,1);
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<136)
+        INSERT INTO photos(id,uri,creationTime,visitId)
+          SELECT 'p'||i,'file',i,CASE WHEN i<6 THEN 'small' WHEN i=6 THEN 'skip' ELSE 'large' END FROM n;
+        INSERT INTO automatic_photo_deep_scan_queue(assetId) SELECT id FROM photos WHERE creationTime<7;
+        """)
+    }
+    func run(_ scope: PhotoFoodAnalyzer.Scope) async throws -> PhotoFoodAnalyzer.Result {
+      try await analyzer.analyze(database: db, scope: scope, progress: { _, _ in }) { ids in
+        ids.reversed().compactMap { id in
+          guard id != "p0" else { return nil }  // Unavailable in Photos.
+          let label = id == "p1" || id == "p7" ? "PLATE" : "landscape"
+          return .success(.init(assetId: id, labels: [.init(identifier: label, confidence: 0.8)]))
+        }
+      }
+    }
+    let automatic = try await run(.automatic)
+    precondition(automatic.analyzed == 5 && automatic.failed == 1 && automatic.food == 1)
+    let attempt = try await db.read { try $0.first("SELECT attemptCount FROM automatic_photo_deep_scan_queue WHERE assetId='p0'") }
+    precondition(attempt?.int("attemptCount") == 1)
+    let retry = try await run(.visit("small"))
+    precondition(retry.analyzed == 0 && retry.failed == 1)
+    let queued = try await PhotoFoodAnalyzer.pendingCount(db, scope: .automatic)
+    precondition(queued == 0)
+    try await db.write { db in
+      let failed = try db.first("SELECT foodDetectionFailureCount n FROM photos WHERE id='p0'")
+      precondition(failed?.int("n") == 3)
+      try db.execute("UPDATE photos SET foodDetected=0 WHERE id='p6' AND foodDetected IS NULL")
+      precondition(db.changes == 1)
+    }
+    let quick = try await run(.quick)
+    let full = try await run(.all)
+    let positive = try await db.read { try $0.first("SELECT count(*) n FROM visits WHERE foodProbable=1") }
+    precondition(quick.analyzed == (PhotoAssetVisitFoodDetectionStrategy.resolve() == .rank3BulkTailV1 ? 1 : 26))
+    precondition(quick.analyzed + full.analyzed == 130 && quick.food == 1 && positive?.int("n") == 2)
+    print("Passed automatic exclusions, retry limits, quick sampling and multi-page food analysis")
   }
 }

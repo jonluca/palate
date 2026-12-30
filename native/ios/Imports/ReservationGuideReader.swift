@@ -4,7 +4,6 @@ import Foundation
 /// booking. A separate WAL reader keeps this occasional whole-guide pass off the journal actor.
 actor ReservationGuideReader {
   private struct Name {
-    let rowID: Int
     let raw: String
     let key: String?
   }
@@ -13,6 +12,7 @@ actor ReservationGuideReader {
   private var reader: SQLiteConnection?
   private var lastChange: Int?
   private var names: [Name] = []
+  private var unique: [String: Int] = [:]
 
   func read<T: Sendable>(
     _ requested: Set<String>, from database: PalateDatabase, url: URL,
@@ -29,12 +29,14 @@ actor ReservationGuideReader {
     return try reader.transaction(deferred: true) {
       // All writes, including guide replacements and review exclusions, come from other
       // connections. data_version and the final exclusion checks share this read snapshot.
-      let change = try reader.rows("PRAGMA main.data_version").first?.int("data_version")
+      let change = try reader.first("PRAGMA main.data_version")?.int("data_version")
       if lastChange == nil || lastChange != change {
         // Keep the prior allocation across unrelated journal saves. If interrupted, the
         // next read rescans every row before it uses this partially refreshed buffer.
         lastChange = nil
         var offset = 0
+        unique.removeAll(keepingCapacity: true)
+        var ambiguous = Set<String>()
         try reader.forEach(
           """
           SELECT rowid,name FROM michelin_restaurants WHERE datasetVersion IN (
@@ -47,36 +49,27 @@ actor ReservationGuideReader {
           // Reuse only identical input bytes. Some canonically equivalent Unicode names
           // have different keys under the journal's legacy normalization rules.
           if offset == names.count {
-            names.append(Name(rowID: rowID, raw: name, key: ReservationHistory.placeKey(name)))
+            names.append(Name(raw: name, key: ReservationHistory.placeKey(name)))
           } else if !names[offset].raw.utf8.elementsEqual(name.utf8) {
-            names[offset] = Name(rowID: rowID, raw: name, key: ReservationHistory.placeKey(name))
-          } else if names[offset].rowID != rowID {
-            names[offset] = Name(rowID: rowID, raw: name, key: names[offset].key)
+            names[offset] = Name(raw: name, key: ReservationHistory.placeKey(name))
+          }
+          if let key = names[offset].key, unique.updateValue(rowID, forKey: key) != nil {
+            ambiguous.insert(key)
           }
           offset += 1
         }
+        for key in ambiguous { unique[key] = nil }
         names.removeLast(names.count - offset)
         lastChange = change
       }
 
       var matches: [String: ProviderBooking.Match] = [:]
-      var ambiguous = Set<String>()
-      for entry in names {
-        guard let key = entry.key, requested.contains(key), !ambiguous.contains(key) else {
-          continue
-        }
-        guard
-          let row = try reader.rows(
-            "SELECT id,name,latitude,longitude,address,cuisine,award FROM michelin_restaurants WHERE rowid=?",
-            [.integer(Int64(entry.rowID))]
-          ).first, let match = ReservationHistory.guideMatch(row)
+      for key in requested {
+        guard let id = unique[key], let row = try reader.first(
+          "SELECT id,name,latitude,longitude,address,cuisine,award FROM michelin_restaurants WHERE rowid=?",
+          [.integer(Int64(id))])
         else { continue }
-        if matches[key] == nil {
-          matches[key] = match
-        } else {
-          matches[key] = nil
-          ambiguous.insert(key)
-        }
+        matches[key] = ReservationHistory.guideMatch(row)
       }
       try Task.checkCancellation()
       return try finish(reader, matches)

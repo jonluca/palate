@@ -1,6 +1,10 @@
 import Foundation
 
 final class ExportWriter {
+  enum Format: String, Sendable { case json, csv }
+  enum Filter: String, Sendable { case confirmed, pending, rejected, all }
+
+  private let encoder = JSONEncoder()
   private let file: FileHandle
   private let predicate: String
   private let arguments: [SQLValue]
@@ -9,10 +13,10 @@ final class ExportWriter {
   private let timeFormatter = DateFormatter()
   private let iso = ISO8601DateFormatter()
 
-  init(file: FileHandle, status: String) {
+  init(file: FileHandle, status: Filter) {
     self.file = file
-    predicate = status == "all" ? "1" : "v.status=?"
-    arguments = status == "all" ? [] : [.text(status)]
+    predicate = status == .all ? "1" : "v.status=?"
+    arguments = status == .all ? [] : [.text(status.rawValue)]
     dateFormatter.locale = Locale(identifier: "en_US_POSIX")
     dateFormatter.calendar = Calendar(identifier: .gregorian)
     dateFormatter.dateFormat = "yyyy-MM-dd"
@@ -35,7 +39,7 @@ final class ExportWriter {
 
   // SQLite's JSON encoder otherwise shortens REALs to 15 significant digits.
   private static func jsonNumber(_ column: String) -> String {
-    "json(CASE WHEN abs(\(column))<=1.7976931348623157e308 THEN printf('%!.17g',\(column)) END)"
+    "json(CASE WHEN \(column) BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 THEN printf('%!.17g',\(column)) END)"
   }
 
   private static func jsonLabels(_ column: String) -> String {
@@ -45,7 +49,7 @@ final class ExportWriter {
       SELECT 1 FROM json_each(\(column)) entry WHERE CASE WHEN entry.type='object' THEN
         json_type(entry.value,'$.label') IS NOT 'text' OR
         COALESCE(json_type(entry.value,'$.confidence') IN ('real','integer') AND
-          abs(json_extract(entry.value,'$.confidence'))<=1.7976931348623157e308,0)=0
+          json_extract(entry.value,'$.confidence') BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308,0)=0
         ELSE 1 END) THEN \(column) END END)
     """
   }
@@ -56,17 +60,36 @@ final class ExportWriter {
     'cuisine',r.cuisine,'priceLevel',r.priceLevel,'rating',\(jsonNumber("r.rating")),'notes',r.notes
     """
 
-  func write(_ db: SQLiteConnection, format: String, includePhotos: Bool) throws {
-    let isJSON = format == "json"
+  private static let visitFields = """
+    json_object('visitId',v.id,'status',v.status,'startTimestamp',v.startTime,'endTimestamp',v.endTime,
+      'foodProbable',json(CASE WHEN v.foodProbable=1 THEN 'true' ELSE 'false' END),
+      'notes',v.notes,'suggestedRestaurantId',v.suggestedRestaurantId,'awardAtVisit',v.awardAtVisit,
+      'exportedToCalendarId',v.exportedToCalendarId,
+      'updatedAt',strftime('%Y-%m-%dT%H:%M:%fZ',CAST(NULLIF(v.updatedAt,0) AS INTEGER)/1000.0,'unixepoch'),
+      'calendarEvent',json_object('id',v.calendarEventId,'title',v.calendarEventTitle,
+        'location',v.calendarEventLocation,'isAllDay',json(CASE WHEN v.calendarEventIsAllDay IS NULL THEN 'null'
+          WHEN v.calendarEventIsAllDay=0 THEN 'false' ELSE 'true' END)),
+      'restaurant',json(CASE WHEN r.id IS NULL THEN 'null' ELSE json_object(\(restaurantFields)) END)) data
+    """
+
+  // Keep the localized display strings and full-precision coordinates in Swift.
+  private struct DisplayFields: Encodable {
+    let visitDate, startTime, endTime, duration: String
+    let location: [String: Double]
+    let photoCount: Int
+  }
+
+  func write(_ db: SQLiteConnection, format: Format, includePhotos: Bool) throws {
+    let isJSON = format == .json
     if isJSON {
       let stats =
-        try db.rows(
+        try db.first(
           """
           SELECT json_object('totalVisits',COUNT(*),'confirmedVisits',COALESCE(SUM(status='confirmed'),0),
             'totalPhotos',COALESCE(SUM((SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id)),0),
             'uniqueRestaurants',COUNT(DISTINCT r.id)) stats FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId WHERE \(predicate)
           """, arguments
-        ).first?.string("stats") ?? "{}"
+        )?.string("stats") ?? "{}"
       try append("{\"exportedAt\":\"\(iso.string(from: Date()))\",\"stats\":\(stats),\"visits\":[")
     } else {
       try append(
@@ -74,15 +97,10 @@ final class ExportWriter {
       )
     }
     var first = true
-    let visitFields =
-      isJSON
-      ? """
-      v.*, CASE WHEN r.id IS NULL THEN 'null' ELSE json_object(\(Self.restaurantFields)) END restaurant
-      """
-      : "v.id,v.status,v.startTime,v.endTime,v.centerLat,v.centerLon,r.id resolvedRestaurantId,r.name restaurantName"
+    let fields = isJSON ? Self.visitFields : "v.status,r.id resolvedRestaurantId,r.name restaurantName"
     try db.forEach(
       """
-      SELECT \(visitFields),
+      SELECT v.id,v.startTime,v.endTime,v.centerLat,v.centerLon,\(fields),
         (SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id) exactCount
       FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId
       WHERE \(predicate) ORDER BY v.startTime DESC,v.id
@@ -97,18 +115,12 @@ final class ExportWriter {
     }
     if isJSON {
       try append("],\"restaurants\":[")
-      first = true
-      try db.forEach(
+      try writeObjects(db,
         """
         SELECT json_object(\(Self.restaurantFields),'visitCount',COUNT(v.id)) AS data
         FROM visits v JOIN restaurants r ON r.id=v.restaurantId WHERE \(predicate)
         GROUP BY r.id ORDER BY COUNT(v.id) DESC,r.rowid
-        """, arguments
-      ) { row in
-        if !first { try append(",") }
-        try append(row.string("data") ?? "null")
-        first = false
-      }
+        """, arguments)
       try append("]}")
     }
     try flush()
@@ -124,47 +136,35 @@ final class ExportWriter {
     let date = dateFormatter.string(from: start)
     let from = timeFormatter.string(from: start)
     let to = timeFormatter.string(from: end)
-    let minutes = Int(((endStamp - startStamp) / 60_000).rounded())
+    guard let minutes = Int(exactly: ((endStamp - startStamp) / 60_000).rounded()) else {
+      throw StorageError("Invalid visit duration.")
+    }
     let duration =
       minutes < 60
       ? "\(minutes) minutes"
       : (minutes.isMultiple(of: 60)
         ? "\(minutes / 60) hours" : "\(minutes / 60)h \(minutes % 60)m")
     let id = row.string("id") ?? ""
-    let status = row.string("status") ?? ""
     let count = row.int("exactCount") ?? 0
     let latitude = row.double("centerLat") ?? 0
     let longitude = row.double("centerLon") ?? 0
     if isJSON {
-      var fields: [String: Any] = [
-        "visitId": id, "status": status, "visitDate": date, "startTime": from, "endTime": to,
-        "duration": duration, "startTimestamp": startStamp, "endTimestamp": endStamp,
-        "location": ["latitude": latitude, "longitude": longitude], "photoCount": count,
-        "foodProbable": row.int("foodProbable") == 1,
-        "calendarEvent": [
-          "id": row.string("calendarEventId") as Any,
-          "title": row.string("calendarEventTitle") as Any,
-          "location": row.string("calendarEventLocation") as Any,
-          "isAllDay": row.int("calendarEventIsAllDay").map { $0 != 0 } as Any,
-        ],
-        "updatedAt": row.double("updatedAt").flatMap { $0 == 0 ? nil : $0 }.map {
-          iso.string(from: Date(timeIntervalSince1970: $0.rounded(.towardZero) / 1000))
-        } as Any,
-      ]
-      for key in ["notes", "suggestedRestaurantId", "awardAtVisit", "exportedToCalendarId"] {
-        fields[key] = row.string(key) as Any
-      }
-      let encoded = try JSONSerialization.data(withJSONObject: fields)
-      buffer.append(encoded.dropLast())
-      try append(",\"restaurant\":\(row.string("restaurant") ?? "null"),\"photos\":[")
-      if includePhotos { try writePhotos(db, visitID: id) }
+      let fields = DisplayFields(
+        visitDate: date, startTime: from, endTime: to, duration: duration,
+        location: ["latitude": latitude, "longitude": longitude], photoCount: count)
+      guard let data = row.string("data") else { throw StorageError("Invalid visit data.") }
+      buffer.append(contentsOf: data.utf8.dropLast())
+      buffer.append(UInt8(ascii: ","))
+      buffer.append(try encoder.encode(fields).dropFirst().dropLast())
+      try append(",\"photos\":[")
+      if includePhotos { try writeObjects(db, Self.photosSQL, [.text(id)]) }
       try append("]}")
     } else {
       let values = [
         date, from, to, duration,
         row.string("restaurantName").flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown",
         row.string("resolvedRestaurantId") ?? "",
-        status, String(count), String(format: "%.6f", latitude),
+        row.string("status") ?? "", String(count), String(format: "%.6f", latitude),
         String(format: "%.6f", longitude), id,
       ]
       try append(
@@ -184,11 +184,9 @@ final class ExportWriter {
     FROM photos WHERE visitId=? ORDER BY CASE WHEN foodDetected=1 THEN 0 WHEN foodDetected=0 THEN 1 ELSE 2 END, creationTime,id
     """
 
-  private func writePhotos(_ db: SQLiteConnection, visitID: String) throws {
+  private func writeObjects(_ db: SQLiteConnection, _ sql: String, _ arguments: [SQLValue]) throws {
     var first = true
-    try db.forEach(
-      Self.photosSQL, [.text(visitID)]
-    ) { row in
+    try db.forEach(sql, arguments) { row in
       try Task.checkCancellation()
       if !first { try append(",") }
       try append(row.string("data") ?? "null")

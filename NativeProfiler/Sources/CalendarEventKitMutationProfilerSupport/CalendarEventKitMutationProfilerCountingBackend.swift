@@ -6,11 +6,8 @@ final class CalendarEventKitMutationProfilerCountingBackend<
   private let backend: Backend
 
   private(set) var commitCallCount = 0
-  private(set) var discardCallCount = 0
-  private(set) var createdEventIdentifiers: [String] = []
+  private var createdEventIdentifiers: [String] = []
   private(set) var createdEventIdentifiersAtCommit: [String]?
-  private(set) var deletedEventIdentifiers: [String] = []
-  private(set) var deletedEventIdentifiersAtCommit: [String]?
 
   init(backend: Backend) {
     self.backend = backend
@@ -31,22 +28,16 @@ final class CalendarEventKitMutationProfilerCountingBackend<
   }
 
   func deleteEvent(_ request: CalendarDeleteMutation) throws -> CalendarDeleteMutationOutcome {
-    let outcome = try backend.deleteEvent(request)
-    if outcome == .deleted {
-      deletedEventIdentifiers.append(request.eventID)
-    }
-    return outcome
+    try backend.deleteEvent(request)
   }
 
   func commitBatch() throws {
     commitCallCount += 1
     createdEventIdentifiersAtCommit = createdEventIdentifiers
-    deletedEventIdentifiersAtCommit = deletedEventIdentifiers
     try backend.commitBatch()
   }
 
   func discardBatch() {
-    discardCallCount += 1
     backend.discardBatch()
   }
 }

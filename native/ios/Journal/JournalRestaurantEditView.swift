@@ -24,7 +24,7 @@ struct JournalRestaurantEditView: View {
           Button("Cancel") { dismiss() }
           Spacer()
           Button("Save") { save() }.fontWeight(.semibold).disabled(
-            saving || place.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            saving || importing != nil || place.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }.foregroundStyle(PalateStyle.blue)
       }.padding(16)
       Divider()
@@ -38,6 +38,7 @@ struct JournalRestaurantEditView: View {
         if !apiKey.isEmpty { beginSearch() }
       }
       .task(id: submission) { if search && submission != nil { await fetch() } }
+      .task(id: importing) { if let importing { await apply(importing) } }
       .modifier(JournalErrorModifier(message: $error))
   }
 
@@ -119,6 +120,10 @@ struct JournalRestaurantEditView: View {
     }
   }
   private func beginSearch() {
+    guard !apiKey.isEmpty else {
+      error = "Set a Google Maps API key in Settings to import restaurant details."
+      return
+    }
     query = place.name
     matches = []
     search = true
@@ -128,6 +133,7 @@ struct JournalRestaurantEditView: View {
     VStack(alignment: .leading, spacing: 16) {
       HStack {
         Button {
+          importing = nil
           search = false
           submission = nil
         } label: {
@@ -150,7 +156,7 @@ struct JournalRestaurantEditView: View {
       if !matches.isEmpty { caption("Select to import details") }
       ForEach(matches, id: \.placeID) { item in
         Button {
-          Task { await apply(item) }
+          importing = item.placeID
         } label: {
           HStack {
             VStack(alignment: .leading, spacing: 4) {
@@ -178,6 +184,7 @@ struct JournalRestaurantEditView: View {
     }
   }
   private func fetch() async {
+    importing = nil
     loading = true
     searchFailed = false
     matches = []
@@ -192,11 +199,13 @@ struct JournalRestaurantEditView: View {
       matches = results
     } catch { if !Task.isCancelled { searchFailed = true } }
   }
-  private func apply(_ match: JournalGooglePlaces.Place) async {
-    importing = match.placeID
-    defer { importing = nil }
+  private func apply(_ id: String) async {
+    defer { if importing == id { importing = nil } }
     do {
-      guard let detail = try await JournalGooglePlaces.shared.details(match.placeID, apiKey: apiKey) else { return }
+      guard let detail = try await JournalGooglePlaces.shared.details(id, apiKey: apiKey) else {
+        throw StorageError("No details were found for this restaurant.")
+      }
+      guard !Task.isCancelled, search, importing == id else { return }
       let found = JournalPlace(google: detail)
       place.name = found.name
       if !found.address.isEmpty { place.address = found.address }
@@ -205,11 +214,9 @@ struct JournalRestaurantEditView: View {
       if let price = detail.priceLevel { place.price = price }
       search = false
       submission = nil
-    } catch { self.error = error.localizedDescription }
-  }
-
-  private nonisolated static func trimmed(_ value: String) -> SQLValue {
-    JournalWrite.optional(value.trimmingCharacters(in: .whitespacesAndNewlines))
+    } catch {
+      if !Task.isCancelled, importing == id { self.error = error.localizedDescription }
+    }
   }
 
   private func save() {
@@ -219,20 +226,7 @@ struct JournalRestaurantEditView: View {
     Task {
       defer { saving = false }
       do {
-        try await store.database.write { db in
-          try JournalWrite.register(db, p)
-          try db.execute(
-            """
-            UPDATE restaurants SET name=?,latitude=?,longitude=?,address=?,cuisine=?,phone=?,website=?,priceLevel=?,notes=? WHERE id=?
-            """,
-            [
-              .text(p.name.trimmingCharacters(in: .whitespacesAndNewlines)), .real(p.latitude), .real(p.longitude),
-              Self.trimmed(p.address), Self.trimmed(p.cuisine),
-              Self.trimmed(p.phone), Self.trimmed(p.website),
-              p.price.map { .integer(Int64($0)) } ?? .null, Self.trimmed(p.notes),
-              .text(p.id),
-            ])
-        }
+        try await store.database.write { try JournalWrite.register($0, p, editing: true) }
         store.changed()
         dismiss()
       } catch { self.error = error.localizedDescription }

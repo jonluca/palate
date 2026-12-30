@@ -5,12 +5,11 @@ import SwiftUI
 struct OnboardingView: View {
   let finish: () -> Void
   @State private var page = 0
-  @State private var requestingPage: Int?
-  private var requesting: Bool { requestingPage == page }
+  @State private var requesting = false
   private struct Slide {
     let icon: String, color: Color, title: String, subtitle: String, body: String
   }
-  private let slides: [Slide] = [
+  private static let slides: [Slide] = [
     .init(
       icon: "camera.viewfinder", color: .orange, title: "Welcome to\nPalate",
       subtitle: "Your dining journal, automated",
@@ -56,8 +55,8 @@ struct OnboardingView: View {
           ], startPoint: .topLeading, endPoint: .bottomTrailing
         ).ignoresSafeArea()
         TabView(selection: $page) {
-          ForEach(slides.indices, id: \.self) { index in
-            let slide = slides[index]
+          ForEach(Self.slides.indices, id: \.self) { index in
+            let slide = Self.slides[index]
             let custom = index == 3
             ScrollView {
               VStack(spacing: 8) {
@@ -91,11 +90,11 @@ struct OnboardingView: View {
         }.tabViewStyle(.page(indexDisplayMode: .never)).padding(.bottom, 148)
         VStack(spacing: 14) {
           HStack {
-            Text("STEP \(page + 1) OF \(slides.count)").font(.caption.bold()).tracking(0.8)
+            Text("STEP \(page + 1) OF \(Self.slides.count)").font(.caption.bold()).tracking(0.8)
               .foregroundStyle(.white.opacity(0.64))
             Spacer()
             HStack(spacing: 8) {
-              ForEach(slides.indices, id: \.self) { i in
+              ForEach(Self.slides.indices, id: \.self) { i in
                 Capsule().fill(i == page ? .white : .white.opacity(0.3)).frame(
                   width: i == page ? 24 : 7, height: i == page ? 8 : 7)
               }
@@ -109,7 +108,7 @@ struct OnboardingView: View {
               if requesting {
                 ProgressView().tint(.white)
               } else {
-                Text(page == slides.count - 1 ? "Get Started" : "Continue").font(.headline)
+                Text(page == Self.slides.count - 1 ? "Get Started" : "Continue").font(.headline)
               }
             }
             .frame(maxWidth: .infinity, minHeight: 54).background(
@@ -124,7 +123,7 @@ struct OnboardingView: View {
       }.buttonStyle(.plain)
         #if DEBUG
           .overlay(alignment: .topTrailing) {
-            if page < slides.count - 1 {
+            if page < Self.slides.count - 1 {
               Button("Skip", action: finish).padding().background(.ultraThinMaterial, in: .capsule)
               .padding(12)
             }
@@ -134,10 +133,10 @@ struct OnboardingView: View {
   }
   private func next() {
     guard !requesting else { return }
+    let original = page
+    requesting = true
     Task {
-      let original = page
-      requestingPage = original
-      defer { if requestingPage == original { requestingPage = nil } }
+      defer { requesting = false }
       if original == 1 && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
         _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
       }
@@ -148,7 +147,7 @@ struct OnboardingView: View {
         }
       }
       guard page == original else { return }
-      if original == slides.count - 1 { finish() } else { withAnimation { page += 1 } }
+      if original == Self.slides.count - 1 { finish() } else { withAnimation { page += 1 } }
     }
   }
 }

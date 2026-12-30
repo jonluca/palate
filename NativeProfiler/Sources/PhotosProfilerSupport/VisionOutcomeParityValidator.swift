@@ -10,12 +10,11 @@ enum VisionOutcomeParityValidator {
       baseline: [PhotoAssetClassificationOutcome],
       pipeline: [PhotoAssetClassificationOutcome]
     ) {
-      let comparison = VisionOutcomeParityValidator.compare(
-        baseline: baseline,
-        pipeline: pipeline
-      )
-      mismatchCount += comparison.mismatchCount
-      comparedAssetCount += comparison.comparedAssetCount
+      comparedAssetCount += min(baseline.count, pipeline.count)
+      mismatchCount += abs(baseline.count - pipeline.count)
+      for (first, second) in zip(baseline, pipeline) where !exactlyEqual(first, second) {
+        mismatchCount += 1
+      }
       comparisonRuns += 1
     }
 
@@ -38,34 +37,22 @@ enum VisionOutcomeParityValidator {
     return accumulator.validation
   }
 
-  private static func compare(
-    baseline: [PhotoAssetClassificationOutcome],
-    pipeline: [PhotoAssetClassificationOutcome]
-  ) -> (mismatchCount: Int, comparedAssetCount: Int) {
-    let comparedAssetCount = min(baseline.count, pipeline.count)
-    var mismatchCount = abs(baseline.count - pipeline.count)
-    for index in 0..<comparedAssetCount where !exactlyEqual(baseline[index], pipeline[index]) {
-      mismatchCount += 1
-    }
-    return (mismatchCount, comparedAssetCount)
-  }
-
   private static func exactlyEqual(
     _ baseline: PhotoAssetClassificationOutcome,
     _ pipeline: PhotoAssetClassificationOutcome
   ) -> Bool {
-    guard baseline.assetId == pipeline.assetId else {
+    guard baseline.assetId.utf8.elementsEqual(pipeline.assetId.utf8) else {
       return false
     }
     switch (baseline, pipeline) {
     case (.failure(_, let firstMessage), .failure(_, let secondMessage)):
-      return firstMessage == secondMessage
+      return firstMessage.utf8.elementsEqual(secondMessage.utf8)
     case (.success(let first), .success(let second)):
       guard first.labels.count == second.labels.count else {
         return false
       }
       return zip(first.labels, second.labels).allSatisfy { firstLabel, secondLabel in
-        firstLabel.identifier == secondLabel.identifier
+        firstLabel.identifier.utf8.elementsEqual(secondLabel.identifier.utf8)
           && firstLabel.confidence.bitPattern == secondLabel.confidence.bitPattern
       }
     default:

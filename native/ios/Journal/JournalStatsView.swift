@@ -78,7 +78,7 @@ struct JournalStatsView: View {
                   .padding(6).background(
                     .mint.opacity(0.15), in: .capsule)
               }
-              JournalStatsGraphic { JournalStatsMap(points: mapPoints(s)) { restaurant = $0 } }
+              JournalStatsGraphic { JournalStatsMap(points: s.pins) { restaurant = $0 } }
                 .frame(height: 220).clipShape(.rect(cornerRadius: 16))
                 .overlay(alignment: .topTrailing) {
                   Button {
@@ -128,7 +128,7 @@ struct JournalStatsView: View {
         }
       ) {
         if let stats {
-          ExpandedJournalStatsMap(points: mapPoints(stats)) { id in
+          ExpandedJournalStatsMap(points: stats.pins) { id in
             expandedSelection = id
             expandedMap = false
           }
@@ -154,12 +154,6 @@ struct JournalStatsView: View {
   @ViewBuilder private var options: some View {
     Text("All Time").tag(0)
     ForEach(years, id: \.self) { Text(String($0)).tag($0) }
-  }
-  private func mapPoints(_ s: JournalStats) -> [JournalStats.Destination] {
-    s.restaurants.values.filter(\.isMapPoint).sorted {
-      $0.count == $1.count
-        ? ($0.name == $1.name ? $0.id < $1.id : $0.name < $1.name) : $0.count > $1.count
-    }
   }
   private func yearly(_ s: JournalStats) -> some View {
     JournalStatsPanels.panel("Yearly Highlights", "calendar", .blue) {
@@ -219,28 +213,28 @@ struct JournalStatsView: View {
   }
   private func facts(_ s: JournalStats) -> some View {
     JournalStatsPanels.panel("Fun Facts", "sparkles", JournalStatsPanels.amber) {
-      if let hour = s.hours.sorted(by: {
+      if let hour = s.hours.min(by: {
         $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
-      }).first, let date = Calendar.current.date(from: .init(hour: hour.key)) {
+      }), let date = Calendar.current.date(from: .init(hour: hour.key)) {
         fact(
           "Peak Dining Hour", date.formatted(.dateTime.hour()), JournalStats.visitCount(hour.value) + " at this time",
           "clock.fill", .cyan)
       }
-      if let month = s.months.sorted(by: {
+      if let month = s.months.min(by: {
         $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
-      }).first {
+      }) {
         fact(
           "Busiest Month", month.key.formatted(.dateTime.month(.wide).year()),
           JournalStats.visitCount(month.value), "calendar", .pink)
       }
-      if let day = s.days.sorted(by: {
+      if let day = s.days.min(by: {
         $0.value == $1.value ? $0.key > $1.key : $0.value > $1.value
-      }).first, (1...7).contains(day.key) {
+      }), (1...7).contains(day.key) {
         fact(
           "Favorite Day", Calendar.current.weekdaySymbols[day.key - 1], JournalStats.visitCount(day.value),
           "sun.max.fill", .blue)
       }
-      if let c = JournalStats.ranking(s.cuisines).first {
+      if let c = s.topCuisines.first {
         fact("Signature Cuisine", c.label, JournalStats.visitCount(c.count), "fork.knife", .pink)
       }
       if let c = s.topCities.first {
@@ -298,7 +292,7 @@ struct JournalStatsView: View {
       }
       try Task.checkCancellation()
       guard y == year && r == store.revision else { return }
-      if cache.count > 5 { cache = cache[0].map { [0: $0] } ?? [:] }
+      if cache.count >= 5 { cache = cache[0].map { [0: $0] } ?? [:] }
       if let availableYears {
         years = availableYears
         if !years.contains(y) {

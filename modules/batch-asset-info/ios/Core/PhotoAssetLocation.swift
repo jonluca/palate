@@ -27,20 +27,9 @@ public struct PhotoAssetLocation: Sendable {
   }
 
   init?(_ location: CLLocation?) {
-    guard let location else {
-      return nil
-    }
-
-    guard let validated = PhotoAssetLocation(
-      latitude: location.coordinate.latitude,
-      longitude: location.coordinate.longitude,
-      altitude: location.altitude,
-      speed: location.speed,
-      heading: location.course
-    ) else {
-      return nil
-    }
-
-    self = validated
+    guard let location else { return nil }
+    self.init(
+      latitude: location.coordinate.latitude, longitude: location.coordinate.longitude,
+      altitude: location.altitude, speed: location.speed, heading: location.course)
   }
 }

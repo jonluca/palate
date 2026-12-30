@@ -43,8 +43,9 @@ struct JournalReviewCard: View {
           VStack(alignment: .leading, spacing: 12) {
             HStack {
               VStack(alignment: .leading, spacing: 2) {
-                Text(formattedDate).font(.subheadline.weight(.medium))
-                Text("\(formattedTime) • \(visit.photoCount.formatted()) photos")
+                Text(JournalVisitRow.day(visit.start, in: visit.timeZone)).font(.subheadline.weight(.medium))
+                let time = visit.allDay ? "All day" : JournalVisitRow.time(visit.start, in: visit.timeZone)
+                Text("\(time) • \(visit.photoCount.formatted()) photos")
                   .font(.footnote).foregroundStyle(PalateStyle.muted)
               }
               Spacer(minLength: 5)
@@ -139,19 +140,6 @@ struct JournalReviewCard: View {
   private struct MapRequest: Equatable {
     let snapshot: ObjectIdentifier
     let enabled: Bool
-  }
-
-  private var formattedDate: String {
-    var style = Date.FormatStyle(date: .abbreviated, time: .omitted)
-    style.locale = JournalVisitRow.displayLocale
-    style.timeZone = visit.timeZone ?? .current
-    return visit.start.formatted(style)
-  }
-  private var formattedTime: String {
-    var style = Date.FormatStyle(date: .omitted, time: .shortened)
-    style.locale = JournalVisitRow.displayLocale
-    style.timeZone = visit.timeZone ?? .current
-    return visit.start.formatted(style)
   }
 
   private func badge(_ text: String, symbol: String? = nil, color: Color) -> some View {

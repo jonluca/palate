@@ -1,6 +1,7 @@
 import Foundation
 
 public enum InitialImageBenchmarkError: Error, Equatable, Sendable {
+  case invalidSampleSize
   case sampleSizeOverflow
   case insufficientImageAssets(required: Int, available: Int)
   case duplicateAssetIdentifier
@@ -10,6 +11,8 @@ public enum InitialImageBenchmarkError: Error, Equatable, Sendable {
 extension InitialImageBenchmarkError: LocalizedError {
   public var errorDescription: String? {
     switch self {
+    case .invalidSampleSize:
+      return "Specify at least one image count and use positive image and iteration counts."
     case .sampleSizeOverflow:
       return "The requested initial-image sample size is too large."
     case .insufficientImageAssets(let required, let available):

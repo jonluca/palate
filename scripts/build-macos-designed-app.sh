@@ -1,9 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
+ROOT_DIR="${0:A:h:h}"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 if [[ ! -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ]]; then
@@ -20,16 +18,13 @@ IPHONEOS_DEPLOYMENT_TARGET="${PALATE_IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 TARGETED_DEVICE_FAMILY="1,2"
 DERIVED_DATA_PATH="${PALATE_DERIVED_DATA_PATH:-$ROOT_DIR/.build/xcode-macos-$CONFIGURATION-$CODE_SIGNING_ALLOWED}"
 CONFIGURATION_PRODUCTS_PATH="$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION-iphoneos"
-typeset -a provisioning_arguments
-provisioning_arguments=()
-typeset -a code_signing_arguments
-code_signing_arguments=()
+build_options=()
 if [[ "${PALATE_ALLOW_PROVISIONING_UPDATES:-0}" == "1" ]]; then
-  provisioning_arguments+=("-allowProvisioningUpdates")
+  build_options+=("-allowProvisioningUpdates")
 fi
 
 if [[ "$CODE_SIGNING_ALLOWED" == "NO" ]]; then
-  code_signing_arguments+=("CODE_SIGNING_ALLOWED=NO")
+  build_options+=("CODE_SIGNING_ALLOWED=NO")
 elif [[ "$CODE_SIGNING_ALLOWED" != "YES" ]]; then
   print -u2 "PALATE_CODE_SIGNING_ALLOWED must be YES or NO"
   exit 1
@@ -44,8 +39,7 @@ cd "$ROOT_DIR"
   -derivedDataPath "$DERIVED_DATA_PATH" \
   "IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET" \
   "TARGETED_DEVICE_FAMILY=$TARGETED_DEVICE_FAMILY" \
-  "${code_signing_arguments[@]}" \
-  "${provisioning_arguments[@]}" \
+  "${build_options[@]}" \
   build \
   -quiet
 
@@ -54,7 +48,7 @@ if [[ ! -d "$APP_PATH" ]]; then
   print -u2 "The requested $CONFIGURATION app was not built at $APP_PATH"
   exit 1
 fi
-if [[ ! -s "$APP_PATH/Palate" ]]; then
+if [[ ! -s "$APP_PATH/Palate" || ! -x "$APP_PATH/Palate" ]]; then
   print -u2 "Built app is missing its executable at $APP_PATH/Palate"
   exit 1
 fi
@@ -73,16 +67,12 @@ case "$UIDEVICE_FAMILIES_JSON" in
     exit 1
     ;;
 esac
-PHOTO_USAGE_DESCRIPTION="$(/usr/bin/plutil -extract NSPhotoLibraryUsageDescription raw -o - "$INFO_PLIST" 2>/dev/null || true)"
-if [[ -z "$PHOTO_USAGE_DESCRIPTION" ]]; then
-  print -u2 "Built app is missing NSPhotoLibraryUsageDescription"
-  exit 1
-fi
-CALENDAR_USAGE_DESCRIPTION="$(/usr/bin/plutil -extract NSCalendarsFullAccessUsageDescription raw -o - "$INFO_PLIST" 2>/dev/null || true)"
-if [[ -z "$CALENDAR_USAGE_DESCRIPTION" ]]; then
-  print -u2 "Built app is missing NSCalendarsFullAccessUsageDescription"
-  exit 1
-fi
+for key in NSPhotoLibraryUsageDescription NSCalendarsFullAccessUsageDescription; do
+  if [[ -z "$(/usr/bin/plutil -extract "$key" raw -expect string -o - "$INFO_PLIST" 2>/dev/null || true)" ]]; then
+    print -u2 "Built app is missing $key"
+    exit 1
+  fi
+done
 
 if [[ "$CODE_SIGNING_ALLOWED" == "YES" ]]; then
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_PATH"

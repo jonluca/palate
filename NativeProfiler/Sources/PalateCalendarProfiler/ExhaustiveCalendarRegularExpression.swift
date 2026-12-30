@@ -1,6 +1,6 @@
 import Foundation
 
-struct ExhaustiveCalendarRegularExpression: @unchecked Sendable {
+struct ExhaustiveCalendarRegularExpression: Sendable {
   private let expression: NSRegularExpression
 
   init(_ pattern: String, options: NSRegularExpression.Options = []) {

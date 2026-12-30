@@ -4,12 +4,8 @@ internal enum CalendarNameNormalizer {
   private static let emojiPattern = CalendarMatchingRegularExpression(
     #"\p{Emoji_Presentation}|\p{Extended_Pictographic}"#
   )
-  private static let apostropheStylePattern = CalendarMatchingRegularExpression(#"['’`´ʼʻ]"#)
-  private static let dashPattern = CalendarMatchingRegularExpression(#"[–—−‐‑‒―]"#)
   private static let ampersandPattern = CalendarMatchingRegularExpression(#"\s*&\s*"#)
-  private static let possessivePattern = CalendarMatchingRegularExpression(
-    #"'s(?=$|[^A-Za-z0-9_])"#)
-  private static let apostrophePattern = CalendarMatchingRegularExpression("'")
+  private static let apostrophePattern = CalendarMatchingRegularExpression(#"['’`´ʼʻ]"#)
   private static let nonASCIIWordPattern = CalendarMatchingRegularExpression(
     #"[^A-Za-z0-9_\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]"#
   )
@@ -84,10 +80,7 @@ internal enum CalendarNameNormalizer {
 
     var result = deburr(value).lowercased()
     result = emojiPattern.replacingMatches(in: result)
-    result = apostropheStylePattern.replacingMatches(in: result, with: "'")
-    result = dashPattern.replacingMatches(in: result, with: " ")
     result = ampersandPattern.replacingMatches(in: result, with: " and ")
-    result = possessivePattern.replacingMatches(in: result, with: "s")
     result = apostrophePattern.replacingMatches(in: result)
     result = nonASCIIWordPattern.replacingMatches(in: result, with: " ")
     result = whitespacePattern.replacingMatches(in: result, with: " ")

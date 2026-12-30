@@ -2,7 +2,6 @@ import Foundation
 
 public final class PhotoAssetThumbnailRequestToken: @unchecked Sendable {
   private let lock = NSLock()
-  private var cancelled = false
   private var cancellationHandler: (@Sendable () -> Void)?
 
   init(cancellationHandler: @escaping @Sendable () -> Void) {
@@ -10,23 +9,14 @@ public final class PhotoAssetThumbnailRequestToken: @unchecked Sendable {
   }
 
   public var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return cancelled
+    lock.withLock { cancellationHandler == nil }
   }
 
   public func cancel() {
-    let handler: (@Sendable () -> Void)?
-    lock.lock()
-    if cancelled {
-      handler = nil
-    } else {
-      cancelled = true
-      handler = cancellationHandler
-      cancellationHandler = nil
+    let handler = lock.withLock {
+      defer { cancellationHandler = nil }
+      return cancellationHandler
     }
-    lock.unlock()
-
     handler?()
   }
 }

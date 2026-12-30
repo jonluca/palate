@@ -106,7 +106,6 @@ import SwiftUI
         }.padding(.vertical, 4)
         Divider()
       }
-
     }
   }
 
@@ -137,7 +136,7 @@ import SwiftUI
               if interactive {
                 JournalStatsAwardRow(name: name, places: places).id("\(year)/\(name)")
               } else {
-                JournalStatsAwardRow.label(name, places, false, nil).padding(.vertical, 8)
+                JournalStatsAwardRow.label(name, places, nil).padding(.vertical, 8)
               }
               Divider()
             }
@@ -161,7 +160,7 @@ import SwiftUI
   }
   var locations: some View {
     Self.panel("Your Dining World", "globe.americas.fill", .mint) {
-      PalateWrapLayout(spacing: 8) {
+      PalateWrapLayout {
         ForEach(stats.topCountries) { item in
           HStack(spacing: 5) {
             Text(item.label)
@@ -185,8 +184,8 @@ import SwiftUI
   }
   var cuisines: some View {
     Self.panel("Favorite Cuisines", "fork.knife", .pink) {
-      PalateWrapLayout(spacing: 8) {
-        ForEach(JournalStats.ranking(stats.cuisines).prefix(5)) { tag($0) }
+      PalateWrapLayout {
+        ForEach(stats.topCuisines) { tag($0) }
       }
     }
   }
@@ -277,7 +276,7 @@ import SwiftUI
   }
   var seasonal: some View {
     let seasons = stats.seasonTotals
-    let maximum = max(1, seasons.map(\.count).max() ?? 0)
+    let maximum = max(1, seasons.lazy.map(\.count).max() ?? 0)
     let symbols = ["snowflake", "camera.macro", "sun.max.fill", "leaf.fill"]
     let colors: [Color] = [.cyan, .mint, Self.amber, .orange]
     func percent(_ count: Int) -> String {

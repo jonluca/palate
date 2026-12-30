@@ -127,9 +127,9 @@ struct JournalMapView: View {
     positioned = true
     do {
       let p = try await store.database.read { db in
-        try db.rows(
+        try db.first(
           "SELECT r.* FROM visits v JOIN restaurants r ON r.id=v.restaurantId WHERE v.status='confirmed' GROUP BY r.id ORDER BY coalesce(max(v.updatedAt),max(v.startTime)) DESC,max(v.startTime) DESC,r.id LIMIT 1"
-        ).first.map(JournalPlace.init)
+        ).map(JournalPlace.init)
       }
       if let p {
         camera = .region(

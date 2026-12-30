@@ -10,6 +10,22 @@ import MapKit
   private var cache = [Coordinate: (Date, [JournalPlace])]()
   private var running = [Coordinate: Task<[JournalPlace], Error>]()
 
+  static func locality(_ location: CLLocation) async -> String? {
+    if #available(iOS 26, macOS 26, *) {
+      guard let request = MKReverseGeocodingRequest(location: location),
+        let item = try? await request.mapItems.first else { return nil }
+      return item.addressRepresentations?.cityWithContext ?? item.address?.shortAddress
+        ?? item.addressRepresentations?.regionName
+    } else {
+      guard let mark = try? await CLGeocoder().reverseGeocodeLocation(location).first else { return nil }
+      let parts = [
+        mark.subAdministrativeArea ?? mark.thoroughfare ?? mark.subLocality,
+        mark.locality ?? mark.administrativeArea,
+      ].compactMap { $0 }.filter { !$0.isEmpty }
+      return parts.isEmpty ? mark.country : parts.joined(separator: ", ")
+    }
+  }
+
   func places(latitude: Double, longitude: Double) async throws -> [JournalPlace] {
     let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     guard CLLocationCoordinate2DIsValid(center) else { return [] }
@@ -62,8 +78,33 @@ import MapKit
 
   // Names written entirely in scripts the matcher strips still have distinct identities.
   nonisolated static func nameKey(_ name: String) -> String {
-    let normalized = PreparedReviewName.restaurant(name).fuzzy
+    let normalized = CalendarMatchName.restaurant(name).fuzzy
     return normalized.isEmpty ? "literal:" + name.lowercased() : "normalized:" + normalized
+  }
+
+  nonisolated static func extraPlaces(_ maps: [JournalPlace], near guide: [JournalPlace]) -> [JournalPlace] {
+    guard !maps.isEmpty else { return [] }
+    let names = Set(guide.map { nameKey($0.name) })
+    return maps.filter { item in
+      !names.contains(nameKey(item.name)) && !guide.contains { distance($0, item) < 30 }
+    }
+  }
+
+  private nonisolated static func distance(_ a: JournalPlace, _ b: JournalPlace) -> Double {
+    SQLiteConnection.meters(a.latitude, a.longitude, b.latitude, b.longitude)
+  }
+
+  // A remote search can find another branch, even in a different country. Only
+  // substitute a same-name Michelin result if it is near the actual map pin.
+  nonisolated static func preferGuide(_ guide: [JournalPlace], for results: [JournalPlace]) -> [JournalPlace] {
+    let byName = Dictionary(grouping: guide.filter { $0.id.hasPrefix("michelin-") }) { nameKey($0.name) }
+    var seen = Set<String>()
+    return results.compactMap { place in
+      let candidates = byName[nameKey(place.name)] ?? []
+      let closest = candidates.min { distance($0, place) < distance($1, place) }
+      let chosen = closest.flatMap { distance($0, place) <= 200 ? $0 : nil } ?? place
+      return seen.insert(chosen.id).inserted ? chosen : nil
+    }
   }
 
   nonisolated static func options(guide: [JournalPlace], maps: [JournalPlace], visit: JournalVisit)
@@ -72,26 +113,15 @@ import MapKit
     guard !guide.isEmpty || !maps.isEmpty else { return Options(places: [], recommended: nil) }
     let center = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
     let guideIDs = Set(guide.map(\.id))
-    let guideNames = maps.isEmpty ? [] : Set(guide.map { nameKey($0.name) })
-    let extra = maps.filter { item in
-      !guideNames.contains(nameKey(item.name))
-        && !guide.contains { place in
-          let dy = (place.latitude - item.latitude) * 111_000
-          let dx = (place.longitude - item.longitude) * 111_000 * cos(place.latitude * .pi / 180)
-          return hypot(dx, dy) < 30
-        }
-    }
-    let event = visit.event.flatMap { $0.isEmpty ? nil : PreparedReviewName.event($0) }
+    let extra = extraPlaces(maps, near: guide)
+    let event = visit.event.flatMap { $0.isEmpty ? nil : CalendarMatchName.event($0) }
     let ranked = (guide + extra).map { place in
       var exact = false
       var fuzzy = false
       if let event {
-        let name = PreparedReviewName.restaurant(place.name)
-        exact = CalendarRestaurantNameMatcher.isExactMatch(
-          normalizedCalendar: event.exact, cleanedRestaurant: name.stripped,
-          normalizedRestaurant: name.exact)
-        fuzzy = CalendarRestaurantNameMatcher.isFuzzyMatch(
-          normalizedFirst: name.fuzzy, normalizedSecond: event.fuzzy)
+        let name = CalendarMatchName.restaurant(place.name)
+        exact = event.matchesExactly(name)
+        fuzzy = event.matchesFuzzily(name)
       }
       return (
         place: place, exact: exact, fuzzy: fuzzy, guide: guideIDs.contains(place.id),

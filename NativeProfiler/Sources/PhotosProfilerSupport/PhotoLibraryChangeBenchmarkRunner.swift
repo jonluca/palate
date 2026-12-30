@@ -22,7 +22,10 @@ public struct PhotoLibraryChangeBenchmarkRunner {
   public init() {}
 
   public func run(databasePath: String) async throws -> Report {
-    let status = await PhotoLibraryAuthorization.requestIfNeeded(timeoutMilliseconds: 1_000)
+    try PhotoAssetDatabaseIndex.validatePath(databasePath)
+    let status = await PhotoLibraryAuthorization.requestIfNeeded(
+      timeoutMilliseconds: ProfilerArguments.defaultAuthorizationTimeoutMilliseconds)
+    try Task.checkCancellation()
     guard PhotoLibraryAuthorization.permitsReading(status) else {
       throw PhotosProfilerError.photoLibraryAccessUnavailable(status: PhotoLibraryAuthorization.name(for: status))
     }

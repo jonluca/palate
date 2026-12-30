@@ -7,14 +7,24 @@ import Foundation
 
 public final class CalendarEventKitMutationBackend: CalendarBatchMutationBackend {
   private let eventStore: EKEventStore
-  private var exportCalendar: EKCalendar?
-  private var exportTimeZone: TimeZone?
+  private let deletionCalendarID: String?
+  private let singleEventsOnly: Bool
+  private var destination: (calendar: EKCalendar, timeZone: TimeZone)?
 
-  public init(eventStore: EKEventStore = EKEventStore()) {
+  public convenience init(eventStore: EKEventStore = EKEventStore()) {
+    self.init(eventStore: eventStore, singleEventsOnly: false)
+  }
+
+  public init(
+    eventStore: EKEventStore, restrictingDeletesTo calendarID: String? = nil, singleEventsOnly: Bool
+  ) {
     self.eventStore = eventStore
+    deletionCalendarID = calendarID
+    self.singleEventsOnly = singleEventsOnly
   }
 
   public func prepareCreateBatch(calendarID: String, timeZoneID: String) throws {
+    destination = nil
     try requireCalendarAccess()
     guard let calendar = eventStore.calendar(withIdentifier: calendarID) else {
       throw CalendarEventKitMutationError.calendarNotFound(calendarID)
@@ -29,27 +39,27 @@ public final class CalendarEventKitMutationBackend: CalendarBatchMutationBackend
       throw CalendarEventKitMutationError.calendarNotWritable(calendarID)
     }
 
-    exportCalendar = calendar
-    exportTimeZone = timeZone
+    destination = (calendar, timeZone)
   }
 
   public func prepareDeleteBatch() throws {
+    destination = nil
     try requireCalendarAccess()
   }
 
   public func createExportEvent(_ request: CalendarExportMutation) throws -> String {
-    guard let exportCalendar, let exportTimeZone else {
+    guard let destination else {
       throw CalendarEventKitMutationError.backendNotPrepared
     }
 
     let event = EKEvent(eventStore: eventStore)
-    event.calendar = exportCalendar
+    event.calendar = destination.calendar
     event.title = request.title
     event.startDate = Date(timeIntervalSince1970: request.startMs / 1_000)
     event.endDate = Date(timeIntervalSince1970: request.endMs / 1_000)
     event.location = request.location
     event.notes = request.notes
-    event.timeZone = exportTimeZone
+    event.timeZone = destination.timeZone
     event.isAllDay = false
     event.alarms = []
     event.recurrenceRules = nil
@@ -75,6 +85,12 @@ public final class CalendarEventKitMutationBackend: CalendarBatchMutationBackend
       return .alreadyAbsent
     }
 
+    if let deletionCalendarID, event.calendar?.calendarIdentifier != deletionCalendarID {
+      throw CalendarEventKitMutationError.eventDeleteFailed("The event is outside the selected calendar.")
+    }
+    if singleEventsOnly && (event.hasRecurrenceRules || event.isDetached) {
+      throw CalendarEventKitMutationError.eventDeleteFailed("The event is now part of a series.")
+    }
     let span: EKSpan = request.futureEvents ? .futureEvents : .thisEvent
     do {
       try eventStore.remove(event, span: span, commit: false)
@@ -93,6 +109,7 @@ public final class CalendarEventKitMutationBackend: CalendarBatchMutationBackend
   }
 
   public func discardBatch() {
+    destination = nil
     eventStore.reset()
   }
 
@@ -118,19 +135,20 @@ public final class CalendarEventKitMutationBackend: CalendarBatchMutationBackend
     }
 
     let instanceStart = Date(timeIntervalSince1970: instanceStartMs / 1_000)
-    if firstEvent.startDate.compare(instanceStart) == .orderedSame {
+    if firstEvent.startDate == instanceStart {
       return firstEvent
     }
 
-    let endDate = instanceStart.addingTimeInterval(2_592_000)
+    guard let calendar = firstEvent.calendar else { return nil }
+    // The requested occurrence must start at this exact instant.
     let predicate = eventStore.predicateForEvents(
-      withStart: instanceStart,
-      end: endDate,
-      calendars: [firstEvent.calendar]
+      withStart: instanceStart.addingTimeInterval(-1),
+      end: instanceStart.addingTimeInterval(1),
+      calendars: [calendar]
     )
     return eventStore.events(matching: predicate).first { candidate in
       candidate.calendarItemIdentifier == firstEvent.calendarItemIdentifier
-        && candidate.startDate.compare(instanceStart) == .orderedSame
+        && candidate.startDate == instanceStart
     }
   }
 }

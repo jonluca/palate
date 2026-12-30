@@ -12,9 +12,6 @@ final class PhotoAssetThumbnailCacheKey: NSObject {
   }
 
   override func isEqual(_ object: Any?) -> Bool {
-    guard let other = object as? PhotoAssetThumbnailCacheKey else {
-      return false
-    }
-    return requestKey == other.requestKey
+    (object as? PhotoAssetThumbnailCacheKey)?.requestKey == requestKey
   }
 }

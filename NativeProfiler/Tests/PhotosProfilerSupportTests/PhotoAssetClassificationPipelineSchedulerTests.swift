@@ -15,13 +15,20 @@ struct PhotoAssetClassificationPipelineSchedulerTests {
     #expect(scheduler.fillAvailableSlots().isEmpty)
   }
 
+  @Test("A large capacity only admits the remaining items")
+  func boundedCapacity() {
+    var scheduler = PhotoAssetClassificationPipelineScheduler(itemCount: 2, maximumInFlight: .max)
+    #expect(scheduler.fillAvailableSlots() == 0..<2)
+    #expect(scheduler.fillAvailableSlots().isEmpty)
+  }
+
   @Test("The in-flight bound holds across out-of-order completion")
   func boundedOutOfOrderCompletion() {
     var scheduler = PhotoAssetClassificationPipelineScheduler(
       itemCount: 10,
       maximumInFlight: 3
     )
-    var started = scheduler.fillAvailableSlots()
+    var started = Array(scheduler.fillAvailableSlots())
 
     #expect(started == [0, 1, 2])
     #expect(scheduler.activeIndices == Set([0, 1, 2]))
@@ -55,8 +62,8 @@ struct PhotoAssetClassificationPipelineSchedulerTests {
     let started = scheduler.fillAvailableSlots()
     let cancelled = scheduler.cancelUnstarted()
     let cancelledAgain = scheduler.cancelUnstarted()
-    #expect(started == [0, 1])
-    #expect(cancelled == [2, 3, 4, 5, 6])
+    #expect(started == 0..<2)
+    #expect(cancelled == 2..<7)
     #expect(cancelledAgain.isEmpty)
     #expect(!scheduler.isComplete)
     let completedSecond = scheduler.complete(index: 1)

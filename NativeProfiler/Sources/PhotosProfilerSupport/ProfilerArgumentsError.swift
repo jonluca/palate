@@ -1,6 +1,7 @@
+import ProfilerCore
 import Foundation
 
-public enum ProfilerArgumentsError: Error, Equatable, Sendable {
+public enum ProfilerArgumentsError: Error, Equatable, Sendable, OptionError {
   case unknownOption(String)
   case missingValue(option: String)
   case invalidInteger(option: String, value: String)

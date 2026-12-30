@@ -20,10 +20,9 @@ struct Options {
   init(_ arguments: [String]) throws {
     var next = arguments[...]
     func value(_ option: String) throws -> String {
-      guard let token = next.first, !token.hasPrefix("--") else {
+      guard let token = next.popFirst(), !token.isEmpty, !token.hasPrefix("-") else {
         throw LauncherError("Missing value for " + option)
       }
-      next = next.dropFirst()
       return token
     }
     while let option = next.popFirst() {
@@ -33,7 +32,7 @@ struct Options {
         exit(0)
       case "--simulator": simulator = try value(option)
       case "--device":
-        device = (next.first.map { !$0.hasPrefix("--") } ?? false) ? try value(option) : "auto"
+        device = next.first?.hasPrefix("-") == false ? try value(option) : "auto"
       case "--configuration":
         configuration = try value(option)
         guard ["Debug", "Release"].contains(configuration) else {
@@ -72,14 +71,14 @@ struct Inventory: Decodable { let devices: [String: [Simulator]] }
 func simulator(_ requested: String?) throws -> Simulator {
   let data = try run("xcrun", ["simctl", "list", "devices", "available", "-j"], capture: true)
   let inventory = try JSONDecoder().decode(Inventory.self, from: data)
-  let phones = inventory.devices.filter { $0.key.contains(".iOS-") }.flatMap { runtime, devices in
+  let phone = inventory.devices.filter { $0.key.contains(".iOS-") }.flatMap { runtime, devices in
     devices.compactMap { device -> (String, Simulator)? in
       guard device.deviceTypeIdentifier?.contains("iPhone") == true,
         requested == nil || requested == device.name || requested == device.udid
       else { return nil }
       return (runtime, device)
     }
-  }.sorted { first, second in
+  }.min { first, second in
     if (first.1.state == "Booted") != (second.1.state == "Booted") {
       return first.1.state == "Booted"
     }
@@ -88,12 +87,12 @@ func simulator(_ requested: String?) throws -> Simulator {
     }
     return first.1.udid < second.1.udid
   }
-  guard let phone = phones.first?.1 else {
+  guard let phone else {
     throw LauncherError(
       "No matching iPhone simulator. Use an available name or UDID, or --device for a connected iPhone."
     )
   }
-  return phone
+  return phone.1
 }
 
 func physical(_ requested: String, project: URL) throws -> String {
@@ -164,15 +163,10 @@ do {
     try run("xcrun", ["devicectl", "device", "process", "launch", "--device", id, bundleID])
   } else {
     try run("xcrun", ["simctl", "install", id, app])
-    try run("xcrun", ["simctl", "launch", id, bundleID])
-    let developer: URL
-    if let path = ProcessInfo.processInfo.environment["DEVELOPER_DIR"] {
-      developer = URL(fileURLWithPath: path)
-    } else {
-      let path = String(
-        decoding: try run("xcode-select", ["--print-path"], capture: true), as: UTF8.self)
-      developer = URL(fileURLWithPath: path.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
+    try run("xcrun", ["simctl", "launch", "--terminate-running-process", id, bundleID])
+    let path = String(
+      decoding: try run("xcode-select", ["--print-path"], capture: true), as: UTF8.self)
+    let developer = URL(fileURLWithPath: path.trimmingCharacters(in: .whitespacesAndNewlines))
     let simulator = developer.appendingPathComponent("Applications/Simulator.app")
     let hub = developer.deletingLastPathComponent().appendingPathComponent(
       "Applications/DeviceHub.app")

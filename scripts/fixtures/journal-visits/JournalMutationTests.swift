@@ -16,19 +16,37 @@ enum JournalMutationTests {
     let saved = try JournalRead.place(db, id: "guide")!
     precondition(saved.address == "1 Main St" && saved.cuisine == "French")
 
-    try db.execute("UPDATE restaurants SET address=NULL, cuisine='Edited' WHERE id='guide'")
+    var update = saved
+    update.address = " "
+    update.cuisine = " Edited "
+    try JournalWrite.register(db, update, editing: true)
     let date = Date(timeIntervalSince1970: 1_700_001_000)
     try JournalWrite.manual(db, place: saved, date: date, notes: "Dessert")
     let edited = try JournalRead.place(db, id: "guide")!
     precondition(edited.address.isEmpty && edited.cuisine == "Edited")
-    let source = try db.rows("SELECT id FROM visits WHERE id LIKE 'manual-%'").first!.string("id")!
+    let source = try db.first("SELECT id FROM visits WHERE id LIKE 'manual-%'")!.string("id")!
     try db.execute(
-      "UPDATE visits SET calendarEventId='event',exportedToCalendarId='calendar' WHERE id=?",
+      "UPDATE visits SET awardAtVisit='1 Star',calendarEventId='event',exportedToCalendarId='calendar' WHERE id=?",
       [.text(source)])
     try db.transaction { try JournalWrite.merge(db, target: "review", source: source) }
-    let merged = try db.rows("SELECT * FROM visits WHERE id='review'").first!
+    let merged = try db.first("SELECT * FROM visits WHERE id='review'")!
     precondition(merged.string("notes") == "Dinner\n\nDessert")
+    do {
+      try JournalWrite.saveNotes(db, visitID: "review", original: "Dinner", value: "Old draft")
+      preconditionFailure("An outdated draft overwrote notes from a merged visit")
+    } catch is StorageError {}
+    try JournalWrite.saveNotes(db, visitID: "review", original: "Dinner\n\nDessert", value: "")
+    try JournalWrite.saveNotes(db, visitID: "review", original: "", value: "Dinner\n\nDessert")
     precondition(merged.string("calendarEventId") == "event")
+    precondition(merged.string("awardAtVisit") == "1 Star")
+    do {
+      try db.transaction { try JournalWrite.reject(db, id: "review") }
+      preconditionFailure("An outdated review action overwrote a confirmed visit")
+    } catch is StorageError {}
+    do {
+      try db.transaction { try JournalWrite.confirm(db, visitID: source, date: date, place: saved) }
+      preconditionFailure("A missing visit appeared to be confirmed")
+    } catch is StorageError {}
     precondition(merged.string("calendarEventTitle") == "Unique Bistro")
     precondition(merged.string("exportedToCalendarId") == "calendar")
     try db.execute(
@@ -37,13 +55,13 @@ enum JournalMutationTests {
       SELECT 'second',startTime,endTime,centerLat,centerLon,notes,'other','calendar' FROM visits WHERE id='review'
       """)
     try db.transaction { try JournalWrite.merge(db, target: "review", source: "second") }
-    let final = try db.rows("SELECT * FROM visits WHERE id='review'").first!
+    let final = try db.first("SELECT * FROM visits WHERE id='review'")!
     precondition(final.string("calendarEventId") == "event" && final.string("notes") == merged.string("notes"))
     let receipt = try db.rows(
       "SELECT json_extract(value,'$.eventID') event FROM app_metadata WHERE key='calendar_export_intent:second'")
     precondition(receipt.first?.string("event") == "other")
 
-    var place = JournalPlace(try db.rows("SELECT 'maps' id,'Cafe' name,40 latitude,-74 longitude").first!)
+    var place = JournalPlace(try db.first("SELECT 'maps' id,'Cafe' name,40 latitude,-74 longitude")!)
     place.phone = "+1 555 0100"
     place.website = "https://example.org"
     place.price = 2
@@ -51,6 +69,37 @@ enum JournalMutationTests {
     let manual = try JournalRead.place(db, id: place.id)!
     precondition(manual.phone == place.phone && manual.website == place.website && manual.price == 2)
     try checkDates(db)
+    try db.script(
+      """
+      INSERT INTO visits(id,status,startTime,endTime,centerLat,centerLon) VALUES
+        ('skip-origin','pending',0,1,0,179.9999),('skip-near','pending',0,1,0,-179.9999),
+        ('skip-far','pending',0,1,0,179.997),('skip-saved','confirmed',0,1,0,179.9999);
+      """)
+    let origin = try JournalVisitDetails.load(db, id: "skip-origin")!.visit
+    try db.transaction { try JournalWrite.ignore(db, visit: origin) }
+    let states = try db.rows("SELECT status FROM visits WHERE id LIKE 'skip-%' ORDER BY id")
+    precondition(states.map { $0.string("status") } == ["pending", "rejected", "rejected", "confirmed"])
+    do {
+      try db.transaction { try JournalWrite.ignore(db, visit: origin) }
+      preconditionFailure("An outdated review action added another ignored location")
+    } catch is StorageError {}
+    try db.script(
+      """
+      INSERT INTO photos(id,uri,creationTime,latitude,longitude,visitId)
+      SELECT id,'file',1,centerLat,centerLon,id FROM visits WHERE id IN ('skip-origin','skip-near');
+      """)
+    try db.transaction { try JournalWrite.merge(db, target: origin.id, source: "skip-near") }
+    let center = try db.first("SELECT centerLon FROM visits WHERE id=?", [.text(origin.id)])
+    precondition(abs(center!.double("centerLon")!) > 179.999)
+    try db.script(
+      """
+      INSERT INTO visits(id,restaurantId,status,startTime,endTime,centerLat,centerLon) VALUES
+        ('dup-b','guide','confirmed',0,1,0,0),('dup-a','guide','confirmed',0,10800000,0,0),
+        ('dup-c','guide','confirmed',54000000,54000000,0,0),('dup-d','guide','confirmed',97200000,97200000,0,0),
+        ('dup-next','guide','confirmed',140400001,140400002,0,0),('dup-skip','guide','pending',120000000,120000001,0,0);
+      """)
+    let duplicates = try JournalRead.duplicateVisits(db).filter { $0.id.hasPrefix("dup-") }
+    precondition(duplicates.map(\.id) == ["dup-a"] && duplicates.first?.sources == ["dup-b", "dup-c", "dup-d"])
     print("Passed restaurant details, saved edits and merged visit records")
   }
 

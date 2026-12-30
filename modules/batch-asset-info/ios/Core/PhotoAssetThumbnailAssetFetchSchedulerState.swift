@@ -11,18 +11,8 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
   private var nextBatchSequence: UInt64 = 0
   private var queuedVisibleIdentifierSet: Set<String> = []
   private var queuedPreheatIdentifierSet: Set<String> = []
-  private var supersededPreheatBatchCount = 0
-  private var supersededPreheatIdentifierCount = 0
-  private var visiblePromotionIdentifierCount = 0
-  private var removedQueuedVisibleIdentifierCount = 0
-  private var invalidatedInFlightBatchCount = 0
-  private var invalidatedInFlightIdentifierCount = 0
-  private var maximumObservedQueuedPreheatIdentifierCount = 0
-  private var maximumObservedQueuedVisibleIdentifierCount = 0
-  private var preheatBatchCount = 0
-  private var preheatBatchIdentifierCount = 0
-  private var visibleBatchCount = 0
-  private var visibleBatchIdentifierCount = 0
+  private var activeIdentifiers: Set<String> = []
+  private var counters = PhotoAssetThumbnailAssetFetchSchedulerMetrics.zero
 
   public init(
     cacheGeneration: UInt64 = 0,
@@ -33,23 +23,11 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
   }
 
   public var metrics: PhotoAssetThumbnailAssetFetchSchedulerMetrics {
-    PhotoAssetThumbnailAssetFetchSchedulerMetrics(
-      supersededPreheatBatchCount: supersededPreheatBatchCount,
-      supersededPreheatIdentifierCount: supersededPreheatIdentifierCount,
-      visiblePromotionIdentifierCount: visiblePromotionIdentifierCount,
-      removedQueuedVisibleIdentifierCount: removedQueuedVisibleIdentifierCount,
-      invalidatedInFlightBatchCount: invalidatedInFlightBatchCount,
-      invalidatedInFlightIdentifierCount: invalidatedInFlightIdentifierCount,
-      maximumQueuedPreheatIdentifierCount: maximumObservedQueuedPreheatIdentifierCount,
-      maximumQueuedVisibleIdentifierCount: maximumObservedQueuedVisibleIdentifierCount,
-      preheatBatchCount: preheatBatchCount,
-      preheatBatchIdentifierCount: preheatBatchIdentifierCount,
-      visibleBatchCount: visibleBatchCount,
-      visibleBatchIdentifierCount: visibleBatchIdentifierCount,
-      activeBatchPriority: activeBatch?.priority,
-      queuedPreheatIdentifierCount: queuedPreheatIdentifiers.count,
-      queuedVisibleIdentifierCount: queuedVisibleIdentifiers.count
-    )
+    var snapshot = counters
+    snapshot.activeBatchPriority = activeBatch?.priority
+    snapshot.queuedPreheatIdentifierCount = queuedPreheatIdentifiers.count
+    snapshot.queuedVisibleIdentifierCount = queuedVisibleIdentifiers.count
+    return snapshot
   }
 
   /// Replaces all queued speculative demand with the latest ordered preheat window. An in-flight
@@ -64,33 +42,31 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
     }
 
     let activeIdentifiers = currentGenerationActiveIdentifiers
-    var seen: Set<String> = []
+    var seen = Set<String>(minimumCapacity: min(identifiers.count, maximumQueuedPreheatIdentifierCount))
     var replacement: [String] = []
     replacement.reserveCapacity(min(identifiers.count, maximumQueuedPreheatIdentifierCount))
     for identifier in identifiers {
       guard replacement.count < maximumQueuedPreheatIdentifierCount else {
         break
       }
-      guard !identifier.isEmpty, seen.insert(identifier).inserted,
-        !activeIdentifiers.contains(identifier),
-        !queuedVisibleIdentifierSet.contains(identifier)
+      guard !identifier.isEmpty, !activeIdentifiers.contains(identifier),
+        !queuedVisibleIdentifierSet.contains(identifier), seen.insert(identifier).inserted
       else {
         continue
       }
       replacement.append(identifier)
     }
 
-    let replacementSet = Set(replacement)
-    let supersededIdentifierCount = queuedPreheatIdentifierSet.subtracting(replacementSet).count
+    let supersededIdentifierCount = queuedPreheatIdentifierSet.lazy.filter { !seen.contains($0) }.count
     if supersededIdentifierCount > 0 {
-      supersededPreheatBatchCount += 1
-      supersededPreheatIdentifierCount += supersededIdentifierCount
+      counters.supersededPreheatBatchCount += 1
+      counters.supersededPreheatIdentifierCount += supersededIdentifierCount
     }
 
     queuedPreheatIdentifiers = replacement
-    queuedPreheatIdentifierSet = Set(replacement)
-    maximumObservedQueuedPreheatIdentifierCount = max(
-      maximumObservedQueuedPreheatIdentifierCount,
+    queuedPreheatIdentifierSet = seen
+    counters.maximumQueuedPreheatIdentifierCount = max(
+      counters.maximumQueuedPreheatIdentifierCount,
       replacement.count
     )
     return startNextBatchIfIdle()
@@ -115,19 +91,18 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
         continue
       }
       queuedVisibleIdentifiers.append(identifier)
-      if queuedPreheatIdentifierSet.contains(identifier) {
+      if queuedPreheatIdentifierSet.remove(identifier) != nil {
         promotedIdentifierCount += 1
       }
     }
-    visiblePromotionIdentifierCount += promotedIdentifierCount
-    maximumObservedQueuedVisibleIdentifierCount = max(
-      maximumObservedQueuedVisibleIdentifierCount,
+    counters.visiblePromotionIdentifierCount += promotedIdentifierCount
+    counters.maximumQueuedVisibleIdentifierCount = max(
+      counters.maximumQueuedVisibleIdentifierCount,
       queuedVisibleIdentifiers.count
     )
 
-    if !queuedPreheatIdentifiers.isEmpty, !queuedVisibleIdentifierSet.isEmpty {
+    if promotedIdentifierCount > 0 {
       queuedPreheatIdentifiers.removeAll { queuedVisibleIdentifierSet.contains($0) }
-      queuedPreheatIdentifierSet = Set(queuedPreheatIdentifiers)
     }
     return startNextBatchIfIdle()
   }
@@ -144,19 +119,12 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
       return 0
     }
 
-    let identifiersToRemove = Set(identifiers)
-    guard !identifiersToRemove.isEmpty else {
-      return 0
-    }
-    let countBeforeRemoval = queuedVisibleIdentifiers.count
-    queuedVisibleIdentifiers.removeAll { identifiersToRemove.contains($0) }
-    let removedCount = countBeforeRemoval - queuedVisibleIdentifiers.count
-    guard removedCount > 0 else {
-      return 0
-    }
-
-    queuedVisibleIdentifierSet = Set(queuedVisibleIdentifiers)
-    removedQueuedVisibleIdentifierCount += removedCount
+    let before = queuedVisibleIdentifierSet.count
+    queuedVisibleIdentifierSet.subtract(identifiers)
+    let removedCount = before - queuedVisibleIdentifierSet.count
+    guard removedCount > 0 else { return 0 }
+    queuedVisibleIdentifiers.removeAll { !queuedVisibleIdentifierSet.contains($0) }
+    counters.removedQueuedVisibleIdentifierCount += removedCount
     return removedCount
   }
 
@@ -170,6 +138,7 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
     }
 
     activeBatch = nil
+    activeIdentifiers = []
     return PhotoAssetThumbnailAssetFetchCompletion(
       accepted: batch.cacheGeneration == cacheGeneration,
       nextBatch: startNextBatchIfIdle()
@@ -183,21 +152,18 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
     if generation != cacheGeneration, let activeBatch,
       activeBatch.cacheGeneration == cacheGeneration
     {
-      invalidatedInFlightBatchCount += 1
-      invalidatedInFlightIdentifierCount += activeBatch.identifiers.count
+      counters.invalidatedInFlightBatchCount += 1
+      counters.invalidatedInFlightIdentifierCount += activeBatch.identifiers.count
     }
     cacheGeneration = generation
-    queuedVisibleIdentifiers.removeAll(keepingCapacity: false)
-    queuedPreheatIdentifiers.removeAll(keepingCapacity: false)
-    queuedVisibleIdentifierSet.removeAll(keepingCapacity: false)
-    queuedPreheatIdentifierSet.removeAll(keepingCapacity: false)
+    queuedVisibleIdentifiers = []
+    queuedPreheatIdentifiers = []
+    queuedVisibleIdentifierSet = []
+    queuedPreheatIdentifierSet = []
   }
 
   private var currentGenerationActiveIdentifiers: Set<String> {
-    guard let activeBatch, activeBatch.cacheGeneration == cacheGeneration else {
-      return []
-    }
-    return Set(activeBatch.identifiers)
+    activeBatch?.cacheGeneration == cacheGeneration ? activeIdentifiers : []
   }
 
   private mutating func startNextBatchIfIdle() -> PhotoAssetThumbnailAssetFetchBatch? {
@@ -210,13 +176,19 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
     if !queuedVisibleIdentifiers.isEmpty {
       priority = .visible
       identifiers = queuedVisibleIdentifiers
-      queuedVisibleIdentifiers.removeAll(keepingCapacity: true)
-      queuedVisibleIdentifierSet.removeAll(keepingCapacity: true)
+      activeIdentifiers = queuedVisibleIdentifierSet
+      queuedVisibleIdentifiers = []
+      queuedVisibleIdentifierSet = []
+      counters.visibleBatchCount += 1
+      counters.visibleBatchIdentifierCount += identifiers.count
     } else if !queuedPreheatIdentifiers.isEmpty {
       priority = .preheat
       identifiers = queuedPreheatIdentifiers
-      queuedPreheatIdentifiers.removeAll(keepingCapacity: true)
-      queuedPreheatIdentifierSet.removeAll(keepingCapacity: true)
+      activeIdentifiers = queuedPreheatIdentifierSet
+      queuedPreheatIdentifiers = []
+      queuedPreheatIdentifierSet = []
+      counters.preheatBatchCount += 1
+      counters.preheatBatchIdentifierCount += identifiers.count
     } else {
       return nil
     }
@@ -228,14 +200,6 @@ public struct PhotoAssetThumbnailAssetFetchSchedulerState: Sendable {
       priority: priority,
       identifiers: identifiers
     )
-    switch priority {
-    case .preheat:
-      preheatBatchCount += 1
-      preheatBatchIdentifierCount += identifiers.count
-    case .visible:
-      visibleBatchCount += 1
-      visibleBatchIdentifierCount += identifiers.count
-    }
     activeBatch = batch
     return batch
   }

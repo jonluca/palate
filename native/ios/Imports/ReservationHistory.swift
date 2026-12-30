@@ -19,13 +19,10 @@ enum ReservationHistory {
           request.resultTypes = .pointOfInterest
           let search = MKLocalSearch(request: request)
           guard let item = try? await search.start().mapItems.first else { return (query, nil) }
-          return (
-            query,
-            Place(
-              latitude: item.placemark.coordinate.latitude,
-              longitude: item.placemark.coordinate.longitude,
-              address: item.placemark.title, zone: item.timeZone)
-          )
+          let (coordinate, address, _) = item.journalLocation
+          return (query, Place(
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            address: address, zone: item.timeZone))
         }
       }
       for _ in 0..<min(requests.count, 4) { if let query = queries.next() { enqueue(query) } }
@@ -60,17 +57,19 @@ enum ReservationHistory {
       var sourceIDs = Set<String>()
       var distinct: [String: ProviderBooking] = [:]
       for row in rows where sourceIDs.insert(row.sourceEventId).inserted {
-        if let previous = distinct[row.fingerprint] {
+        try Task.checkCancellation()
+        let fingerprint = row.fingerprint
+        if let previous = distinct[fingerprint] {
           func score(_ b: ProviderBooking) -> Int {
             (b.located ? 8 : 0) + (b.address == nil ? 0 : 4) + (b.website == nil ? 0 : 2)
               + (b.partySize == nil ? 0 : 1)
           }
           if score(previous) >= score(row) { continue }
         }
-        distinct[row.fingerprint] = row
+        distinct[fingerprint] = row
       }
       let unlocated = Set(
-        distinct.values.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
+        distinct.values.lazy.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
       var known: [String: Place] = [:]
       var ambiguous = Set<String>()
       if !unlocated.isEmpty {
@@ -111,27 +110,23 @@ enum ReservationHistory {
     func query(_ row: ProviderBooking) -> String {
       [row.restaurantName, row.address].compactMap { $0 }.joined(separator: " ")
     }
-    let searched = await places(Set(seen.filter { !$0.located }.map(query)))
     try Task.checkCancellation()
-    let zones = Dictionary(
-      uniqueKeysWithValues: seen.compactMap { booking in
-        searched[query(booking)]?.zone.map { (booking.id, $0) }
-      })
-    let located = seen.map { booking -> ProviderBooking in
+    let searched = await places(Set(seen.lazy.filter { !$0.located }.map(query)))
+    try Task.checkCancellation()
+    let located = seen.map { booking -> (booking: ProviderBooking, zone: TimeZone?) in
+      guard !booking.located, let result = searched[query(booking)] else { return (booking, nil) }
       var item = booking
-      if let result = searched[query(item)] {
-        if !item.located {
-          item.latitude = result.latitude
-          item.longitude = result.longitude
-          item.address = item.address ?? result.address
-        }
-      }
-      return item
+      item.latitude = result.latitude
+      item.longitude = result.longitude
+      item.address = item.address ?? result.address
+      return (item, result.zone)
     }
     let finish: @Sendable (SQLiteConnection, [String: ProviderBooking.Match]) throws -> Review = {
       db, fallback in
       var review = Review(confirmed: first.confirmed, dismissed: first.dismissed)
-      review.rows = try located.compactMap { booking -> ProviderBooking? in
+      let now = Date.now.timeIntervalSince1970 * 1000
+      review.rows = try located.compactMap { booking, zone -> ProviderBooking? in
+        try Task.checkCancellation()
         var row = booking
         if row.located {
           row.match = try nearby(row, db: db)
@@ -142,9 +137,9 @@ enum ReservationHistory {
         }
         if let local = row.localStart, row.located, let lat = row.latitude, let lon = row.longitude
         {
-          let zone =
-            zones[booking.id] ?? JournalTimeZone.find(latitude: lat, longitude: lon)
-          guard let zone, let date = ReservationFields.instant(local, in: zone) else {
+          guard let zone = zone ?? JournalTimeZone.find(latitude: lat, longitude: lon),
+            let date = ReservationFields.instant(local, in: zone)
+          else {
             review.invalid += 1
             return nil
           }
@@ -152,16 +147,12 @@ enum ReservationHistory {
           row.startTime = date.timeIntervalSince1970 * 1000
           row.endTime = row.startTime + duration
         }
-        if row.startTime > Date.now.timeIntervalSince1970 * 1000 {
+        if row.startTime > now && (row.located || row.localStart == nil) {
           review.invalid += 1
           return nil
         }
-        if let reason = try ReservationImport.exclusion(row, db: db) {
+        if let reason = try ReservationImport.exclusion(row, db: db, includeNearby: true) {
           review.skip(reason)
-          return nil
-        }
-        if try ReservationImport.bestOverlap(row, db: db, confirmedOnly: true) != nil {
-          review.confirmed += 1
           return nil
         }
         return row
@@ -169,7 +160,7 @@ enum ReservationHistory {
       return review
     }
     let unresolved = Set(
-      located.lazy.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
+      located.lazy.filter { !$0.booking.located }.compactMap { placeKey($0.booking.restaurantName) })
     if unresolved.isEmpty { return try await database.read { try finish($0, [:]) } }
     guard let url = await database.databaseURL else { throw StorageError("Journal unavailable.") }
     return try await guide.read(
@@ -204,18 +195,20 @@ enum ReservationHistory {
   private static func nearby(_ booking: ProviderBooking, db: SQLiteConnection) throws
     -> ProviderBooking.Match?
   {
-    guard let lat = booking.latitude, let lon = booking.longitude else { return nil }
+    guard let lat = booking.latitude, let lon = booking.longitude,
+      let key = placeKey(booking.restaurantName) else { return nil }
     let matched = try db.rows(
       """
-      SELECT m.*, palate_distance(?1,?2,m.latitude,m.longitude) distance
+      SELECT m.id,m.name,m.latitude,m.longitude,m.address,m.cuisine,m.award,
+        palate_distance(?1,?2,m.latitude,m.longitude) distance
       FROM michelin_restaurant_spatial_index s CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
       WHERE s.minimumLatitude<=?1+0.0091 AND s.maximumLatitude>=?1-0.0091 AND distance<=1000
+      AND (abs(?1)>84 OR abs(?2)>179.9 OR (s.minimumLongitude<=?2+0.1 AND s.maximumLongitude>=?2-0.1))
       AND m.datasetVersion IN ((SELECT value FROM app_metadata WHERE key='michelin_dataset_version'),
         'historical-'||(SELECT value FROM app_metadata WHERE key='michelin_dataset_version'))
       ORDER BY distance,m.rowid
       """, [.real(lat), .real(lon)]
     ).compactMap(guideMatch)
-    guard let key = placeKey(booking.restaurantName) else { return nil }
     if let exact = matched.first(where: { placeKey($0.name) == key }) { return exact }
     guard !key.hasPrefix("=") else { return nil }
     return matched.first {

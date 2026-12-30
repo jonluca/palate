@@ -2,45 +2,27 @@
 import UIKit
 
 public typealias PhotoAssetThumbnailImage = UIImage
-
-func photoAssetThumbnailImageCost(_ image: UIImage) -> Int {
-  if let cgImage = image.cgImage {
-    return cgImage.bytesPerRow * cgImage.height
-  }
-
-  let pixelWidth = max(1, Int((image.size.width * image.scale).rounded(.up)))
-  let pixelHeight = max(1, Int((image.size.height * image.scale).rounded(.up)))
-  return pixelWidth * pixelHeight * 4
-}
-
-func photoAssetThumbnailPixelSize(_ image: UIImage) -> (width: Int, height: Int) {
-  if let cgImage = image.cgImage {
-    return (cgImage.width, cgImage.height)
-  }
-
-  return (
-    max(1, Int((image.size.width * image.scale).rounded(.up))),
-    max(1, Int((image.size.height * image.scale).rounded(.up)))
-  )
-}
-#elseif canImport(AppKit)
+#else
 import AppKit
 
 public typealias PhotoAssetThumbnailImage = NSImage
-
-func photoAssetThumbnailImageCost(_ image: NSImage) -> Int {
-  let size = photoAssetThumbnailPixelSize(image)
-  return size.width * size.height * 4
-}
-
-func photoAssetThumbnailPixelSize(_ image: NSImage) -> (width: Int, height: Int) {
-  if let representation = image.representations.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) {
-    return (max(1, representation.pixelsWide), max(1, representation.pixelsHigh))
-  }
-
-  return (
-    max(1, Int(image.size.width.rounded(.up))),
-    max(1, Int(image.size.height.rounded(.up)))
-  )
-}
 #endif
+
+func photoAssetThumbnailImageCost(_ image: PhotoAssetThumbnailImage) -> Int {
+  #if canImport(UIKit)
+  if let cgImage = image.cgImage {
+    return cgImage.bytesPerRow * cgImage.height
+  }
+  let scale = image.scale
+  #else
+  if let pixels = image.representations.lazy.map({
+    Double(max(1, $0.pixelsWide)) * Double(max(1, $0.pixelsHigh))
+  }).max() {
+    return Int(exactly: pixels * 4) ?? .max
+  }
+  let scale: CGFloat = 1
+  #endif
+  let width = max(1, (image.size.width * scale).rounded(.up))
+  let height = max(1, (image.size.height * scale).rounded(.up))
+  return Int(exactly: width * height * 4) ?? .max
+}

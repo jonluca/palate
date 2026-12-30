@@ -1,5 +1,3 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerNativeOrchestrator {
   func run(
     dataset: CalendarBatchMutationProfilerDataset,
@@ -16,10 +14,10 @@ struct CalendarBatchMutationProfilerNativeOrchestrator {
       counts.create.authorizationChecks = 1
     }
     for request in dataset.createRequests {
-      outcomes.append(store.stageCreate(request))
+      outcomes.append(store.create(request, commit: false))
     }
     // The candidate defers EventKit commits until all successful creates have been staged.
-    counts.create.eventKitCommits += store.commitStagedMutations()
+    counts.create.eventKitCommits = store.commitStagedMutations()
 
     counts.delete.mutationItems = dataset.deleteRequests.count
     if !dataset.deleteRequests.isEmpty {
@@ -27,9 +25,9 @@ struct CalendarBatchMutationProfilerNativeOrchestrator {
       counts.delete.authorizationChecks = 1
     }
     for request in dataset.deleteRequests {
-      outcomes.append(store.stageDelete(request))
+      outcomes.append(store.delete(request, commit: false))
     }
-    counts.delete.eventKitCommits += store.commitStagedMutations()
+    counts.delete.eventKitCommits = store.commitStagedMutations()
 
     return CalendarBatchMutationProfilerOrchestrationResult(
       orderedOutcomes: outcomes,

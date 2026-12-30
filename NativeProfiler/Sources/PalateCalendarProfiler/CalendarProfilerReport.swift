@@ -1,5 +1,3 @@
-import Foundation
-
 struct CalendarProfilerReport: Encodable, Sendable {
   struct Configuration: Encodable, Sendable {
     let iterations: Int

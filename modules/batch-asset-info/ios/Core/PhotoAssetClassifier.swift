@@ -24,16 +24,16 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
     asset: PHAsset,
     options: PhotoAssetClassificationOptions
   ) -> Result<PhotoAssetClassification, Error> {
-    let requestOptions = makeImageRequestOptions()
+    let id = asset.localIdentifier
     var result: Result<PhotoAssetClassification, Error> = .failure(
-      PhotoAssetClassificationError.imageUnavailable(assetId: asset.localIdentifier)
+      PhotoAssetClassificationError.imageUnavailable(assetId: id)
     )
 
     imageManager.requestImage(
       for: asset,
       targetSize: targetSize,
       contentMode: .aspectFit,
-      options: requestOptions
+      options: Self.imageRequestOptions(synchronous: true)
     ) { image, info in
       if let error = info?[PHImageErrorKey] as? Error {
         result = .failure(error)
@@ -41,25 +41,23 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
       }
       if (info?[PHImageCancelledKey] as? Bool) == true {
         result = .failure(
-          PhotoAssetClassificationError.imageRequestCancelled(assetId: asset.localIdentifier)
+          PhotoAssetClassificationError.imageRequestCancelled(assetId: id)
         )
         return
       }
-      guard let image else {
-        result = .failure(
-          PhotoAssetClassificationError.imageUnavailable(assetId: asset.localIdentifier)
-        )
-        return
-      }
-
-      result = self.classify(
-        image: image,
-        assetId: asset.localIdentifier,
-        options: options
-      )
+      if let image { result = self.classify(image: image, assetId: id, options: options) }
     }
 
     return result
+  }
+
+  static func imageRequestOptions(synchronous: Bool) -> PHImageRequestOptions {
+    let options = PHImageRequestOptions()
+    options.isNetworkAccessAllowed = true
+    options.isSynchronous = synchronous
+    options.deliveryMode = .highQualityFormat
+    options.resizeMode = .fast
+    return options
   }
 
   public func classify(
@@ -70,22 +68,6 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
     guard let input = image.visionImageInput() else {
       return .failure(PhotoAssetClassificationError.imageUnavailable(assetId: assetId))
     }
-    return classify(input: input, assetId: assetId, options: options)
-  }
-
-  private func makeImageRequestOptions() -> PHImageRequestOptions {
-    let options = PHImageRequestOptions()
-    options.isNetworkAccessAllowed = true
-    options.isSynchronous = true
-    options.resizeMode = .fast
-    return options
-  }
-
-  private func classify(
-    input: VisionImageInput,
-    assetId: String,
-    options: PhotoAssetClassificationOptions
-  ) -> Result<PhotoAssetClassification, Error> {
     let request = VNClassifyImageRequest()
     #if targetEnvironment(simulator)
     // Revision 2 returns identical labels for unrelated simulator images. On revision 1,
@@ -110,15 +92,8 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
       labels.reserveCapacity(min(options.maximumLabelCount, observations.count))
       if options.maximumLabelCount > 0 {
         for observation in observations where observation.confidence >= options.confidenceThreshold {
-          labels.append(
-            PhotoAssetClassificationLabel(
-              identifier: observation.identifier,
-              confidence: observation.confidence
-            )
-          )
-          if labels.count == options.maximumLabelCount {
-            break
-          }
+          labels.append(.init(identifier: observation.identifier, confidence: observation.confidence))
+          if labels.count == options.maximumLabelCount { break }
         }
       }
 

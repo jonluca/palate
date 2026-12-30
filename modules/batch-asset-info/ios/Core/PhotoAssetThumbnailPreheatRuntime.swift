@@ -2,21 +2,12 @@ import Foundation
 @preconcurrency import Photos
 
 final class PhotoAssetThumbnailPreheatRuntime {
-  typealias Lease = PhotoAssetThumbnailPreheatLease<UUID, String>
   typealias State = PhotoAssetThumbnailPreheatStoreState<UUID, String, PHAsset>
   typealias Change = PhotoAssetThumbnailPreheatStoreChange<UUID, String, PHAsset>
 
   private let imageManager: PHCachingImageManager
   private var state = State()
-  private var fetchLeaseByAssetIdentifier: [String: Lease] = [:]
-  private var updateCount = 0
-  private var startedKeyCount = 0
-  private var stoppedKeyCount = 0
-  private var retainedKeyCount = 0
-  private var fetchIdentifierCount = 0
-  private var cacheStartCallCount = 0
-  private var cacheStopCallCount = 0
-  private var cacheStopAllCount = 0
+  private var counters = PhotoAssetThumbnailPreheatRuntimeMetrics.zero
 
   init(imageManager: PHCachingImageManager) {
     self.imageManager = imageManager
@@ -31,18 +22,10 @@ final class PhotoAssetThumbnailPreheatRuntime {
   }
 
   var metrics: PhotoAssetThumbnailPreheatRuntimeMetrics {
-    PhotoAssetThumbnailPreheatRuntimeMetrics(
-      updateCount: updateCount,
-      startedKeyCount: startedKeyCount,
-      stoppedKeyCount: stoppedKeyCount,
-      retainedKeyCount: retainedKeyCount,
-      fetchIdentifierCount: fetchIdentifierCount,
-      cacheStartCallCount: cacheStartCallCount,
-      cacheStopCallCount: cacheStopCallCount,
-      cacheStopAllCount: cacheStopAllCount,
-      activeKeyCount: state.activeKeys.count,
-      pendingKeyCount: state.pendingKeys.count
-    )
+    var snapshot = counters
+    snapshot.activeKeyCount = state.activeKeys.count
+    snapshot.pendingKeyCount = state.pendingKeys.count
+    return snapshot
   }
 
   func update(
@@ -52,14 +35,12 @@ final class PhotoAssetThumbnailPreheatRuntime {
     budget: PhotoAssetThumbnailPreheatBudget,
     availableAssetsByIdentifier: [String: PHAsset]
   ) -> [String] {
-    let activeKeysBeforeUpdate = Set(state.activeKeys)
+    let activeCount = state.activeKeys.count
     let change: Change
-    let updatesExistingLease: Bool
     if let lease = state.activeLease,
       lease.ownerID == ownerID,
       lease.scopeID == scopeID
     {
-      updatesExistingLease = true
       change = state.updateLease(
         lease,
         candidates: candidates,
@@ -67,8 +48,6 @@ final class PhotoAssetThumbnailPreheatRuntime {
         availableAssetsByIdentifier: availableAssetsByIdentifier
       )
     } else {
-      updatesExistingLease = false
-      fetchLeaseByAssetIdentifier.removeAll(keepingCapacity: false)
       change = state.beginLease(
         ownerID: ownerID,
         scopeID: scopeID,
@@ -78,23 +57,11 @@ final class PhotoAssetThumbnailPreheatRuntime {
       )
     }
 
-    updateCount += 1
-    fetchIdentifierCount += change.identifiersToFetch.count
-    if updatesExistingLease {
-      retainedKeyCount += activeKeysBeforeUpdate.intersection(state.activeKeys).count
-    }
+    counters.updateCount += 1
+    counters.fetchIdentifierCount += change.identifiersToFetch.count
+    let previousStops = counters.stoppedKeyCount
     apply(change.operations)
-    guard let lease = change.activeLease else {
-      fetchLeaseByAssetIdentifier.removeAll(keepingCapacity: false)
-      return []
-    }
-    for identifier in change.identifiersToFetch {
-      fetchLeaseByAssetIdentifier[identifier] = lease
-    }
-    let pendingIdentifierSet = Set(state.pendingAssetIdentifiers)
-    fetchLeaseByAssetIdentifier = fetchLeaseByAssetIdentifier.filter {
-      pendingIdentifierSet.contains($0.key)
-    }
+    counters.retainedKeyCount += activeCount - (counters.stoppedKeyCount - previousStops)
     return state.pendingAssetIdentifiers
   }
 
@@ -107,7 +74,6 @@ final class PhotoAssetThumbnailPreheatRuntime {
     }
 
     let change = state.endLease(lease)
-    fetchLeaseByAssetIdentifier = fetchLeaseByAssetIdentifier.filter { $0.value != lease }
     apply(change.operations)
   }
 
@@ -116,36 +82,22 @@ final class PhotoAssetThumbnailPreheatRuntime {
     assetsByIdentifier: [String: PHAsset],
     cacheGeneration: UInt64
   ) {
-    var operations: [PhotoAssetThumbnailPreheatStoreOperation<PHAsset>] = []
-    operations.reserveCapacity(identifiers.count)
-    for identifier in identifiers {
-      guard let lease = fetchLeaseByAssetIdentifier.removeValue(forKey: identifier) else {
-        continue
-      }
-      let asset: [String: PHAsset]
-      if let resolved = assetsByIdentifier[identifier] {
-        asset = [identifier: resolved]
-      } else {
-        asset = [:]
-      }
-      let change = state.resolveAssetFetch(
-        identifiers: [identifier],
-        assetsByIdentifier: asset,
-        cacheGeneration: cacheGeneration,
-        lease: lease
-      )
-      operations.append(contentsOf: change.operations)
-    }
-    apply(operations)
+    // A physical fetch can serve several render sizes and visible subscribers. The
+    // store accepts only identifiers still pending in this generation and lease.
+    guard let lease = state.activeLease, !state.pendingKeys.isEmpty else { return }
+    let change = state.resolveAssetFetch(
+      identifiers: identifiers, assetsByIdentifier: assetsByIdentifier,
+      cacheGeneration: cacheGeneration, lease: lease)
+    apply(change.operations)
   }
 
   func invalidateCache() {
     _ = state.invalidateCache()
-    fetchLeaseByAssetIdentifier.removeAll(keepingCapacity: false)
-    cacheStopAllCount += 1
+    counters.cacheStopAllCount += 1
   }
 
   private func apply(_ operations: [PhotoAssetThumbnailPreheatStoreOperation<PHAsset>]) {
+    guard !operations.isEmpty else { return }
     var stops: [PhotoAssetThumbnailPreheatAssetBinding<PHAsset>] = []
     var starts: [PhotoAssetThumbnailPreheatAssetBinding<PHAsset>] = []
     stops.reserveCapacity(operations.count)
@@ -159,8 +111,8 @@ final class PhotoAssetThumbnailPreheatRuntime {
       }
     }
 
-    stoppedKeyCount += stops.count
-    startedKeyCount += starts.count
+    counters.stoppedKeyCount += stops.count
+    counters.startedKeyCount += starts.count
 
     apply(stops, start: false)
     apply(starts, start: true)
@@ -176,32 +128,19 @@ final class PhotoAssetThumbnailPreheatRuntime {
       let descriptor = binding.key.renderDescriptor
       if assetsByDescriptor[descriptor] == nil {
         descriptorOrder.append(descriptor)
-        assetsByDescriptor[descriptor] = []
       }
-      assetsByDescriptor[descriptor]?.append(binding.asset)
+      assetsByDescriptor[descriptor, default: []].append(binding.asset)
     }
 
+    if start {
+      counters.cacheStartCallCount += descriptorOrder.count
+    } else {
+      counters.cacheStopCallCount += descriptorOrder.count
+    }
+    let cache = start ? imageManager.startCachingImages : imageManager.stopCachingImages
     for descriptor in descriptorOrder {
-      guard let assets = assetsByDescriptor[descriptor], !assets.isEmpty else {
-        continue
-      }
-      if start {
-        cacheStartCallCount += 1
-        imageManager.startCachingImages(
-          for: assets,
-          targetSize: descriptor.target.size,
-          contentMode: descriptor.contentMode.photoKitValue,
-          options: descriptor.makePhotoKitOptions()
-        )
-      } else {
-        cacheStopCallCount += 1
-        imageManager.stopCachingImages(
-          for: assets,
-          targetSize: descriptor.target.size,
-          contentMode: descriptor.contentMode.photoKitValue,
-          options: descriptor.makePhotoKitOptions()
-        )
-      }
+      guard let assets = assetsByDescriptor[descriptor] else { continue }
+      cache(assets, descriptor.target.size, descriptor.contentMode.photoKitValue, descriptor.makePhotoKitOptions())
     }
   }
 }

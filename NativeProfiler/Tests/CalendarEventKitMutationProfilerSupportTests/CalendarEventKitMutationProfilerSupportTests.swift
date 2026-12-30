@@ -212,4 +212,58 @@ struct CalendarEventKitMutationProfilerSupportTests {
       #expect(count == 1)
     }
   }
+
+  @Test("The same sets of events and identifiers must preserve their pairing")
+  @MainActor
+  func identifierPairing() {
+    let events = CalendarEventKitMutationProfilerDataset.events(count: 2)
+    let orchestrator = CalendarEventKitMutationProfilerOrchestrator()
+    let swapped = InMemoryCalendarEventKitMutationProfilerStore()
+    swapped.swapReadbackEvents = true
+    #expect(throws: CalendarEventKitMutationProfilerError.self) {
+      try orchestrator.runSample(events: events, strategy: .candidate, store: swapped)
+    }
+    let rewritten = InMemoryCalendarEventKitMutationProfilerStore()
+    rewritten.rewriteDeletedIdentifiers = true
+    #expect(throws: CalendarEventKitMutationProfilerError.self) {
+      try orchestrator.runSample(events: events, strategy: .legacy, store: rewritten)
+    }
+  }
+
+  @Test("Warmup, order and measured commit counts cover all sizes")
+  @MainActor
+  func alternatingMeasurements() throws {
+    let store = InMemoryCalendarEventKitMutationProfilerStore()
+    let results = try CalendarEventKitMutationProfilerRunner().runBenchmarks(
+      arguments: .init(iterations: 2, warmupIterations: 1), store: store)
+    #expect(results.map(\.eventCount) == [1, 25, 100])
+    #expect(store.strategyOrder.count == 18)
+    #expect(store.strategyOrder.prefix(8) == [
+      .legacy, .candidate, .candidate, .legacy, .legacy, .candidate, .candidate, .legacy,
+    ])
+    for result in results {
+      #expect(result.legacy.totalMeasuredCreateCommits == 2 * result.eventCount)
+      #expect(result.legacy.totalMeasuredDeleteCommits == 2 * result.eventCount)
+      #expect(result.candidate.totalMeasuredCreateCommits == 2)
+      #expect(result.candidate.totalMeasuredDeleteCommits == 2)
+      #expect(result.candidate.delete.samplesMilliseconds.count == 2)
+      #expect(result.candidateDeleteMedianSpeedup == 1)
+    }
+  }
+
+  @Test("Invalid samples fail before writing to the store")
+  @MainActor
+  func invalidSample() {
+    let store = InMemoryCalendarEventKitMutationProfilerStore()
+    let invalid = CalendarEventKitMutationProfilerSemanticEvent(
+      title: "", startMilliseconds: .min, endMilliseconds: .max,
+      location: "", notes: "", isAllDay: false)
+    for sample in [[], [invalid]] {
+      #expect(throws: CalendarEventKitMutationProfilerError.self) {
+        try CalendarEventKitMutationProfilerOrchestrator().runSample(
+          events: sample, strategy: .legacy, store: store)
+      }
+    }
+    #expect(store.strategyOrder.isEmpty)
+  }
 }

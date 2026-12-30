@@ -2,35 +2,9 @@ import Foundation
 
 internal enum CalendarRestaurantNameMatcher {
   private static let insignificantWords: Set<String> = [
-    "the",
-    "restaurant",
-    "cafe",
-    "café",
-    "bar",
-    "bistro",
-    "kitchen",
-    "grill",
-    "house",
-    "room",
-    "place",
-    "a",
-    "an",
-    "and",
-    "&",
-    "eatery",
-    "dining",
-    "tavern",
-    "pub",
-    "inn",
-    "lounge",
-    "spot",
-    "joint",
-    "diner",
-    "at",
-    "of",
-    "in",
-    "on",
-    "for",
+    "the", "restaurant", "cafe", "café", "bar", "bistro", "kitchen", "grill", "house",
+    "room", "place", "a", "an", "and", "&", "eatery", "dining", "tavern", "pub", "inn",
+    "lounge", "spot", "joint", "diner", "at", "of", "in", "on", "for",
   ]
 
   internal static func isExactMatch(calendarTitle: String, restaurantName: String) -> Bool {
@@ -99,29 +73,17 @@ internal enum CalendarRestaurantNameMatcher {
       return true
     }
 
-    let firstWords = significantWords(in: normalizedFirst)
-    let secondWords = significantWords(in: normalizedSecond)
-
-    if !firstWords.isEmpty,
-      firstWords.count <= 2,
-      firstWords.allSatisfy({ normalizedSecond.contains($0) })
-    {
-      return true
-    }
-    if !secondWords.isEmpty,
-      secondWords.count <= 2,
-      secondWords.allSatisfy({ normalizedFirst.contains($0) })
-    {
-      return true
-    }
-
-    return false
+    return containsSignificantWords(of: normalizedFirst, in: normalizedSecond)
+      || containsSignificantWords(of: normalizedSecond, in: normalizedFirst)
   }
 
-  private static func significantWords(in value: String) -> [String] {
-    value
-      .split(separator: " ")
-      .map(String.init)
-      .filter { $0.utf16.count > 1 && !insignificantWords.contains($0) }
+  private static func containsSignificantWords(of name: String, in other: String) -> Bool {
+    var count = 0
+    for word in name.split(separator: " ") where word.utf16.count > 1 {
+      guard !insignificantWords.contains(String(word)) else { continue }
+      count += 1
+      guard count <= 2, other.contains(word) else { return false }
+    }
+    return count > 0
   }
 }

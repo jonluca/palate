@@ -32,34 +32,10 @@ final class CalendarEventKitMutationProfilerProductionCandidate<
         notes: event.notes
       )
     }
-    var countingBackend: CalendarEventKitMutationProfilerCountingBackend<Backend>?
-    let executor = CalendarBatchMutationExecutor {
-      let backend = CalendarEventKitMutationProfilerCountingBackend(
-        backend: self.makeBackend()
-      )
-      countingBackend = backend
-      return backend
+    return try execute(success: .created, count: requests.count) { executor in
+      try executor.createExportEvents(
+        calendarID: calendarIdentifier, timeZoneID: timeZoneIdentifier, requests: requests)
     }
-
-    let start = DispatchTime.now().uptimeNanoseconds
-    let results = try executor.createExportEvents(
-      calendarID: calendarIdentifier,
-      timeZoneID: timeZoneIdentifier,
-      requests: requests
-    )
-    let end = DispatchTime.now().uptimeNanoseconds
-    let identifiers = results.compactMap { result in
-      result.status == .created ? result.eventID : nil
-    }
-    let identifiersAtCommit = countingBackend?.createdEventIdentifiersAtCommit
-
-    return CalendarEventKitMutationProfilerMutationExecution(
-      elapsedMilliseconds: Double(end - start) / 1_000_000,
-      commitCount: countingBackend?.commitCallCount ?? 0,
-      eventIdentifiers: identifiers,
-      identifiersObservedBeforeFinalCommit: identifiersAtCommit == identifiers
-        && identifiers.count == events.count
-    )
   }
 
   func delete(
@@ -73,27 +49,34 @@ final class CalendarEventKitMutationProfilerProductionCandidate<
         futureEvents: false
       )
     }
-    var countingBackend: CalendarEventKitMutationProfilerCountingBackend<Backend>?
+    return try execute(success: .deleted, count: requests.count) { executor in
+      try executor.deleteEvents(requests: requests)
+    }
+  }
+
+  private typealias CountingBackend = CalendarEventKitMutationProfilerCountingBackend<Backend>
+
+  private func execute(
+    success: CalendarMutationStatus,
+    count: Int,
+    perform: (CalendarBatchMutationExecutor<CountingBackend>) throws -> [CalendarMutationResult]
+  ) throws -> CalendarEventKitMutationProfilerMutationExecution {
+    var countingBackend: CountingBackend?
     let executor = CalendarBatchMutationExecutor {
-      let backend = CalendarEventKitMutationProfilerCountingBackend(
-        backend: self.makeBackend()
-      )
+      let backend = CountingBackend(backend: self.makeBackend())
       countingBackend = backend
       return backend
     }
-
     let start = DispatchTime.now().uptimeNanoseconds
-    let results = try executor.deleteEvents(requests: requests)
-    let end = DispatchTime.now().uptimeNanoseconds
-    let deletedIdentifiers = results.compactMap { result in
-      result.status == .deleted ? result.eventID : nil
-    }
-
+    let results = try perform(executor)
+    let elapsed = DispatchTime.now().uptimeNanoseconds - start
+    let identifiers = results.compactMap { $0.status == success ? $0.eventID : nil }
     return CalendarEventKitMutationProfilerMutationExecution(
-      elapsedMilliseconds: Double(end - start) / 1_000_000,
+      elapsedMilliseconds: Double(elapsed) / 1_000_000,
       commitCount: countingBackend?.commitCallCount ?? 0,
-      eventIdentifiers: deletedIdentifiers,
-      identifiersObservedBeforeFinalCommit: false
+      eventIdentifiers: identifiers,
+      identifiersObservedBeforeFinalCommit: success == .created && identifiers.count == count
+        && countingBackend?.createdEventIdentifiersAtCommit == identifiers
     )
   }
 }

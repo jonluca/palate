@@ -3,13 +3,11 @@ import SwiftUI
 
 struct CalendarSettingsView: View {
   @Environment(PalateStore.self) private var store
-  @Environment(\.openURL) private var openURL
   @State private var authorized = PalateCalendar.authorized
   @State private var expanded = false
   @State private var sources = false
   @State private var options: [PalateCalendar.Choice] = []
-  @State private var selection = UserDefaults.standard.stringArray(forKey: "selectedCalendarIds")
-    .map(Set.init)
+  @State private var selection = PalateCalendar.selectedIDs
   @State private var target: PalateCalendar.Choice?
   @State private var picker = false
   @State private var confirmCreate = false
@@ -35,13 +33,13 @@ struct CalendarSettingsView: View {
             } label: {
               SettingsUI.Row(
                 title: "Calendar Sources",
-                detail: selection.map { "\($0.count) of \(options.count) selected" }
+                detail: selection.map { ids in "\(options.count { ids.contains($0.id) }) of \(options.count) selected" }
                   ?? "All \(options.count) calendar\(options.count == 1 ? "" : "s")",
                 symbol: "list.bullet", color: .blue,
                 disclosure: sources ? "chevron.up" : "chevron.down")
             }.buttonStyle(.plain)
             if sources {
-              if options.count > 1 {
+              if !options.isEmpty {
                 Button {
                   save(nil)
                 } label: {
@@ -99,17 +97,7 @@ struct CalendarSettingsView: View {
           }
         }
       } else {
-        SettingsUI.Row(
-          title: "Calendar Integration", detail: "Grant access to sync and export calendar events",
-          symbol: "calendar", color: .blue)
-        SettingsUI.Action(title: "Grant Calendar Access", symbol: "calendar") {
-          let status = EKEventStore.authorizationStatus(for: .event)
-          if status == .denied || status == .restricted {
-            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-          } else {
-            perform { _ = try await PalateCalendar.shared.request() }
-          }
-        }
+        CalendarAccessView { perform { _ = try await PalateCalendar.shared.request() } }
       }
       if busy { ProgressView() }
       if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
@@ -197,20 +185,28 @@ struct CalendarSettingsView: View {
 
   private func save(_ ids: Set<String>?) {
     selection = ids
-    UserDefaults.standard.set(ids.map { $0.sorted() }, forKey: "selectedCalendarIds")
-    Task { await PalateCalendar.shared.invalidate() }
+    PalateCalendar.selectedIDs = ids
   }
 
   private func refresh() async {
     authorized = PalateCalendar.authorized
-    guard authorized else { return }
-    options = await PalateCalendar.shared.choices()
-    selection = UserDefaults.standard.stringArray(forKey: "selectedCalendarIds").map(Set.init)
-    if let target, !options.contains(where: { $0.id == target.id && $0.writable }) {
-      self.target = nil
+    guard authorized else {
+      options = []
+      target = nil
+      counts = (0, 0)
+      picker = false
+      return
     }
-    do { counts = try await PalateCalendar.shared.exportCounts(store: store) } catch {
-      message = error.localizedDescription
+    let choices = await PalateCalendar.shared.choices()
+    guard !Task.isCancelled, PalateCalendar.authorized else { return }
+    options = choices
+    selection = PalateCalendar.selectedIDs
+    target = choices.first { $0.id == target?.id && $0.writable }
+    do {
+      let refreshed = try await PalateCalendar.shared.exportCounts(store: store)
+      if !Task.isCancelled, PalateCalendar.authorized { counts = refreshed }
+    } catch {
+      if !Task.isCancelled { message = error.localizedDescription }
     }
   }
   private func perform(_ action: @escaping @MainActor () async throws -> Void) {

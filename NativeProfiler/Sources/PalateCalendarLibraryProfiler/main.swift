@@ -1,15 +1,12 @@
 import AppKit
 import CalendarLibraryProfilerSupport
 import Foundation
+import ProfilerCore
 
 @main
 struct PalateCalendarLibraryProfilerMain {
+  @MainActor
   static func main() async {
-    await MainActor.run {
-      _ = NSApplication.shared
-      NSApp.setActivationPolicy(.accessory)
-    }
-
     do {
       let arguments = try CalendarLibraryProfilerArguments(
         commandLineArguments: Array(CommandLine.arguments.dropFirst())
@@ -19,30 +16,17 @@ struct PalateCalendarLibraryProfilerMain {
         return
       }
 
+      NSApplication.shared.setActivationPolicy(.accessory)
       let report = try await CalendarLibraryProfilerRunner().run(
         arguments: arguments
       )
       print(try CalendarLibraryProfilerJSONEncoder.string(for: report))
     } catch {
-      let authorizationStatus: String?
+      var authorizationStatus: String?
       if case CalendarLibraryProfilerError.calendarAccessUnavailable(let status, _) = error {
         authorizationStatus = status
-      } else {
-        authorizationStatus = nil
       }
-      let failure = CalendarLibraryProfilerFailureReport(
-        errorType: String(reflecting: type(of: error)),
-        message: error.localizedDescription,
-        authorizationStatus: authorizationStatus
-      )
-      if let json = try? CalendarLibraryProfilerJSONEncoder.string(for: failure) {
-        print(json)
-      } else {
-        print(
-          "{\"schemaVersion\":1,\"status\":\"error\",\"message\":\"Failed to encode profiler error\"}"
-        )
-      }
-      Foundation.exit(EXIT_FAILURE)
+      ReportJSON.fail(ProfilerFailure(error, authorizationStatus: authorizationStatus))
     }
   }
 }

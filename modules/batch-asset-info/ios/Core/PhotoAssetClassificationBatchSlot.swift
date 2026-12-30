@@ -1,5 +1,3 @@
-import Foundation
-
 public enum PhotoAssetClassificationBatchSlot: Sendable {
   case missing(assetId: String)
   case success(PhotoAssetClassification)
@@ -21,13 +19,12 @@ public enum PhotoAssetClassificationBatchSlot: Sendable {
   ) -> [PhotoAssetClassificationBatchSlot] {
     var slots: [PhotoAssetClassificationBatchSlot] = []
     slots.reserveCapacity(requestedAssetIds.count)
-    // Keep canonically equivalent but byte-distinct identifiers separate.
-    var firstRequestedIndexByAssetIdBytes: [Data: Int] = [:]
-    firstRequestedIndexByAssetIdBytes.reserveCapacity(requestedAssetIds.count)
+    var firstIndex: [UTF8Key: Int] = [:]
+    firstIndex.reserveCapacity(requestedAssetIds.count)
     for (index, assetId) in requestedAssetIds.enumerated() {
-      let bytes = Data(assetId.utf8)
-      if firstRequestedIndexByAssetIdBytes[bytes] == nil {
-        firstRequestedIndexByAssetIdBytes[bytes] = index
+      let key = UTF8Key(value: assetId)
+      if firstIndex[key] == nil {
+        firstIndex[key] = index
         slots.append(.missing(assetId: assetId))
       } else {
         slots.append(.duplicate(assetId: assetId))
@@ -35,9 +32,9 @@ public enum PhotoAssetClassificationBatchSlot: Sendable {
     }
 
     for outcome in outcomes {
-      let bytes = Data(outcome.assetId.utf8)
+      let key = UTF8Key(value: outcome.assetId)
       guard
-        let firstRequestedIndex = firstRequestedIndexByAssetIdBytes[bytes],
+        let firstRequestedIndex = firstIndex[key],
         case .missing(let assetId) = slots[firstRequestedIndex]
       else {
         continue

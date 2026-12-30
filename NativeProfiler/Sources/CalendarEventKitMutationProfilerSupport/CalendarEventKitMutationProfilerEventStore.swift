@@ -10,7 +10,7 @@ public final class CalendarEventKitMutationProfilerEventStore:
   private let calendarIdentifier: String
   private let productionCandidate:
     CalendarEventKitMutationProfilerProductionCandidate<CalendarEventKitMutationBackend>
-  private var activeEventIdentifiers: [String] = []
+  private var activeEventIdentifiers: Set<String> = []
 
   public init(eventStore: EKEventStore, calendar: EKCalendar) {
     let calendarIdentifier = calendar.calendarIdentifier
@@ -19,7 +19,8 @@ public final class CalendarEventKitMutationProfilerEventStore:
     productionCandidate = CalendarEventKitMutationProfilerProductionCandidate(
       calendarIdentifier: calendarIdentifier,
       makeBackend: {
-        CalendarEventKitMutationBackend(eventStore: eventStore)
+        CalendarEventKitMutationBackend(
+          eventStore: eventStore, restrictingDeletesTo: calendarIdentifier, singleEventsOnly: true)
       }
     )
   }
@@ -33,9 +34,7 @@ public final class CalendarEventKitMutationProfilerEventStore:
       return try createLegacyEvents(events)
     case .candidate:
       let execution = try productionCandidate.create(events: events)
-      if !execution.eventIdentifiers.isEmpty {
-        try trackActiveEvents(in: CalendarEventKitMutationProfilerDataset.queryRange(for: events))
-      }
+      activeEventIdentifiers.formUnion(execution.eventIdentifiers)
       return execution
     }
   }
@@ -43,23 +42,15 @@ public final class CalendarEventKitMutationProfilerEventStore:
   public func fetchEvents(
     in range: DateInterval
   ) throws -> [CalendarEventKitMutationProfilerEventSnapshot] {
-    let events = try persistedEvents(in: range)
-    let identifiers = events.map(\.calendarItemIdentifier)
-    let uniqueNonemptyIdentifiers = Set(identifiers.filter { !$0.isEmpty })
-    guard uniqueNonemptyIdentifiers.count == events.count else {
-      throw CalendarEventKitMutationProfilerError.invalidEventIdentifiers(
-        phase: "EventKit readback",
-        expectedCount: events.count,
-        actualCount: uniqueNonemptyIdentifiers.count
-      )
-    }
-    return events.map { event in
+    let predicate = eventStore.predicateForEvents(
+      withStart: range.start, end: range.end, calendars: [try requiredCalendar()])
+    return try eventStore.events(matching: predicate).map { event in
       CalendarEventKitMutationProfilerEventSnapshot(
         eventIdentifier: event.calendarItemIdentifier,
         semanticEvent: CalendarEventKitMutationProfilerSemanticEvent(
           title: event.title ?? "",
-          startMilliseconds: milliseconds(for: event.startDate),
-          endMilliseconds: milliseconds(for: event.endDate),
+          startMilliseconds: try milliseconds(for: event.startDate),
+          endMilliseconds: try milliseconds(for: event.endDate),
           location: event.location ?? "",
           notes: event.notes ?? "",
           isAllDay: event.isAllDay
@@ -72,48 +63,38 @@ public final class CalendarEventKitMutationProfilerEventStore:
     eventIdentifiers: [String],
     strategy: CalendarEventKitMutationProfilerStrategy
   ) throws -> CalendarEventKitMutationProfilerMutationExecution {
-    let execution: CalendarEventKitMutationProfilerMutationExecution
+    guard activeEventIdentifiers.isSuperset(of: eventIdentifiers) else {
+      throw CalendarEventKitMutationProfilerError.identifierMappingChanged(phase: "delete")
+    }
     switch strategy {
     case .legacy:
-      execution = try deleteLegacyEvents(eventIdentifiers)
+      return try deleteLegacyEvents(eventIdentifiers)
     case .candidate:
-      execution = try productionCandidate.delete(eventIdentifiers: eventIdentifiers)
-      removeActiveEvents(identifiers: Set(execution.eventIdentifiers))
+      let execution = try productionCandidate.delete(eventIdentifiers: eventIdentifiers)
+      activeEventIdentifiers.subtract(execution.eventIdentifiers)
+      return execution
     }
-    return execution
   }
 
   public func cleanupActiveEvents() throws {
-    guard !activeEventIdentifiers.isEmpty else {
-      return
-    }
-
-    let identifiersToRemove = activeEventIdentifiers
-    var failedIdentifiers: [String] = []
+    var failedIdentifiers = Set<String>()
     var failureMessages: [String] = []
-    var stagedRemovalCount = 0
-    for identifier in identifiersToRemove {
-      guard !identifier.isEmpty else {
-        failedIdentifiers.append(identifier)
-        failureMessages.append("<unassigned>: missing EventKit identifier")
-        continue
-      }
-      guard let event = eventStore.calendarItem(withIdentifier: identifier) as? EKEvent else {
-        continue
-      }
+    var hasChanges = false
+    for identifier in activeEventIdentifiers {
       do {
+        guard let event = try activeEvent(identifier) else { continue }
         try eventStore.remove(event, span: .thisEvent, commit: false)
-        stagedRemovalCount += 1
+        hasChanges = true
       } catch {
-        if eventStore.calendarItem(withIdentifier: identifier) == nil {
+        if !identifier.isEmpty, eventStore.calendarItem(withIdentifier: identifier) == nil {
           continue
         }
-        failedIdentifiers.append(identifier)
-        failureMessages.append("\(identifier): \(error.localizedDescription)")
+        failedIdentifiers.insert(identifier)
+        failureMessages.append(error.localizedDescription)
       }
     }
 
-    if stagedRemovalCount > 0 {
+    if hasChanges {
       do {
         try eventStore.commit()
       } catch {
@@ -144,7 +125,7 @@ public final class CalendarEventKitMutationProfilerEventStore:
       let event = makeEvent(from: semanticEvent, calendar: calendar)
       try eventStore.save(event, span: .thisEvent, commit: true)
       let identifier = event.calendarItemIdentifier
-      activeEventIdentifiers.append(identifier)
+      activeEventIdentifiers.insert(identifier)
       identifiers.append(identifier)
     }
 
@@ -157,23 +138,15 @@ public final class CalendarEventKitMutationProfilerEventStore:
     )
   }
 
-  private func persistedEvents(in range: DateInterval) throws -> [EKEvent] {
-    let calendar = try requiredCalendar()
-    let predicate = eventStore.predicateForEvents(
-      withStart: range.start,
-      end: range.end,
-      calendars: [calendar]
-    )
-    return eventStore.events(matching: predicate)
-  }
-
-  private func trackActiveEvents(in range: DateInterval) throws {
-    let knownIdentifiers = Set(activeEventIdentifiers)
-    activeEventIdentifiers.append(
-      contentsOf: try persistedEvents(in: range).map(\.calendarItemIdentifier).filter {
-        !knownIdentifiers.contains($0)
-      }
-    )
+  private func activeEvent(_ identifier: String) throws -> EKEvent? {
+    guard !identifier.isEmpty else {
+      throw CalendarEventKitMutationProfilerError.eventIdentifierLookupFailed(identifier: identifier)
+    }
+    guard let item = eventStore.calendarItem(withIdentifier: identifier) else { return nil }
+    guard let event = item as? EKEvent, event.calendar?.calendarIdentifier == calendarIdentifier else {
+      throw CalendarEventKitMutationProfilerError.eventIdentifierLookupFailed(identifier: identifier)
+    }
+    return event
   }
 
   private func requiredCalendar() throws -> EKCalendar {
@@ -190,13 +163,13 @@ public final class CalendarEventKitMutationProfilerEventStore:
   ) throws -> CalendarEventKitMutationProfilerMutationExecution {
     let start = DispatchTime.now().uptimeNanoseconds
     for identifier in eventIdentifiers {
-      guard let event = eventStore.calendarItem(withIdentifier: identifier) as? EKEvent else {
+      guard let event = try activeEvent(identifier) else {
         throw CalendarEventKitMutationProfilerError.eventIdentifierLookupFailed(
           identifier: identifier
         )
       }
       try eventStore.remove(event, span: .thisEvent, commit: true)
-      removeActiveEvent(identifier: identifier)
+      activeEventIdentifiers.remove(identifier)
     }
     let end = DispatchTime.now().uptimeNanoseconds
     return CalendarEventKitMutationProfilerMutationExecution(
@@ -222,15 +195,10 @@ public final class CalendarEventKitMutationProfilerEventStore:
     return event
   }
 
-  private func milliseconds(for date: Date) -> Int64 {
-    Int64((date.timeIntervalSince1970 * 1_000).rounded())
-  }
-
-  private func removeActiveEvent(identifier: String) {
-    activeEventIdentifiers.removeAll { $0 == identifier }
-  }
-
-  private func removeActiveEvents(identifiers: Set<String>) {
-    activeEventIdentifiers.removeAll { identifiers.contains($0) }
+  private func milliseconds(for date: Date?) throws -> Int64 {
+    guard let date, let value = Int64(exactly: (date.timeIntervalSince1970 * 1_000).rounded()) else {
+      throw CalendarEventKitMutationProfilerError.invalidSampleDates
+    }
+    return value
   }
 }

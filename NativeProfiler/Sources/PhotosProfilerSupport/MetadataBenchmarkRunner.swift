@@ -12,167 +12,103 @@ public final class MetadataBenchmarkRunner {
     sessionSetupMilliseconds = Self.elapsedMilliseconds(since: start)
   }
 
-  public func run(arguments: ProfilerArguments) throws -> (report: MetadataBenchmarkReport, assetIdentifiers: [String]) {
-    let profiledAssetCount = min(arguments.maximumAssetCount ?? session.totalCount, session.totalCount)
-    let coldBatchSize = arguments.batchSizes[0]
-    let coldResult = try measureColdRetained(batchSize: coldBatchSize, assetLimit: profiledAssetCount)
-    let canonicalIdentifiers = coldResult.identifiers
-    let canonicalDigest = Self.digest(canonicalIdentifiers)
-    try validate(
-      [coldResult.measurement],
-      against: canonicalDigest,
-      batchSize: coldBatchSize,
-      strategy: "coldRetainedFetchResult"
-    )
-    let coldRetainedPass = Self.strategy(
-      name: "coldRetainedFetchResult",
-      batchSize: coldBatchSize,
-      measurements: [coldResult.measurement]
-    )
-
+  public func run(arguments: ProfilerArguments) throws
+    -> (report: MetadataBenchmarkReport, assetIdentifiers: [String])
+  {
+    let count = min(arguments.maximumAssetCount ?? session.totalCount, session.totalCount)
+    let firstBatch = arguments.batchSizes[0]
+    let cold = try measureRetained(batchSize: firstBatch, assetLimit: count, iteration: 0, capture: true)
     var strategies: [MetadataBenchmarkReport.Strategy] = []
     var validations: [MetadataBenchmarkReport.Validation] = []
 
-    for batchSize in arguments.batchSizes {
-      for _ in 0..<arguments.warmupIterations {
-        _ = try measureRetained(batchSize: batchSize, assetLimit: profiledAssetCount, iteration: 0)
-        _ = measureRefetch(identifiers: canonicalIdentifiers, batchSize: batchSize, iteration: 0)
+    for size in arguments.batchSizes {
+      var retained: [MetadataBenchmarkReport.Measurement] = []
+      var refetched: [MetadataBenchmarkReport.Measurement] = []
+      for index in 0..<(arguments.warmupIterations + arguments.iterations) {
+        try Task.checkCancellation()
+        let iteration = index + 1 - arguments.warmupIterations
+        func snapshot() throws -> MetadataBenchmarkReport.Measurement {
+          try measureRetained(batchSize: size, assetLimit: count, iteration: iteration).measurement
+        }
+        func refetch() throws -> MetadataBenchmarkReport.Measurement {
+          try measureRefetch(identifiers: cold.identifiers, batchSize: size, iteration: iteration)
+        }
+
+        // Alternate the first arm, including warmups, to reduce PhotoKit cache bias.
+        let first = try index.isMultiple(of: 2) ? snapshot() : refetch()
+        let second = try index.isMultiple(of: 2) ? refetch() : snapshot()
+        let (snapshotResult, refetchResult) = index.isMultiple(of: 2) ? (first, second) : (second, first)
+        try validate(snapshotResult, against: cold.measurement, batchSize: size, strategy: "retainedFetchResult")
+        try validate(refetchResult, against: cold.measurement, batchSize: size, strategy: "repeatedIdentifierRefetch")
+        if iteration > 0 {
+          retained.append(snapshotResult)
+          refetched.append(refetchResult)
+        }
       }
 
-      let retained = try (1...arguments.iterations).map {
-        try measureRetained(batchSize: batchSize, assetLimit: profiledAssetCount, iteration: $0)
-      }
-      let refetched = (1...arguments.iterations).map {
-        measureRefetch(identifiers: canonicalIdentifiers, batchSize: batchSize, iteration: $0)
-      }
-
-      try validate(retained, against: canonicalDigest, batchSize: batchSize, strategy: "retainedFetchResult")
-      try validate(refetched, against: canonicalDigest, batchSize: batchSize, strategy: "repeatedIdentifierRefetch")
-
-      let retainedStrategy = Self.strategy(
-        name: "retainedFetchResult",
-        batchSize: batchSize,
-        measurements: retained
-      )
-      let refetchedStrategy = Self.strategy(
-        name: "repeatedIdentifierRefetch",
-        batchSize: batchSize,
-        measurements: refetched
-      )
-      strategies.append(retainedStrategy)
-      strategies.append(refetchedStrategy)
-
-      let retainedDigest = retained[0].identifierDigest
-      let refetchedDigest = refetched[0].identifierDigest
-      let retainedCount = retained[0].assetCount
-      let refetchedCount = refetched[0].assetCount
-      validations.append(
-        MetadataBenchmarkReport.Validation(
-          batchSize: batchSize,
-          retainedAssetCount: retainedCount,
-          refetchedAssetCount: refetchedCount,
-          retainedIdentifierDigest: retainedDigest,
-          refetchedIdentifierDigest: refetchedDigest,
-          countsMatch: retainedCount == refetchedCount,
-          identifierDigestsMatch: retainedDigest == refetchedDigest,
-          retainedMedianMilliseconds: retainedStrategy.summary.medianMilliseconds,
-          refetchedMedianMilliseconds: refetchedStrategy.summary.medianMilliseconds,
-          retainedSpeedupVersusRefetch: Self.speedup(
-            baselineMilliseconds: refetchedStrategy.summary.medianMilliseconds,
-            candidateMilliseconds: retainedStrategy.summary.medianMilliseconds
-          )
-        )
-      )
+      let snapshot = Self.strategy(name: "retainedFetchResult", batchSize: size, measurements: retained)
+      let refetch = Self.strategy(name: "repeatedIdentifierRefetch", batchSize: size, measurements: refetched)
+      strategies.append(contentsOf: [snapshot, refetch])
+      let baseline = refetch.summary.medianMilliseconds
+      let candidate = snapshot.summary.medianMilliseconds
+      validations.append(.init(
+        batchSize: size,
+        retainedAssetCount: retained[0].assetCount,
+        refetchedAssetCount: refetched[0].assetCount,
+        retainedIdentifierDigest: retained[0].identifierDigest,
+        refetchedIdentifierDigest: refetched[0].identifierDigest,
+        countsMatch: retained[0].assetCount == refetched[0].assetCount,
+        identifierDigestsMatch: retained[0].identifierDigest == refetched[0].identifierDigest,
+        retainedMedianMilliseconds: candidate,
+        refetchedMedianMilliseconds: baseline,
+        retainedSpeedupVersusRefetch: candidate > 0 ? baseline / candidate : 0))
     }
 
     let report = MetadataBenchmarkReport(
       sessionSetupMilliseconds: sessionSetupMilliseconds,
       snapshotAssetCount: session.totalCount,
-      profiledAssetCount: profiledAssetCount,
-      canonicalIdentifierDigest: canonicalDigest.signature,
-      coldRetainedPass: coldRetainedPass,
+      profiledAssetCount: count,
+      canonicalIdentifierDigest: cold.measurement.identifierDigest,
+      coldRetainedPass: Self.strategy(
+        name: "coldRetainedFetchResult", batchSize: firstBatch, measurements: [cold.measurement]),
       strategies: strategies,
-      validations: validations
-    )
-    return (report, canonicalIdentifiers)
-  }
-
-  private func measureColdRetained(
-    batchSize: Int,
-    assetLimit: Int
-  ) throws -> (measurement: MetadataBenchmarkReport.Measurement, identifiers: [String]) {
-    let start = DispatchTime.now().uptimeNanoseconds
-    var identifiers: [String] = []
-    identifiers.reserveCapacity(assetLimit)
-    var digest = StableIdentifierDigest()
-    var offset = 0
-
-    while offset < assetLimit {
-      let pageLimit = min(batchSize, assetLimit - offset)
-      let page = try session.page(offset: offset, limit: pageLimit)
-      guard !page.assets.isEmpty else {
-        throw MetadataBenchmarkError.emptyPageBeforeEnd(offset: offset, totalCount: assetLimit)
-      }
-
-      for asset in page.assets.prefix(assetLimit - identifiers.count) {
-        identifiers.append(asset.id)
-        digest.add(asset.id)
-      }
-      if identifiers.count >= assetLimit {
-        break
-      }
-      offset = try nextOffset(from: page.nextOffset, currentOffset: offset, totalCount: assetLimit)
-    }
-
-    return (
-      MetadataBenchmarkReport.Measurement(
-        iteration: 0,
-        elapsedMilliseconds: Self.elapsedMilliseconds(since: start),
-        assetCount: digest.count,
-        identifierDigest: digest.signature
-      ),
-      identifiers
-    )
+      validations: validations)
+    return (report, cold.identifiers)
   }
 
   private func measureRetained(
-    batchSize: Int,
-    assetLimit: Int,
-    iteration: Int
-  ) throws -> MetadataBenchmarkReport.Measurement {
+    batchSize: Int, assetLimit: Int, iteration: Int, capture: Bool = false
+  ) throws -> (measurement: MetadataBenchmarkReport.Measurement, identifiers: [String]) {
     let start = DispatchTime.now().uptimeNanoseconds
+    var identifiers: [String] = []
+    if capture { identifiers.reserveCapacity(assetLimit) }
     var digest = StableIdentifierDigest()
     var offset = 0
 
-    while offset < assetLimit {
-      let pageLimit = min(batchSize, assetLimit - offset)
-      let page = try session.page(offset: offset, limit: pageLimit)
+    while digest.count < assetLimit {
+      let page = try session.page(offset: offset, limit: min(batchSize, assetLimit - digest.count))
       guard !page.assets.isEmpty else {
         throw MetadataBenchmarkError.emptyPageBeforeEnd(offset: offset, totalCount: assetLimit)
       }
-
-      for asset in page.assets.prefix(assetLimit - digest.count) {
+      for asset in page.assets {
+        if capture { identifiers.append(asset.id) }
         digest.add(asset.id)
       }
-      if digest.count >= assetLimit {
-        break
+      if digest.count < assetLimit {
+        offset = try nextOffset(from: page.nextOffset, currentOffset: offset, totalCount: assetLimit)
       }
-      offset = try nextOffset(from: page.nextOffset, currentOffset: offset, totalCount: assetLimit)
     }
 
-    return MetadataBenchmarkReport.Measurement(
-      iteration: iteration,
-      elapsedMilliseconds: Self.elapsedMilliseconds(since: start),
-      assetCount: digest.count,
-      identifierDigest: digest.signature
-    )
+    return (.init(
+      iteration: iteration, elapsedMilliseconds: Self.elapsedMilliseconds(since: start),
+      assetCount: digest.count, identifierDigest: digest.signature), identifiers)
   }
 
   private func measureRefetch(
     identifiers: [String],
     batchSize: Int,
     iteration: Int
-  ) -> MetadataBenchmarkReport.Measurement {
+  ) throws -> MetadataBenchmarkReport.Measurement {
     let start = DispatchTime.now().uptimeNanoseconds
     var digest = StableIdentifierDigest()
 
@@ -180,11 +116,12 @@ public final class MetadataBenchmarkRunner {
       let batchEnd = min(batchStart + batchSize, identifiers.count)
       let batch = Array(identifiers[batchStart..<batchEnd])
 
-      autoreleasepool {
+      try autoreleasepool {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: batch, options: nil)
-        fetched.enumerateObjects { asset, _, _ in
-          let metadata = PhotoAssetMetadata(asset: asset)
-          digest.add(metadata.id)
+        for index in 0..<fetched.count {
+          try Task.checkCancellation()
+          let record = try PhotoAssetScanRecord(asset: fetched.object(at: index))
+          digest.add(record.id)
         }
       }
     }
@@ -208,24 +145,17 @@ public final class MetadataBenchmarkRunner {
   }
 
   private func validate(
-    _ measurements: [MetadataBenchmarkReport.Measurement],
-    against canonicalDigest: StableIdentifierDigest,
+    _ measurement: MetadataBenchmarkReport.Measurement,
+    against expected: MetadataBenchmarkReport.Measurement,
     batchSize: Int,
     strategy: String
   ) throws {
-    for measurement in measurements {
-      guard measurement.assetCount == canonicalDigest.count,
-            measurement.identifierDigest == canonicalDigest.signature
-      else {
-        let actual = "\(measurement.assetCount)/\(measurement.identifierDigest)"
-        let expected = "\(canonicalDigest.count)/\(canonicalDigest.signature)"
-        throw MetadataBenchmarkError.validationFailed(
-          batchSize: batchSize,
-          strategy: strategy,
-          expected: expected,
-          actual: actual
-        )
-      }
+    guard measurement.assetCount == expected.assetCount,
+      measurement.identifierDigest == expected.identifierDigest else {
+      throw MetadataBenchmarkError.validationFailed(
+        batchSize: batchSize, strategy: strategy,
+        expected: "\(expected.assetCount)/\(expected.identifierDigest)",
+        actual: "\(measurement.assetCount)/\(measurement.identifierDigest)")
     }
   }
 
@@ -245,19 +175,7 @@ public final class MetadataBenchmarkRunner {
     )
   }
 
-  private static func digest(_ identifiers: [String]) -> StableIdentifierDigest {
-    var digest = StableIdentifierDigest()
-    for identifier in identifiers {
-      digest.add(identifier)
-    }
-    return digest
-  }
-
   private static func elapsedMilliseconds(since start: UInt64) -> Double {
     Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-  }
-
-  private static func speedup(baselineMilliseconds: Double, candidateMilliseconds: Double) -> Double {
-    candidateMilliseconds > 0 ? baselineMilliseconds / candidateMilliseconds : 0
   }
 }

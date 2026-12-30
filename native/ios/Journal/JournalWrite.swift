@@ -1,20 +1,38 @@
-import CoreLocation
 import Foundation
 
 enum JournalWrite {
   static var now: SQLValue { .integer(Int64(Date().timeIntervalSince1970 * 1_000)) }
   static func optional(_ value: String) -> SQLValue { value.isEmpty ? .null : .text(value) }
 
-  static func register(_ db: SQLiteConnection, _ place: JournalPlace) throws {
+  static func saveNotes(_ db: SQLiteConnection, visitID: String, original: String, value: String) throws {
+    try db.execute(
+      "UPDATE visits SET notes=?,updatedAt=? WHERE id=? AND coalesce(notes,'')=?",
+      [optional(value), now, .text(visitID), .text(original)])
+    guard db.changes == 1 else {
+      throw StorageError("This visit changed or was removed. Copy your draft before reloading the visit.")
+    }
+  }
+
+  // Ordinary confirmations keep any details the user has edited.
+  static func register(_ db: SQLiteConnection, _ place: JournalPlace, editing: Bool = false) throws {
+    let action = editing ? """
+      UPDATE SET name=excluded.name,latitude=excluded.latitude,longitude=excluded.longitude,
+        address=excluded.address,cuisine=excluded.cuisine,phone=excluded.phone,website=excluded.website,
+        priceLevel=excluded.priceLevel,notes=excluded.notes
+      """ : "NOTHING"
+    func trimmed(_ value: String) -> String {
+      editing ? value.trimmingCharacters(in: .whitespacesAndNewlines) : value
+    }
     try db.execute(
       """
       INSERT INTO restaurants(id,name,latitude,longitude,address,cuisine,phone,website,priceLevel,notes)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO \(action)
       """,
       [
-        .text(place.id), .text(place.name), .real(place.latitude), .real(place.longitude),
-        optional(place.address), optional(place.cuisine), optional(place.phone), optional(place.website),
-        place.price.map { .integer(Int64($0)) } ?? .null, optional(place.notes),
+        .text(place.id), .text(trimmed(place.name)), .real(place.latitude), .real(place.longitude),
+        optional(trimmed(place.address)), optional(trimmed(place.cuisine)), optional(trimmed(place.phone)),
+        optional(trimmed(place.website)), place.price.map { .integer(Int64($0)) } ?? .null,
+        optional(trimmed(place.notes)),
       ])
   }
 
@@ -30,12 +48,12 @@ enum JournalWrite {
       return .null
     }
     let year = SQLValue.integer(Int64(visitYear))
-    let row = try db.rows(
+    let row = try db.first(
       """
-      SELECT distinction,green_star FROM catalog.restaurant_awards WHERE restaurant_id=?
-      ORDER BY (year<=?) DESC, CASE WHEN year<=? THEN -year ELSE year END LIMIT 1
-      """, [.integer(id), year, year]
-    ).first
+      SELECT distinction,green_star FROM catalog.restaurant_awards WHERE restaurant_id=?1
+      ORDER BY (year<=?2) DESC, CASE WHEN year<=?2 THEN -year ELSE year END LIMIT 1
+      """, [.integer(id), year]
+    )
     let labels = [row?.string("distinction"), row?.int("green_star") == 1 ? "Green Star" : nil]
       .compactMap { $0 }.filter { !$0.isEmpty }
     return optional(labels.joined(separator: ", "))
@@ -58,6 +76,7 @@ enum JournalWrite {
         awardAtVisit=CASE WHEN restaurantId=?1 THEN coalesce(awardAtVisit,?2) ELSE ?2 END,
         updatedAt=?3 WHERE id=?4 AND status='pending'
       """, [.text(place.id), award(db, place: place, date: date), now, .text(visitID)])
+    try requireChange(db)
   }
 
   static func manual(_ db: SQLiteConnection, place: JournalPlace, date: Date, notes: String) throws
@@ -76,29 +95,45 @@ enum JournalWrite {
       ])
   }
 
-  static func status(_ db: SQLiteConnection, _ id: String, _ value: String) throws {
+  static func reject(_ db: SQLiteConnection, id: String) throws {
     try db.execute(
-      "UPDATE visits SET status=?,updatedAt=? WHERE id=?", [.text(value), now, .text(id)])
+      "UPDATE visits SET status='rejected',updatedAt=? WHERE id=? AND status='pending'",
+      [now, .text(id)])
+    try requireChange(db)
+  }
+
+  static func reset(_ db: SQLiteConnection, visit: JournalVisit) throws {
+    try db.execute(
+      "UPDATE visits SET status='pending',updatedAt=? WHERE id=? AND status=?",
+      [now, .text(visit.id), .text(visit.status)])
+    try requireChange(db)
+  }
+
+  private static func requireChange(_ db: SQLiteConnection) throws {
+    guard db.changes == 1 else { throw StorageError("This visit has already been reviewed or removed.") }
   }
 
   static func merge(_ db: SQLiteConnection, target: String, source: String) throws {
-    guard target != source,
-      try db.rows("SELECT id FROM visits WHERE id IN (?,?)", [.text(target), .text(source)]).count
-        == 2
-    else {
-      throw CocoaError(.fileNoSuchFile)
-    }
     let ids: [SQLValue] = [.text(target), .text(source)]
+    guard try db.first("SELECT count(*) n FROM visits WHERE id IN (?,?)", ids)?.int("n") == 2 else {
+      throw StorageError("One of the selected visits is no longer available.")
+    }
     try db.execute("UPDATE photos SET visitId=? WHERE visitId=?", ids)
     try db.execute(
       """
       UPDATE visits AS t SET startTime=min(t.startTime,s.startTime),endTime=max(t.endTime,s.endTime),
       centerLat=coalesce(p.lat,t.centerLat),centerLon=coalesce(p.lon,t.centerLon),photoCount=p.n,
+      awardAtVisit=CASE WHEN t.restaurantId=s.restaurantId AND coalesce(trim(t.awardAtVisit),'')=''
+                        THEN s.awardAtVisit ELSE t.awardAtVisit END,
       notes=CASE WHEN coalesce(s.notes,'')='' OR t.notes=s.notes THEN t.notes
                  WHEN coalesce(t.notes,'')='' THEN s.notes ELSE t.notes||char(10,10)||s.notes END,
       foodProbable=max(s.foodProbable,t.foodProbable,coalesce(p.food,0)),updatedAt=?
       FROM visits s,(SELECT count(*) n,avg(CASE WHEN longitude IS NOT NULL THEN latitude END) lat,
-        avg(CASE WHEN latitude IS NOT NULL THEN longitude END) lon,max(foodDetected) food FROM photos WHERE visitId=?) p
+        CASE WHEN max(longitude)-min(longitude)>180 THEN
+          atan2(avg(sin(radians(longitude))) FILTER (WHERE latitude IS NOT NULL),
+                avg(cos(radians(longitude))) FILTER (WHERE latitude IS NOT NULL))*180/pi()
+          ELSE avg(CASE WHEN latitude IS NOT NULL THEN longitude END) END lon,
+        max(foodDetected) food FROM photos WHERE visitId=?) p
       WHERE t.id=? AND s.id=?
       """, [now, .text(target)] + ids)
     // Keep the event and its export receipt together. Never mark an unrelated event as ours.
@@ -133,22 +168,22 @@ enum JournalWrite {
   }
 
   static func ignore(_ db: SQLiteConnection, visit: JournalVisit) throws {
-    let center = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
     try db.execute(
-      "INSERT INTO ignored_locations VALUES(?,?,?,?,?,?)",
+      """
+      INSERT INTO ignored_locations(id,latitude,longitude,radius,name,createdAt)
+      SELECT ?,centerLat,centerLon,100,?,? FROM visits
+      WHERE id=? AND status='pending' AND centerLat=? AND centerLon=?
+      """,
       [
-        .text(UUID().uuidString), .real(visit.latitude), .real(visit.longitude), .integer(100),
-        optional(visit.title), now,
+        .text(UUID().uuidString), optional(visit.title), now,
+        .text(visit.id), .real(visit.latitude), .real(visit.longitude),
       ])
-    let candidates = try db.rows(
-      "SELECT id,centerLat,centerLon FROM visits WHERE status='pending' AND centerLat BETWEEN ? AND ?",
-      [.real(visit.latitude - 0.001), .real(visit.latitude + 0.001)])
-    for row in candidates {
-      guard let id = row.string("id"), let lat = row.double("centerLat"),
-        let lon = row.double("centerLon"),
-        center.distance(from: CLLocation(latitude: lat, longitude: lon)) <= 100
-      else { continue }
-      try status(db, id, "rejected")
-    }
+    try requireChange(db)
+    try db.execute(
+      """
+      UPDATE visits SET status='rejected',updatedAt=?1
+      WHERE status='pending' AND centerLat BETWEEN ?2-0.001 AND ?2+0.001
+        AND palate_distance(?2,?3,centerLat,centerLon)<=100
+      """, [now, .real(visit.latitude), .real(visit.longitude)])
   }
 }

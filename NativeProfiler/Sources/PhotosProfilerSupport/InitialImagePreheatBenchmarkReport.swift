@@ -1,5 +1,6 @@
 import BatchAssetInfoCore
 import Foundation
+import ProfilerCore
 
 public struct InitialImagePreheatBenchmarkReport: Encodable, Sendable {
   public enum Arm: String, Encodable, Equatable, Sendable {
@@ -21,31 +22,7 @@ public struct InitialImagePreheatBenchmarkReport: Encodable, Sendable {
     public let preheatMaximumKeyCount: Int
   }
 
-  public struct PreheatMetrics: Encodable, Equatable, Sendable {
-    public let updateCount: Int
-    public let startedKeyCount: Int
-    public let stoppedKeyCount: Int
-    public let retainedKeyCount: Int
-    public let fetchIdentifierCount: Int
-    public let cacheStartCallCount: Int
-    public let cacheStopCallCount: Int
-    public let cacheStopAllCount: Int
-    public let activeKeyCount: Int
-    public let pendingKeyCount: Int
-
-    init(_ metrics: PhotoAssetThumbnailPreheatRuntimeMetrics) {
-      updateCount = metrics.updateCount
-      startedKeyCount = metrics.startedKeyCount
-      stoppedKeyCount = metrics.stoppedKeyCount
-      retainedKeyCount = metrics.retainedKeyCount
-      fetchIdentifierCount = metrics.fetchIdentifierCount
-      cacheStartCallCount = metrics.cacheStartCallCount
-      cacheStopCallCount = metrics.cacheStopCallCount
-      cacheStopAllCount = metrics.cacheStopAllCount
-      activeKeyCount = metrics.activeKeyCount
-      pendingKeyCount = metrics.pendingKeyCount
-    }
-  }
+  public typealias PreheatMetrics = ThumbnailScrollBenchmarkReport.PreheatMetrics
 
   public struct StoreMetrics: Encodable, Equatable, Sendable {
     public struct AssetFetchScheduler: Encodable, Equatable, Sendable {
@@ -97,7 +74,7 @@ public struct InitialImagePreheatBenchmarkReport: Encodable, Sendable {
       assetFetchIdentifierCount = metrics.assetFetchIdentifierCount
       imageRequestCount = metrics.imageRequestCount
       assetFetchScheduler = AssetFetchScheduler(metrics.assetFetchScheduler)
-      preheat = PreheatMetrics(metrics.preheat)
+      preheat = metrics.preheat
     }
   }
 
@@ -207,44 +184,21 @@ public struct InitialImagePreheatBenchmarkReport: Encodable, Sendable {
     let matching = measurements.filter { $0.imageCount == imageCount }
     let control = aggregate(matching.filter { $0.arm == .control })
     let windowedPreheat = aggregate(matching.filter { $0.arm == .windowedPreheat })
+    let speedup = SampleStatistics.speedups(from: control, to: windowedPreheat)
     return CountComparison(
       imageCount: imageCount,
       control: control,
       windowedPreheat: windowedPreheat,
       targetLatencySpeedup: TargetLatencySpeedup(
-        firstRenderable: speedup(
-          control.medianTargetFirstRenderableMilliseconds,
-          windowedPreheat.medianTargetFirstRenderableMilliseconds
-        ),
-        firstFinal: speedup(
-          control.medianTargetFirstFinalMilliseconds,
-          windowedPreheat.medianTargetFirstFinalMilliseconds
-        ),
-        allVisibleFinal: speedup(
-          control.medianTargetAllVisibleFinalMilliseconds,
-          windowedPreheat.medianTargetAllVisibleFinalMilliseconds
-        ),
-        allTerminal: speedup(
-          control.medianTargetAllTerminalMilliseconds,
-          windowedPreheat.medianTargetAllTerminalMilliseconds
-        ),
-        finalP50: speedup(
-          control.medianTargetFinalP50Milliseconds,
-          windowedPreheat.medianTargetFinalP50Milliseconds
-        ),
-        finalP95: speedup(
-          control.medianTargetFinalP95Milliseconds,
-          windowedPreheat.medianTargetFinalP95Milliseconds
-        ),
-        finalMaximum: speedup(
-          control.medianTargetFinalMaximumMilliseconds,
-          windowedPreheat.medianTargetFinalMaximumMilliseconds
-        )
+        firstRenderable: speedup(\.medianTargetFirstRenderableMilliseconds),
+        firstFinal: speedup(\.medianTargetFirstFinalMilliseconds),
+        allVisibleFinal: speedup(\.medianTargetAllVisibleFinalMilliseconds),
+        allTerminal: speedup(\.medianTargetAllTerminalMilliseconds),
+        finalP50: speedup(\.medianTargetFinalP50Milliseconds),
+        finalP95: speedup(\.medianTargetFinalP95Milliseconds),
+        finalMaximum: speedup(\.medianTargetFinalMaximumMilliseconds)
       ),
-      endToEndSpeedup: speedup(
-        control.medianEndToEndMilliseconds,
-        windowedPreheat.medianEndToEndMilliseconds
-      )
+      endToEndSpeedup: speedup(\.medianEndToEndMilliseconds)
     )
   }
 
@@ -257,62 +211,34 @@ public struct InitialImagePreheatBenchmarkReport: Encodable, Sendable {
       targetFinalImageCount: measurements.reduce(0) { $0 + $1.target.finalCount },
       targetFailureCount: measurements.reduce(0) { $0 + $1.target.failureCount },
       targetTimedOutCount: measurements.reduce(0) { $0 + $1.target.timedOutCount },
-      medianLeadElapsedMilliseconds: median(measurements.map(\.lead.elapsedMilliseconds)),
-      medianTargetFirstRenderableMilliseconds: median(
+      medianLeadElapsedMilliseconds: SampleStatistics.median(measurements.map(\.lead.elapsedMilliseconds)),
+      medianTargetFirstRenderableMilliseconds: SampleStatistics.median(
         measurements.compactMap(\.target.firstRenderableMilliseconds)
       ),
-      medianTargetFirstFinalMilliseconds: median(
+      medianTargetFirstFinalMilliseconds: SampleStatistics.median(
         measurements.compactMap(\.target.firstFinalMilliseconds)
       ),
-      medianTargetAllVisibleFinalMilliseconds: medianWhenComplete(
-        measurements.map(\.target.allVisibleFinalMilliseconds),
-        expectedCount: measurements.count
+      medianTargetAllVisibleFinalMilliseconds: SampleStatistics.medianWhenComplete(
+        measurements.map(\.target.allVisibleFinalMilliseconds)
       ),
-      medianTargetAllTerminalMilliseconds: median(
+      medianTargetAllTerminalMilliseconds: SampleStatistics.median(
         measurements.map(\.target.allTerminalMilliseconds)
       ),
-      medianTargetFinalP50Milliseconds: median(
+      medianTargetFinalP50Milliseconds: SampleStatistics.median(
         measurements.compactMap { $0.target.finalLatency?.p50Milliseconds }
       ),
-      medianTargetFinalP95Milliseconds: median(
+      medianTargetFinalP95Milliseconds: SampleStatistics.median(
         measurements.compactMap { $0.target.finalLatency?.p95Milliseconds }
       ),
-      medianTargetFinalMaximumMilliseconds: median(
+      medianTargetFinalMaximumMilliseconds: SampleStatistics.median(
         measurements.compactMap { $0.target.finalLatency?.maximumMilliseconds }
       ),
-      medianInterphaseMilliseconds: median(
+      medianInterphaseMilliseconds: SampleStatistics.median(
         measurements.map { $0.continuousTiming.phaseMarkers.interphaseMilliseconds }
       ),
-      medianEndToEndMilliseconds: median(
+      medianEndToEndMilliseconds: SampleStatistics.median(
         measurements.map(\.continuousTiming.elapsedThroughTargetTerminalMilliseconds)
       )
     )
-  }
-
-  private static func median(_ values: [Double]) -> Double? {
-    guard !values.isEmpty else {
-      return nil
-    }
-    let sorted = values.sorted()
-    if sorted.count.isMultiple(of: 2) {
-      let upper = sorted.count / 2
-      return (sorted[upper - 1] + sorted[upper]) / 2
-    }
-    return sorted[sorted.count / 2]
-  }
-
-  private static func medianWhenComplete(_ values: [Double?], expectedCount: Int) -> Double? {
-    let complete = values.compactMap { $0 }
-    guard complete.count == expectedCount else {
-      return nil
-    }
-    return median(complete)
-  }
-
-  private static func speedup(_ control: Double?, _ candidate: Double?) -> Double? {
-    guard let control, let candidate, candidate > 0 else {
-      return nil
-    }
-    return control / candidate
   }
 }

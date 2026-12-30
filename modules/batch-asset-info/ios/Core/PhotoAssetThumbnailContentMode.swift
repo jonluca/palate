@@ -5,11 +5,6 @@ public enum PhotoAssetThumbnailContentMode: String, Hashable, Sendable {
   case aspectFit
 
   var photoKitValue: PHImageContentMode {
-    switch self {
-    case .aspectFill:
-      return .aspectFill
-    case .aspectFit:
-      return .aspectFit
-    }
+    self == .aspectFill ? .aspectFill : .aspectFit
   }
 }

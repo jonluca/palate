@@ -14,7 +14,7 @@ struct PhotoAssetThumbnailBatchAccumulator {
 
   mutating func drain() -> [PhotoAssetThumbnailRequestKey] {
     let drained = orderedKeys
-    orderedKeys.removeAll(keepingCapacity: true)
+    orderedKeys = []
     keys.removeAll(keepingCapacity: true)
     return drained
   }

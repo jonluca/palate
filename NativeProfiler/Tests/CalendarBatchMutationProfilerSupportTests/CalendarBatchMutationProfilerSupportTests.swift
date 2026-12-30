@@ -201,7 +201,7 @@ struct CalendarBatchMutationProfilerSupportTests {
     )
 
     #expect(current.orderedOutcomes == native.orderedOutcomes)
-    #expect(currentStore.sortedEvents() == nativeStore.sortedEvents())
+    #expect(currentStore.committedEvents() == nativeStore.committedEvents())
     #expect(current.orderedOutcomes.count == 2_000)
     #expect(current.orderedOutcomes.filter { $0.status == .failed }.count == 2)
     #expect(current.orderedOutcomes.filter { $0.status == .alreadyAbsent }.count == 1)
@@ -271,8 +271,8 @@ struct CalendarBatchMutationProfilerSupportTests {
     )
 
     #expect(current.orderedOutcomes == native.orderedOutcomes)
-    #expect(currentStore.sortedEvents() == [existingEvent])
-    #expect(nativeStore.sortedEvents() == [existingEvent])
+    #expect(currentStore.committedEvents() == [existingEvent.identifier: existingEvent])
+    #expect(nativeStore.committedEvents() == [existingEvent.identifier: existingEvent])
     #expect(native.counts.create.jsToNativeCalls == 1)
     #expect(native.counts.delete.jsToNativeCalls == 1)
     #expect(native.counts.create.eventKitCommits == 0)

@@ -43,7 +43,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     defer { temporary.remove() }
     try Data("stale".utf8).write(to: temporary.fileURL)
     let attestation = Attestation(
-      environment: temporary.environment(
+      environment: temporary.visionEnvironment(
         runID: "vision-run-packed",
         configuredTransport: "packed-v1"
       ),
@@ -82,7 +82,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     defer { temporary.remove() }
     var timestamp = 99.0
     let attestation = Attestation(
-      environment: temporary.environment(runID: "vision-run-balanced"),
+      environment: temporary.visionEnvironment(runID: "vision-run-balanced"),
       observedAtEpochSeconds: {
         timestamp += 1
         return timestamp
@@ -137,7 +137,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     defer { temporary.remove() }
     var timestampObservations = 0
     let attestation = Attestation(
-      environment: temporary.environment(runID: "vision-run-duplicate"),
+      environment: temporary.visionEnvironment(runID: "vision-run-duplicate"),
       observedAtEpochSeconds: {
         timestampObservations += 1
         return Double(timestampObservations)
@@ -164,7 +164,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     defer { temporary.remove() }
     var timestampObservations = 0
     let attestation = Attestation(
-      environment: temporary.environment(
+      environment: temporary.visionEnvironment(
         runID: "vision-run-mixed",
         configuredTransport: "legacy"
       ),
@@ -198,7 +198,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
   func instancesShareRunAggregate() throws {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
-    let environment = temporary.environment(runID: "vision-run-shared")
+    let environment = temporary.visionEnvironment(runID: "vision-run-shared")
     var firstTimestamps = [1.0, 4.0]
     var secondTimestamps = [2.0, 3.0]
     let first = Attestation(
@@ -246,10 +246,10 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
       secondTemporary.remove()
     }
     let first = Attestation(
-      environment: firstTemporary.environment(runID: "vision-run-first")
+      environment: firstTemporary.visionEnvironment(runID: "vision-run-first")
     )
     let second = Attestation(
-      environment: secondTemporary.environment(runID: "vision-run-second")
+      environment: secondTemporary.visionEnvironment(runID: "vision-run-second")
     )
     let dispatch = try #require(
       try first.beginDispatchIfRequested(
@@ -272,7 +272,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
         environment: [String: String],
         expected: Attestation.ValidationError
       )] = [
-        (temporary.environment(runID: ""), .invalidRunID),
+        (temporary.visionEnvironment(runID: ""), .invalidRunID),
         (
           [
             Attestation.validationRunIDEnvironmentKey: "vision-run-relative",
@@ -293,7 +293,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     }
 
     let valid = Attestation(
-      environment: temporary.environment(runID: "vision-run-invalid-count")
+      environment: temporary.visionEnvironment(runID: "vision-run-invalid-count")
     )
     #expect(throws: Attestation.ValidationError.invalidRequestedAssetCount(-1)) {
       try valid.beginDispatchIfRequested(
@@ -303,7 +303,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     }
 
     let nonfinite = Attestation(
-      environment: temporary.environment(runID: "vision-run-invalid-time"),
+      environment: temporary.visionEnvironment(runID: "vision-run-invalid-time"),
       observedAtEpochSeconds: { .infinity }
     )
     #expect(throws: Attestation.ValidationError.invalidObservedTimestamp) {
@@ -314,13 +314,30 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     }
   }
 
+  @Test("An overflow leaves the run and its in-flight dispatch intact")
+  func rejectsOverflow() throws {
+    let temporary = try TemporaryAttestationFile()
+    defer { temporary.remove() }
+    let run = Attestation(environment: temporary.visionEnvironment(runID: "overflow"))
+    let token = try run.beginDispatchIfRequested(selectedTransport: .legacy, requestedAssetCount: .max)
+    #expect(throws: Attestation.ValidationError.counterOverflow) {
+      try run.beginDispatchIfRequested(selectedTransport: .legacy, requestedAssetCount: 1)
+    }
+    let data = try Data(contentsOf: temporary.fileURL)
+    let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(json["configuredResultTransport"] is NSNull)
+    #expect(try temporary.payload().inFlightRequestedAssetCount == .max)
+    try run.completeDispatchIfRequested(token, completion: .resolved)
+    #expect(try temporary.payload().completedRequestedAssetCount == .max)
+  }
+
   @Test("A backward completion timestamp preserves the active dispatch")
   func backwardTimestampRollsBack() throws {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
     var timestamps = [2.0, 1.0, 3.0]
     let attestation = Attestation(
-      environment: temporary.environment(runID: "vision-run-clock"),
+      environment: temporary.visionEnvironment(runID: "vision-run-clock"),
       observedAtEpochSeconds: { timestamps.removeFirst() }
     )
     let dispatch = try #require(
@@ -358,7 +375,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     let missingFile = missingDirectory.appendingPathComponent("attestation.json")
     var timestamp = 0.0
     let attestation = Attestation(
-      environment: temporary.environment(
+      environment: temporary.visionEnvironment(
         runID: "vision-run-begin-retry",
         fileURL: missingFile
       ),
@@ -407,7 +424,7 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     )
     let nestedFile = nestedDirectory.appendingPathComponent("attestation.json")
     let attestation = Attestation(
-      environment: temporary.environment(
+      environment: temporary.visionEnvironment(
         runID: "vision-run-completion-retry",
         fileURL: nestedFile
       )
@@ -434,47 +451,5 @@ struct PhotoAssetVisionResultTransportRuntimeAttestationTests {
     #expect(payload.completedBatchCount == 1)
     #expect(payload.resolvedRequestedAssetCount == 9)
     #expect(payload.inFlightBatchCount == 0)
-  }
-
-  private struct TemporaryAttestationFile {
-    let directoryURL: URL
-    let fileURL: URL
-
-    init() throws {
-      directoryURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent(UUID().uuidString, isDirectory: true)
-      fileURL = directoryURL.appendingPathComponent("attestation.json")
-      try FileManager.default.createDirectory(
-        at: directoryURL,
-        withIntermediateDirectories: false
-      )
-    }
-
-    func environment(
-      runID: String,
-      configuredTransport: String? = nil,
-      fileURL: URL? = nil
-    ) -> [String: String] {
-      var environment = [
-        Attestation.validationRunIDEnvironmentKey: runID,
-        Attestation.validationAttestationPathEnvironmentKey: (fileURL ?? self.fileURL).path,
-      ]
-      if let configuredTransport {
-        environment[PhotoAssetClassificationRuntimeConfiguration.resultTransportEnvironmentKey] =
-          configuredTransport
-      }
-      return environment
-    }
-
-    func payload(fileURL: URL? = nil) throws -> Attestation.Payload {
-      try JSONDecoder().decode(
-        Attestation.Payload.self,
-        from: Data(contentsOf: fileURL ?? self.fileURL)
-      )
-    }
-
-    func remove() {
-      try? FileManager.default.removeItem(at: directoryURL)
-    }
   }
 }

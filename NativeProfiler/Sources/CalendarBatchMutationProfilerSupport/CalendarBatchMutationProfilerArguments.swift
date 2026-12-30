@@ -1,4 +1,4 @@
-import Foundation
+import ProfilerCore
 
 public struct CalendarBatchMutationProfilerArguments: Equatable, Sendable {
   public static let defaultItemCount = 4_000
@@ -19,32 +19,24 @@ public struct CalendarBatchMutationProfilerArguments: Equatable, Sendable {
     warmupIterations: Int = Self.defaultWarmupIterations,
     showHelp: Bool = false
   ) throws {
+    typealias ArgumentError = CalendarBatchMutationProfilerArgumentsError
     guard itemCount > 0 else {
-      throw CalendarBatchMutationProfilerArgumentsError.nonPositiveValue(option: "--items")
+      throw ArgumentError.nonPositiveValue(option: "--items")
     }
     guard itemCount <= Self.maximumItemCount else {
-      throw CalendarBatchMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--items",
-        maximum: Self.maximumItemCount
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--items", maximum: Self.maximumItemCount)
     }
     guard iterations > 0 else {
-      throw CalendarBatchMutationProfilerArgumentsError.nonPositiveValue(option: "--iterations")
+      throw ArgumentError.nonPositiveValue(option: "--iterations")
     }
     guard iterations <= Self.maximumIterations else {
-      throw CalendarBatchMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--iterations",
-        maximum: Self.maximumIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--iterations", maximum: Self.maximumIterations)
     }
     guard warmupIterations >= 0 else {
-      throw CalendarBatchMutationProfilerArgumentsError.negativeValue(option: "--warmup")
+      throw ArgumentError.negativeValue(option: "--warmup")
     }
     guard warmupIterations <= Self.maximumWarmupIterations else {
-      throw CalendarBatchMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--warmup",
-        maximum: Self.maximumWarmupIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--warmup", maximum: Self.maximumWarmupIterations)
     }
 
     self.itemCount = itemCount
@@ -54,69 +46,14 @@ public struct CalendarBatchMutationProfilerArguments: Equatable, Sendable {
   }
 
   public init(commandLineArguments: [String]) throws {
-    var itemCount = Self.defaultItemCount
-    var iterations = Self.defaultIterations
-    var warmupIterations = Self.defaultWarmupIterations
-    var showHelp = false
-    var seenOptions = Set<String>()
-    var index = 0
-
-    while index < commandLineArguments.count {
-      let rawArgument = commandLineArguments[index]
-      let option: String
-      let inlineValue: String?
-      if let separator = rawArgument.firstIndex(of: "=") {
-        option = String(rawArgument[..<separator])
-        inlineValue = String(rawArgument[rawArgument.index(after: separator)...])
-      } else {
-        option = rawArgument
-        inlineValue = nil
-      }
-
-      let canonicalOption = option == "-h" ? "--help" : option
-      guard seenOptions.insert(canonicalOption).inserted else {
-        throw CalendarBatchMutationProfilerArgumentsError.duplicateOption(canonicalOption)
-      }
-
-      switch canonicalOption {
-      case "--items":
-        itemCount = try Self.integerValue(
-          for: canonicalOption,
-          inlineValue: inlineValue,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--iterations":
-        iterations = try Self.integerValue(
-          for: canonicalOption,
-          inlineValue: inlineValue,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--warmup":
-        warmupIterations = try Self.integerValue(
-          for: canonicalOption,
-          inlineValue: inlineValue,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--help":
-        guard inlineValue == nil else {
-          throw CalendarBatchMutationProfilerArgumentsError.unknownOption(rawArgument)
-        }
-        showHelp = true
-      default:
-        throw CalendarBatchMutationProfilerArgumentsError.unknownOption(option)
-      }
-      index += 1
-    }
-
+    let options = try ProfilerOptions<CalendarBatchMutationProfilerArgumentsError>(
+      commandLineArguments, integers: ["--items", "--iterations", "--warmup"],
+      inline: true, duplicate: CalendarBatchMutationProfilerArgumentsError.duplicateOption)
     try self.init(
-      itemCount: itemCount,
-      iterations: iterations,
-      warmupIterations: warmupIterations,
-      showHelp: showHelp
-    )
+      itemCount: options.integers["--items"] ?? Self.defaultItemCount,
+      iterations: options.integers["--iterations"] ?? Self.defaultIterations,
+      warmupIterations: options.integers["--warmup"] ?? Self.defaultWarmupIterations,
+      showHelp: options.showHelp)
   }
 
   public static let usage = """
@@ -129,34 +66,4 @@ public struct CalendarBatchMutationProfilerArguments: Equatable, Sendable {
 
     This profiler is synthetic and permission-free. It never imports EventKit or reads Calendar data.
     """
-
-  private static func integerValue(
-    for option: String,
-    inlineValue: String?,
-    at index: inout Int,
-    in arguments: [String]
-  ) throws -> Int {
-    let value: String
-    if let inlineValue {
-      guard !inlineValue.isEmpty else {
-        throw CalendarBatchMutationProfilerArgumentsError.missingValue(option: option)
-      }
-      value = inlineValue
-    } else {
-      let valueIndex = index + 1
-      guard valueIndex < arguments.count, !arguments[valueIndex].hasPrefix("--") else {
-        throw CalendarBatchMutationProfilerArgumentsError.missingValue(option: option)
-      }
-      value = arguments[valueIndex]
-      index = valueIndex
-    }
-
-    guard let parsed = Int(value) else {
-      throw CalendarBatchMutationProfilerArgumentsError.invalidInteger(
-        option: option,
-        value: value
-      )
-    }
-    return parsed
-  }
 }

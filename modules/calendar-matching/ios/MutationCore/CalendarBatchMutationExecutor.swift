@@ -12,183 +12,62 @@ public final class CalendarBatchMutationExecutor<Backend: CalendarBatchMutationB
     timeZoneID: String,
     requests: [CalendarExportMutation]
   ) throws -> [CalendarMutationResult] {
-    try CalendarBatchMutationValidator.validateUniqueRequestIDs(requests.map(\.requestID))
-    guard !requests.isEmpty else {
-      return []
+    try execute(
+      requests, prepare: { try $0.prepareCreateBatch(calendarID: calendarID, timeZoneID: timeZoneID) }
+    ) { backend, request in
+      (.created, try backend.createExportEvent(request))
     }
-
-    var results = [CalendarMutationResult?](repeating: nil, count: requests.count)
-    let validRequests = validatedCreateRequests(requests, results: &results)
-    guard !validRequests.isEmpty else {
-      return results.compactMap { $0 }
-    }
-
-    let backend = makeBackend()
-    do {
-      try backend.prepareCreateBatch(calendarID: calendarID, timeZoneID: timeZoneID)
-    } catch {
-      for (index, request) in validRequests {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-      }
-      return results.compactMap { $0 }
-    }
-
-    var stagedResultIndices: [Int] = []
-    stagedResultIndices.reserveCapacity(validRequests.count)
-    for (index, request) in validRequests {
-      do {
-        let eventID = try backend.createExportEvent(request)
-        results[index] = CalendarMutationResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          status: .created,
-          eventID: eventID,
-          errorCode: nil,
-          errorMessage: nil
-        )
-        stagedResultIndices.append(index)
-      } catch {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-      }
-    }
-    commitStagedResults(
-      at: stagedResultIndices,
-      backend: backend,
-      results: &results
-    )
-    return results.compactMap { $0 }
   }
 
   public func deleteEvents(
     requests: [CalendarDeleteMutation]
   ) throws -> [CalendarMutationResult] {
-    try CalendarBatchMutationValidator.validateUniqueRequestIDs(requests.map(\.requestID))
-    guard !requests.isEmpty else {
-      return []
+    try execute(requests, prepare: { try $0.prepareDeleteBatch() }) { backend, request in
+      let outcome = try backend.deleteEvent(request)
+      return (outcome == .deleted ? .deleted : .alreadyAbsent, request.eventID)
     }
-
-    var results = [CalendarMutationResult?](repeating: nil, count: requests.count)
-    let validRequests = validatedDeleteRequests(requests, results: &results)
-    guard !validRequests.isEmpty else {
-      return results.compactMap { $0 }
-    }
-
-    let backend = makeBackend()
-    do {
-      try backend.prepareDeleteBatch()
-    } catch {
-      for (index, request) in validRequests {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-      }
-      return results.compactMap { $0 }
-    }
-
-    var stagedResultIndices: [Int] = []
-    stagedResultIndices.reserveCapacity(validRequests.count)
-    for (index, request) in validRequests {
-      do {
-        let outcome = try backend.deleteEvent(request)
-        results[index] = CalendarMutationResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          status: outcome == .deleted ? .deleted : .alreadyAbsent,
-          eventID: request.eventID,
-          errorCode: nil,
-          errorMessage: nil
-        )
-        if outcome == .deleted {
-          stagedResultIndices.append(index)
-        }
-      } catch {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-      }
-    }
-    commitStagedResults(
-      at: stagedResultIndices,
-      backend: backend,
-      results: &results
-    )
-    return results.compactMap { $0 }
   }
 
-  private func commitStagedResults(
-    at indices: [Int],
-    backend: Backend,
-    results: inout [CalendarMutationResult?]
-  ) {
-    guard !indices.isEmpty else {
-      return
+  private func execute<Request: CalendarBatchRequest>(
+    _ requests: [Request],
+    prepare: (Backend) throws -> Void,
+    stage: (Backend, Request) throws -> (CalendarMutationStatus, String)
+  ) throws -> [CalendarMutationResult] {
+    try CalendarBatchMutationValidator.validateUniqueRequestIDs(requests.lazy.map(\.requestID))
+
+    // The first valid request prepares the backend. Share a preflight failure across
+    // valid requests and keep each malformed request's own validation error.
+    lazy var batch = Result {
+      let backend = self.makeBackend()
+      try prepare(backend)
+      return backend
+    }
+    var staged = false
+    var results = requests.enumerated().map { index, request in
+      do {
+        try request.validate()
+        let (status, eventID) = try stage(batch.get(), request)
+        if status != .alreadyAbsent { staged = true }
+        return CalendarMutationResult(
+          inputIndex: index, requestID: request.requestID, status: status, eventID: eventID,
+          errorCode: nil, errorMessage: nil)
+      } catch {
+        return failureResult(inputIndex: index, requestID: request.requestID, error: error)
+      }
     }
 
+    guard staged, case .success(let backend) = batch else { return results }
     do {
       try backend.commitBatch()
     } catch {
       backend.discardBatch()
-      for index in indices {
-        guard let result = results[index] else {
-          continue
-        }
-        results[index] = failureResult(
-          inputIndex: result.inputIndex,
-          requestID: result.requestID,
-          error: error
-        )
+      for index in results.indices {
+        let result = results[index]
+        guard result.status == .created || result.status == .deleted else { continue }
+        results[index] = failureResult(inputIndex: index, requestID: result.requestID, error: error)
       }
     }
-  }
-
-  private func validatedCreateRequests(
-    _ requests: [CalendarExportMutation],
-    results: inout [CalendarMutationResult?]
-  ) -> [(index: Int, request: CalendarExportMutation)] {
-    requests.enumerated().compactMap { index, request in
-      do {
-        try request.validate()
-        return (index, request)
-      } catch {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-        return nil
-      }
-    }
-  }
-
-  private func validatedDeleteRequests(
-    _ requests: [CalendarDeleteMutation],
-    results: inout [CalendarMutationResult?]
-  ) -> [(index: Int, request: CalendarDeleteMutation)] {
-    requests.enumerated().compactMap { index, request in
-      do {
-        try request.validate()
-        return (index, request)
-      } catch {
-        results[index] = failureResult(
-          inputIndex: index,
-          requestID: request.requestID,
-          error: error
-        )
-        return nil
-      }
-    }
+    return results
   }
 
   private func failureResult(

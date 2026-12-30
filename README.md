@@ -93,16 +93,15 @@ The app bundles a verified catalog and 29,639 historical restaurant descriptions
 ./scripts/refresh-guide.swift
 ```
 
-The refresh command verifies the new release’s hash, byte count and SQLite integrity before atomically exchanging the seed directory. A failed network refresh leaves the verified bundled seed available.
+Refresh verifies the hash, byte count, SQLite integrity and required columns before swapping the seed directory. If a downloaded guide cannot be opened, the app falls back to the bundled guide.
 
 ## Development and distribution
 
-App code lives in `native/ios`. Shared Swift photo and calendar components are declared in `Package.swift`. Run `swift test --configuration release` to exercise them on macOS. After changing Xcode source membership, run `xcodegen generate` from `native/ios` and keep the generated project with the change.
+After changing Xcode source membership, run `xcodegen generate` from `native/ios` and keep the generated project with the change. Run the macOS checks from the repository root.
 
-Run `./scripts/test-journal-visits.sh` on macOS to check journal pagination, review decisions, visit dates, merges, photo assignments and Stats against a temporary SQLite database.
-
-Run `./scripts/test-imports.sh` on macOS to check reservation retries, calendar selections, duplicate detection and historical awards with synthetic reservations and calendar events.
-
-Run `./scripts/test-photo-refresh.sh` on macOS to check scan progress, checkpoint recovery, cancellation and unresponsive photo reads using a simulated library and temporary SQLite journal.
+- `./scripts/test-native-core.sh` runs the Release tests for shared photo, calendar and [profiler](NativeProfiler/README.md) code.
+- `./scripts/test-journal-visits.sh` checks paging, Review, merges, photo assignments, visit dates and Stats.
+- `./scripts/test-imports.sh` checks provider parsing, calendar and reservation imports, exports, guide patches and recovery.
+- `./scripts/test-photo-refresh.sh` checks scan progress, checkpoint recovery, cancellation and unresponsive reads with a simulated library.
 
 The distribution command is `./native/ios/Build/submit.sh`. It refreshes the bundled guide, archives the app, uploads native symbols and sends the signed build to App Store Connect. [Release reporting configuration](docs/crash-reporting.md)

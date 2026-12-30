@@ -29,4 +29,12 @@ public struct CalendarMatchingEvent: Equatable, Sendable {
     self.isAllDay = isAllDay
     self.calendarTitle = calendarTitle
   }
+
+  func trimmingTitle() -> Self {
+    let trimmed = CalendarJavaScriptWhitespace.trim(title)
+    guard trimmed != title else { return self }
+    return Self(
+      id: id, title: trimmed, notes: notes, location: location, startDateMs: startDateMs,
+      endDateMs: endDateMs, isAllDay: isAllDay, calendarTitle: calendarTitle)
+  }
 }

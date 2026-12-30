@@ -51,6 +51,18 @@ struct PhotoLibraryVisionProfilerTests {
     )
   }
 
+  @Test("An empty snapshot avoids PhotoKit and only reports actual measurements")
+  func emptySnapshot() async throws {
+    let report = try await PhotoLibraryVisionProfiler().profile(
+      assetIdentifiers: [], sampleCount: 2, concurrency: 1, pipelineMaximumInFlight: 1,
+      pipelineFirst: true, iterations: Int.max - 1, warmupIterations: 1)
+    #expect(report.status == "partial")
+    #expect(report.measurementOrder == [])
+    #expect(report.pipelineRanFirst == nil)
+    #expect(report.requestedUniqueAssetCount == Int.max)
+    #expect(report.profiledUniqueAssetCount == 0)
+  }
+
   @Test("Asset windows are disjoint and shrink evenly to available assets")
   func disjointAssetWindows() {
     let complete = PhotoLibraryVisionProfiler.assetWindowPlan(

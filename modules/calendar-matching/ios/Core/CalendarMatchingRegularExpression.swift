@@ -1,6 +1,6 @@
 import Foundation
 
-internal struct CalendarMatchingRegularExpression: @unchecked Sendable {
+internal struct CalendarMatchingRegularExpression: Sendable {
   private let expression: NSRegularExpression
 
   internal init(

@@ -19,8 +19,8 @@ struct Release: Decodable {
       version.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
       artifact.sha256 == version, (1...Int(UInt32.max)).contains(artifact.byteLength),
       artifact.url == "/v1/catalog/releases/\(version).sqlite",
-      let date = try? Date(
-        publishedAt, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+      let date = (try? Date(publishedAt, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+        ?? (try? Date(publishedAt, strategy: .iso8601))
     else { throw GuideError.invalidReceipt }
     return date
   }
@@ -41,7 +41,14 @@ func verify(_ dir: URL) throws -> Release {
   defer { sqlite3_close(db) }
   guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
   else { throw GuideError.invalidCatalog }
-  for (sql, expected) in [("PRAGMA quick_check", "ok"), ("PRAGMA user_version", "1")] {
+  let schema = """
+    SELECT 1 FROM catalog_metadata WHERE key='schema_version' AND value='1'
+      AND EXISTS(SELECT id,active,name,latitude,longitude,address,location,cuisine,
+                        description,facilities_and_services,url FROM restaurants)
+      AND EXISTS(SELECT id,restaurant_id,year,distinction,green_star,price FROM restaurant_awards)
+      AND EXISTS(SELECT restaurant_id,distinction,green_star,price FROM current_listings)
+    """
+  for (sql, expected) in [("PRAGMA user_version", "1"), (schema, "1"), ("PRAGMA quick_check", "ok")] {
     var statement: OpaquePointer?
     defer { sqlite3_finalize(statement) }
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,

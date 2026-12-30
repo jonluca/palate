@@ -30,6 +30,16 @@ actor PalateDatabase {
     #else
       let url = production
     #endif
+    let db = try journalConnection(at: url)
+    try Self.migrate(db)
+    try db.execute(PalateSchema.photoExclusions)
+    try prepareCatalog(db)
+    databaseURL = url
+    connection = db
+    return db
+  }
+
+  func journalConnection(at url: URL) throws -> SQLiteConnection {
     let db = try SQLiteConnection(url: url)
     try db.script(
       """
@@ -40,15 +50,10 @@ actor PalateDatabase {
       PRAGMA cache_size = -8192;
       PRAGMA mmap_size = 67108864;
       """)
-    try Self.migrate(db)
-    try db.execute(PalateSchema.photoExclusions)
-    try prepareCatalog(db)
     try db.execute(
       "ATTACH DATABASE ? AS descriptions",
       [.text(try immutableURL(resourcesURL.appendingPathComponent("michelin-descriptions.sqlite")))]
     )
-    databaseURL = url
-    connection = db
     return db
   }
 

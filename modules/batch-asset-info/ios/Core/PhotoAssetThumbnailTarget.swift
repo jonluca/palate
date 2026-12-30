@@ -35,19 +35,15 @@ public struct PhotoAssetThumbnailTarget: Hashable, Sendable {
   }
 
   public init(pointWidth: Double, pointHeight: Double, scale: Double) throws {
-    guard pointWidth.isFinite,
-          pointHeight.isFinite,
-          scale.isFinite,
-          pointWidth > 0,
-          pointHeight > 0,
-          scale > 0
+    guard pointWidth.isFinite, pointHeight.isFinite, scale.isFinite,
+      pointWidth > 0, pointHeight > 0, scale > 0
     else {
       throw PhotoAssetThumbnailError.invalidTarget(width: pointWidth, height: pointHeight, scale: scale)
     }
 
-    let scaledWidth = (pointWidth * scale).rounded(.up)
-    let scaledHeight = (pointHeight * scale).rounded(.up)
-    guard scaledWidth <= Double(Int.max), scaledHeight <= Double(Int.max) else {
+    guard let width = Int(exactly: (pointWidth * scale).rounded(.up)),
+      let height = Int(exactly: (pointHeight * scale).rounded(.up))
+    else {
       throw PhotoAssetThumbnailError.targetTooLarge(
         width: Self.maximumDimension + 1,
         height: Self.maximumDimension + 1,
@@ -55,7 +51,7 @@ public struct PhotoAssetThumbnailTarget: Hashable, Sendable {
       )
     }
 
-    try self.init(pixelWidth: Int(scaledWidth), pixelHeight: Int(scaledHeight))
+    try self.init(pixelWidth: width, pixelHeight: height)
   }
 
   var size: CGSize {

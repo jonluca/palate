@@ -40,7 +40,7 @@ struct JournalPlacePicker: View {
     NavigationStack {
       List {
         if let calendarTitle {
-          Text("Calendar: \(CalendarTitleCleaner.cleanEventTitle(calendarTitle))").font(.footnote)
+          Text("Calendar: \(CalendarMatchName.event(calendarTitle).display)").font(.footnote)
             .foregroundStyle(.secondary)
         }
         if source == .nearby {
@@ -124,26 +124,9 @@ struct JournalPlacePicker: View {
   }
   private var sortTerm: String {
     let text = search.trimmed
-    return CalendarNameNormalizer.normalize(text.isEmpty ? calendarTitle ?? "" : text)
+    return text.isEmpty ? calendarTitle ?? "" : text
   }
-  private func preferGuide(_ results: [JournalPlace]) -> [JournalPlace] {
-    var preferred = [String: JournalPlace]()
-    for result in (visited + guide) where result.id.hasPrefix("michelin-") {
-      let place = result.place
-      let name = JournalNearby.nameKey(place.name)
-      if preferred[name] == nil
-        || (place.suggestedDistance ?? .infinity)
-          < (preferred[name]?.suggestedDistance ?? .infinity)
-      {
-        preferred[name] = place
-      }
-    }
-    var seen = Set<String>()
-    return results.compactMap { place in
-      let chosen = preferred[JournalNearby.nameKey(place.name)] ?? place
-      return seen.insert(chosen.id).inserted ? chosen : nil
-    }
-  }
+
   private func row(_ result: Result) -> some View {
     Button {
       select(result.place)
@@ -195,41 +178,19 @@ struct JournalPlacePicker: View {
       Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
     }
   }
-  private nonisolated static func similarity(_ name: String, term: String, needle: [UInt16])
-    -> Double
-  {
-    let normalized = CalendarNameNormalizer.normalize(name)
-    if normalized == term { return 1 }
-    guard !normalized.isEmpty else { return 0 }
-    let chars = Array(normalized.utf16)
-    let maximum = Double(max(chars.count, needle.count))
-    if normalized.contains(term) || term.contains(normalized) {
-      return Double(min(chars.count, needle.count)) / maximum + 0.3
-    }
-    var previous = Array(0...needle.count)
-    var current = previous
-    for (i, char) in chars.enumerated() {
-      current[0] = i + 1
-      for j in needle.indices {
-        current[j + 1] = min(
-          current[j] + 1, previous[j + 1] + 1, previous[j] + (char == needle[j] ? 0 : 1))
-      }
-      swap(&previous, &current)
-    }
-    return 1 - Double(previous[needle.count]) / maximum
-  }
   // Compute edit distance once per result, outside the main actor and SwiftUI row rendering.
-  private nonisolated static func ranked(
+  @concurrent private static func ranked(
     _ values: [JournalPlace], term: String, appendingTo previous: [Result] = []
   ) async throws -> [Result] {
-    let needle = Array(term.utf16)
+    let search = JournalPlaceSearch(term)
     var results = previous
+    results.reserveCapacity(previous.count + values.count)
     for place in values {
       try Task.checkCancellation()
-      let score = term.isEmpty ? 0 : similarity(place.name, term: term, needle: needle)
+      let score = search.score(place.name)
       results.append(Result(place: place, score: score))
     }
-    if !term.isEmpty { results.sort { $0.score > $1.score } }
+    if !search.isEmpty { results.sort { $0.score > $1.score } }
     return results
   }
   private func nextVisitedPage() async {
@@ -278,8 +239,7 @@ struct JournalPlacePicker: View {
             """
             SELECT m.*,palate_distance(m.latitude,m.longitude,?1,?2) suggestedDistance FROM michelin_restaurant_spatial_index s CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
             WHERE s.maximumLatitude>=?3 AND s.minimumLatitude<=?4 AND \(JournalRead.active) AND suggestedDistance <= 200 ORDER BY suggestedDistance,m.id
-            """, [.real(lat), .real(lon), .real(lat - 0.002), .real(lat + 0.002)]
-          ).map(JournalPlace.init)
+            """, [.real(lat), .real(lon), .real(lat - 0.002), .real(lat + 0.002)], map: JournalPlace.init)
         }
         return (
           q.isEmpty ? [] : try JournalRead.searchedVisits(db, name: q, offset: 0), around
@@ -300,11 +260,7 @@ struct JournalPlacePicker: View {
       guide = local
       let nearby = (try? await JournalNearby.shared.places(latitude: lat, longitude: lon)) ?? []
       try Task.checkCancellation()
-      let guideNames = Set(places.map { JournalNearby.nameKey($0.name) })
-      let extras = nearby.filter { p in
-        visible(p) && !guideNames.contains(JournalNearby.nameKey(p.name))
-          && !places.contains { $0.mapLocation.distance(from: p.mapLocation) < 30 }
-      }
+      let extras = JournalNearby.extraPlaces(nearby.filter(visible), near: places)
       if !extras.isEmpty {
         let combined = try await Self.ranked(extras, term: term, appendingTo: local)
         try Task.checkCancellation()
@@ -325,7 +281,10 @@ struct JournalPlacePicker: View {
     remote = []
     google = [:]
     remoteError = nil
-    guard let provider = key.provider, provider != .nearby else { return }
+    guard let provider = key.provider, provider != .nearby else {
+      loadingProvider = false
+      return
+    }
     let q = key.trimmed
     loadingProvider = true
     defer { if !Task.isCancelled { loadingProvider = false } }
@@ -341,7 +300,8 @@ struct JournalPlacePicker: View {
         places = try await appleSearch(q)
       }
       try Task.checkCancellation()
-      let results = try await Self.ranked(preferGuide(places), term: sortTerm)
+      let local = visited.map(\.place) + guide.map(\.place)
+      let results = try await Self.ranked(JournalNearby.preferGuide(local, for: places), term: sortTerm)
       try Task.checkCancellation()
       guard search == key else { return }
       remote = results

@@ -1,5 +1,3 @@
-import Foundation
-
 /// Coalesces ordered history while allowing an identifier deleted and later restored to reappear.
 struct PhotoLibraryAssetChanges: Equatable, Sendable {
   private(set) var candidateIdentifiers: Set<String> = []

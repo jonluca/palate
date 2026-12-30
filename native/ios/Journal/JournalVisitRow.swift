@@ -21,11 +21,15 @@ struct JournalVisitRow: View {
         date: .omitted, time: .shortened, locale: displayLocale, timeZone: zone ?? .current))
   }
 
+  static func day(_ date: Date, in zone: TimeZone?) -> String {
+    date.formatted(
+      Date.FormatStyle(
+        date: .abbreviated, time: .omitted, locale: displayLocale, timeZone: zone ?? .current))
+  }
+
   private var dateLabel: String {
-    let date = Date.FormatStyle(
-      date: .abbreviated, time: .omitted, locale: Self.displayLocale,
-      timeZone: visit.timeZone ?? .current)
-    return "\(visit.start.formatted(date)) at \(Self.time(visit.start, in: visit.timeZone))"
+    let day = Self.day(visit.start, in: visit.timeZone)
+    return visit.allDay ? day : "\(day) at \(Self.time(visit.start, in: visit.timeZone))"
   }
 
   private var statusColor: Color {

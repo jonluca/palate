@@ -4,7 +4,7 @@ import Foundation
 enum ExhaustiveCalendarEventEvaluator {
   private static let nonReservationTitlePatterns = [
     ExhaustiveCalendarRegularExpression(
-      #"[✈️✈︎🛫🛬🛩️🚆🚄🚅🚇🚈🚉🚌🚍🚎🚗🚕🚖🚘🚙🛻🚲🚴🚤⛴️🚢🚋🚝🚞🚊🛳️]"#
+      #"[✈🛫🛬🛩🚆🚄🚅🚇🚈🚉🚌🚍🚎🚗🚕🚖🚘🚙🛻🚲🚴🚤⛴🚢🚋🚝🚞🚊🛳]"#
     ),
     ExhaustiveCalendarRegularExpression(
       #"(?<![A-Za-z0-9_])(airbnb|check(?:-|\s)?in|check(?:-|\s)?out)(?![A-Za-z0-9_])"#,

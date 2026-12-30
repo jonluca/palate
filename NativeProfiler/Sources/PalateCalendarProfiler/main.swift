@@ -1,4 +1,4 @@
-import Foundation
+import ProfilerCore
 
 do {
   let arguments = try CalendarProfilerArguments(
@@ -8,18 +8,8 @@ do {
     print(CalendarProfilerArguments.usage)
   } else {
     let report = try CalendarProfilerRunner().run(arguments: arguments)
-    print(try CalendarProfilerJSONEncoder.string(for: report))
+    print(try ReportJSON.string(for: report))
   }
 } catch {
-  let failure = CalendarProfilerFailureReport(
-    errorType: String(reflecting: type(of: error)),
-    message: error.localizedDescription
-  )
-  if let json = try? CalendarProfilerJSONEncoder.string(for: failure) {
-    print(json)
-  } else {
-    print(
-      "{\"schemaVersion\":1,\"status\":\"error\",\"message\":\"Failed to encode profiler error\"}")
-  }
-  Foundation.exit(EXIT_FAILURE)
+  ReportJSON.fail(ProfilerFailure(error))
 }

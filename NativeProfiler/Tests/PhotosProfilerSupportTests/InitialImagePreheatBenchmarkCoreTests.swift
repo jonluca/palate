@@ -9,7 +9,7 @@ struct InitialImagePreheatBenchmarkCoreTests {
   @Test("Measurement session exposes the callback-queue terminal timestamp")
   func terminalTimestamp() async throws {
     let callbackQueue = DispatchQueue(label: "initial-image-preheat-terminal-timestamp-test")
-    let session = InitialImageMeasurementSession(
+    let session = ImageMeasurementSession(
       callbackQueue: callbackQueue,
       strategy: .batchedThumbnailStore,
       imageCount: 1,
@@ -41,7 +41,8 @@ struct InitialImagePreheatBenchmarkCoreTests {
   @Test("Sample windows are globally disjoint with independent recency and execution balance")
   func samplePlanCounterbalance() throws {
     let identifiers = (0..<80).map { "private-asset-\($0)" }
-    let plan = try InitialImagePreheatSamplePlan(
+    let plan = try InitialImageSamplePlan(
+      preheat: true,
       identifiers: identifiers,
       imageCounts: [2, 3],
       iterations: 4
@@ -71,7 +72,8 @@ struct InitialImagePreheatBenchmarkCoreTests {
   @Test("Required sample count accounts for four windows and rejects invalid samples")
   func requiredSampleCount() throws {
     #expect(
-      try InitialImagePreheatSamplePlan.requiredIdentifierCount(
+      try InitialImageSamplePlan.requiredIdentifierCount(
+        preheat: true,
         imageCounts: [2, 3],
         iterations: 4
       ) == 80
@@ -79,14 +81,16 @@ struct InitialImagePreheatBenchmarkCoreTests {
     #expect(
       throws: InitialImageBenchmarkError.insufficientImageAssets(required: 80, available: 79)
     ) {
-      _ = try InitialImagePreheatSamplePlan(
+      _ = try InitialImageSamplePlan(
+        preheat: true,
         identifiers: (0..<79).map { "asset-\($0)" },
         imageCounts: [2, 3],
         iterations: 4
       )
     }
     #expect(throws: InitialImageBenchmarkError.sampleSizeOverflow) {
-      _ = try InitialImagePreheatSamplePlan.requiredIdentifierCount(
+      _ = try InitialImageSamplePlan.requiredIdentifierCount(
+        preheat: true,
         imageCounts: [Int.max],
         iterations: 2
       )
@@ -95,7 +99,8 @@ struct InitialImagePreheatBenchmarkCoreTests {
     var duplicateIdentifiers = (0..<80).map { "asset-\($0)" }
     duplicateIdentifiers[79] = duplicateIdentifiers[0]
     #expect(throws: InitialImageBenchmarkError.duplicateAssetIdentifier) {
-      _ = try InitialImagePreheatSamplePlan(
+      _ = try InitialImageSamplePlan(
+        preheat: true,
         identifiers: duplicateIdentifiers,
         imageCounts: [2, 3],
         iterations: 4
@@ -108,43 +113,14 @@ struct InitialImagePreheatBenchmarkCoreTests {
     let metrics = Self.metrics()
     let measurements = [
       Self.measurement(
-        arm: .control,
-        iteration: 1,
-        leadElapsed: 5,
-        targetFirst: 10,
-        targetAll: 20,
-        endToEnd: 30,
-        metrics: metrics
-      ),
+        arm: .control, iteration: 1, leadElapsed: 5, targetFirst: 10, targetAll: 20, endToEnd: 30, metrics: metrics),
       Self.measurement(
-        arm: .windowedPreheat,
-        iteration: 1,
-        leadElapsed: 8,
-        targetFirst: 5,
-        targetAll: 10,
-        endToEnd: 24,
-        metrics: metrics
-      ),
+        arm: .windowedPreheat, iteration: 1, leadElapsed: 8, targetFirst: 5, targetAll: 10, endToEnd: 24, metrics: metrics),
       Self.measurement(
-        arm: .control,
-        iteration: 2,
-        leadElapsed: 7,
-        targetFirst: 20,
-        targetAll: 40,
-        endToEnd: 50,
-        metrics: metrics
-      ),
+        arm: .control, iteration: 2, leadElapsed: 7, targetFirst: 20, targetAll: 40, endToEnd: 50, metrics: metrics),
       Self.measurement(
-        arm: .windowedPreheat,
-        iteration: 2,
-        leadElapsed: 10,
-        targetFirst: 10,
-        targetAll: 20,
-        endToEnd: 36,
-        metrics: metrics
-      ),
+        arm: .windowedPreheat, iteration: 2, leadElapsed: 10, targetFirst: 10, targetAll: 20, endToEnd: 36, metrics: metrics),
     ]
-
     let comparison = InitialImagePreheatBenchmarkReport.comparison(
       imageCount: 2,
       measurements: measurements
@@ -204,89 +180,31 @@ struct InitialImagePreheatBenchmarkCoreTests {
   @Test("Runner rejects terminal failures, timeouts, and identifier mismatches")
   func runnerRejectsIncorrectMeasurements() {
     let metrics = Self.quiescentMetrics()
-    let failed = Self.measurement(
-      arm: .control,
-      iteration: 1,
-      leadElapsed: 5,
-      targetFirst: 10,
-      targetAll: 20,
-      endToEnd: 30,
-      metrics: metrics,
-      finalCount: 1,
-      failureCount: 1
-    ).target
-    #expect(throws: InitialImageBenchmarkError.self) {
-      try InitialImagePreheatBenchmarkRunner.validate(
-        failed,
-        arm: .control,
-        phase: "target"
-      )
-    }
-
-    let timedOut = Self.measurement(
-      arm: .control,
-      iteration: 1,
-      leadElapsed: 5,
-      targetFirst: 10,
-      targetAll: 20,
-      endToEnd: 30,
-      metrics: metrics,
-      finalCount: 1,
-      failureCount: 1,
-      timedOutCount: 1
-    ).target
-    #expect(throws: InitialImageBenchmarkError.self) {
-      try InitialImagePreheatBenchmarkRunner.validate(
-        timedOut,
-        arm: .control,
-        phase: "target"
-      )
-    }
-
-    let digestMismatch = Self.measurement(
-      arm: .control,
-      iteration: 1,
-      leadElapsed: 5,
-      targetFirst: 10,
-      targetAll: 20,
-      endToEnd: 30,
-      metrics: metrics,
-      finalDigest: "2:0000000000000003:0000000000000004"
-    ).target
-    #expect(throws: InitialImageBenchmarkError.self) {
-      try InitialImagePreheatBenchmarkRunner.validate(
-        digestMismatch,
-        arm: .control,
-        phase: "target"
-      )
+    let cases = [
+      (Self.measurement(metrics: metrics, finalCount: 1, failureCount: 1),
+       "did not produce one final image for every request"),
+      (Self.measurement(metrics: metrics, finalCount: 1, failureCount: 1, timedOutCount: 1), "1 timeouts"),
+      (Self.measurement(metrics: metrics, finalDigest: "2:0000000000000003:0000000000000004"),
+       "final identifiers differ from the request"),
+    ]
+    for (sample, reason) in cases {
+      let expected = InitialImageBenchmarkError.invalidMeasurement(
+        strategy: .batchedThumbnailStore, iteration: 1, reason: "control target \(reason)")
+      #expect(throws: expected) {
+        try InitialImagePreheatBenchmarkRunner.validate(sample.target, arm: .control, phase: "target")
+      }
     }
   }
 
   @Test("Runner requires internally consistent, quiescent asset-fetch metrics")
   func runnerRequiresSchedulerQuiescence() throws {
-    let quiescent = Self.quiescentMetrics()
-    try InitialImagePreheatBenchmarkRunner.validate(
-      quiescent,
-      arm: .windowedPreheat,
-      phase: "target",
-      iteration: 1
-    )
-
-    #expect(throws: InitialImageBenchmarkError.self) {
+    func validate(_ metrics: PhotoAssetThumbnailStoreMetrics) throws {
       try InitialImagePreheatBenchmarkRunner.validate(
-        Self.metrics(),
-        arm: .windowedPreheat,
-        phase: "target",
-        iteration: 1
-      )
+        metrics, arm: .windowedPreheat, phase: "target", iteration: 1)
     }
-    #expect(throws: InitialImageBenchmarkError.self) {
-      try InitialImagePreheatBenchmarkRunner.validate(
-        Self.quiescentMetrics(assetFetchBatchCount: 3),
-        arm: .windowedPreheat,
-        phase: "target",
-        iteration: 1
-      )
+    try validate(Self.quiescentMetrics())
+    for invalid in [Self.metrics(), Self.quiescentMetrics(assetFetchBatchCount: 3)] {
+      #expect(throws: InitialImageBenchmarkError.self) { try validate(invalid) }
     }
   }
 
@@ -296,16 +214,7 @@ struct InitialImagePreheatBenchmarkCoreTests {
     var digest = StableIdentifierDigest()
     digest.add(rawIdentifier)
     let metrics = Self.metrics()
-    let measurement = Self.measurement(
-      arm: .control,
-      iteration: 1,
-      leadElapsed: 5,
-      targetFirst: 10,
-      targetAll: 20,
-      endToEnd: 30,
-      metrics: metrics,
-      digest: digest.signature
-    )
+    let measurement = Self.measurement(metrics: metrics, digest: digest.signature)
     let report = InitialImagePreheatBenchmarkReport(
       schemaVersion: 2,
       configuration: InitialImagePreheatBenchmarkReport.Configuration(
@@ -409,12 +318,8 @@ struct InitialImagePreheatBenchmarkCoreTests {
   }
 
   private static func measurement(
-    arm: InitialImagePreheatBenchmarkReport.Arm,
-    iteration: Int,
-    leadElapsed: Double,
-    targetFirst: Double,
-    targetAll: Double,
-    endToEnd: Double,
+    arm: InitialImagePreheatBenchmarkReport.Arm = .control, iteration: Int = 1,
+    leadElapsed: Double = 5, targetFirst: Double = 10, targetAll: Double = 20, endToEnd: Double = 30,
     metrics: PhotoAssetThumbnailStoreMetrics,
     digest: String = "2:0000000000000001:0000000000000002",
     finalDigest: String? = nil,

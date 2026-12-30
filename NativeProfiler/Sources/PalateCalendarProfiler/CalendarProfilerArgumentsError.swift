@@ -1,9 +1,14 @@
+import ProfilerCore
 import Foundation
 
-enum CalendarProfilerArgumentsError: Error, LocalizedError {
+enum CalendarProfilerArgumentsError: Error, LocalizedError, OptionError {
   case invalidInteger(option: String, value: String, allowsZero: Bool)
   case missingValue(option: String)
   case unknownOption(String)
+
+  static func invalidInteger(option: String, value: String) -> Self {
+    .invalidInteger(option: option, value: value, allowsZero: option == "--warmup")
+  }
 
   var errorDescription: String? {
     switch self {

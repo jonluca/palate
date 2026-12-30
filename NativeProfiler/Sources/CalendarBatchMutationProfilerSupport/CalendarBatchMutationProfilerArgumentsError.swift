@@ -1,7 +1,7 @@
+import ProfilerCore
 import Foundation
 
-public enum CalendarBatchMutationProfilerArgumentsError: Error, Equatable, LocalizedError, Sendable
-{
+public enum CalendarBatchMutationProfilerArgumentsError: Error, Equatable, LocalizedError, Sendable, OptionError {
   case duplicateOption(String)
   case invalidInteger(option: String, value: String)
   case missingValue(option: String)

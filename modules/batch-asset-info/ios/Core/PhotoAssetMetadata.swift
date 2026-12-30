@@ -14,7 +14,7 @@ public struct PhotoAssetMetadata: Sendable {
 
   public init(asset: PHAsset) {
     id = asset.localIdentifier
-    uri = "ph://\(asset.localIdentifier)"
+    uri = PhotoAssetURI.schemePrefix + id
     creationTime = asset.creationDate.map { $0.timeIntervalSince1970 * 1000 }
     modificationTime = asset.modificationDate.map { $0.timeIntervalSince1970 * 1000 }
     width = asset.pixelWidth

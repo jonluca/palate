@@ -1,3 +1,4 @@
+import CalendarMutationTestSupport
 import CalendarBatchMutationCore
 import Testing
 
@@ -8,7 +9,7 @@ struct CalendarEventKitMutationProfilerProductionCandidateTests {
   @Test("Create maps exact fields and observes identifiers before one commit")
   @MainActor
   func createMappingAndCommitBoundary() throws {
-    let backend = FakeCalendarEventKitMutationBackend()
+    let backend = FakeCalendarBatchMutationBackend()
     let candidate = CalendarEventKitMutationProfilerProductionCandidate(
       calendarIdentifier: "temporary-calendar",
       timeZoneIdentifier: "America/Los_Angeles",
@@ -35,19 +36,19 @@ struct CalendarEventKitMutationProfilerProductionCandidateTests {
 
     let execution = try candidate.create(events: events)
 
-    #expect(backend.preparedCalendarIdentifier == "temporary-calendar")
-    #expect(backend.preparedTimeZoneIdentifier == "America/Los_Angeles")
+    #expect(backend.preparedCalendarID == "temporary-calendar")
+    #expect(backend.preparedTimeZoneID == "America/Los_Angeles")
     #expect(backend.commitCallCount == 1)
     #expect(backend.discardCallCount == 0)
     #expect(
-      backend.createRequests.map(\.requestID) == [
+      backend.createdRequests.map(\.requestID) == [
         "eventkit-profiler-create-0", "eventkit-profiler-create-1",
       ])
-    #expect(backend.createRequests.map(\.title) == events.map(\.title))
-    #expect(backend.createRequests.map(\.startMs) == events.map { Double($0.startMilliseconds) })
-    #expect(backend.createRequests.map(\.endMs) == events.map { Double($0.endMilliseconds) })
-    #expect(backend.createRequests.map(\.location) == events.map { Optional($0.location) })
-    #expect(backend.createRequests.map(\.notes) == events.map(\.notes))
+    #expect(backend.createdRequests.map(\.title) == events.map(\.title))
+    #expect(backend.createdRequests.map(\.startMs) == events.map { Double($0.startMilliseconds) })
+    #expect(backend.createdRequests.map(\.endMs) == events.map { Double($0.endMilliseconds) })
+    #expect(backend.createdRequests.map(\.location) == events.map { Optional($0.location) })
+    #expect(backend.createdRequests.map(\.notes) == events.map(\.notes))
     #expect(execution.commitCount == 1)
     #expect(
       execution.eventIdentifiers == [
@@ -59,7 +60,7 @@ struct CalendarEventKitMutationProfilerProductionCandidateTests {
   @Test("Delete maps ordered identifiers and reports only committed deletions")
   @MainActor
   func deleteMappingAndOutcomes() throws {
-    let backend = FakeCalendarEventKitMutationBackend()
+    let backend = FakeCalendarBatchMutationBackend()
     backend.deleteHandler = { request in
       request.eventID == "missing" ? .alreadyAbsent : .deleted
     }
@@ -71,14 +72,14 @@ struct CalendarEventKitMutationProfilerProductionCandidateTests {
     let execution = try candidate.delete(eventIdentifiers: ["first", "missing", "last"])
 
     #expect(
-      backend.deleteRequests.map(\.requestID) == [
+      backend.deletedRequests.map(\.requestID) == [
         "eventkit-profiler-delete-0",
         "eventkit-profiler-delete-1",
         "eventkit-profiler-delete-2",
       ])
-    #expect(backend.deleteRequests.map(\.eventID) == ["first", "missing", "last"])
-    #expect(backend.deleteRequests.allSatisfy { $0.instanceStartMs == nil })
-    #expect(backend.deleteRequests.allSatisfy { !$0.futureEvents })
+    #expect(backend.deletedRequests.map(\.eventID) == ["first", "missing", "last"])
+    #expect(backend.deletedRequests.allSatisfy { $0.instanceStartMs == nil })
+    #expect(backend.deletedRequests.allSatisfy { !$0.futureEvents })
     #expect(backend.commitCallCount == 1)
     #expect(execution.commitCount == 1)
     #expect(execution.eventIdentifiers == ["first", "last"])
@@ -87,8 +88,8 @@ struct CalendarEventKitMutationProfilerProductionCandidateTests {
   @Test("Commit failure discards pending production work and reports no created identifiers")
   @MainActor
   func commitFailure() throws {
-    let backend = FakeCalendarEventKitMutationBackend()
-    backend.commitError = CalendarEventKitMutationProfilerTestError.commitFailed
+    let backend = FakeCalendarBatchMutationBackend()
+    backend.commitError = CalendarBatchMutationTestError.commitFailed
     let candidate = CalendarEventKitMutationProfilerProductionCandidate(
       calendarIdentifier: "temporary-calendar",
       makeBackend: { backend }

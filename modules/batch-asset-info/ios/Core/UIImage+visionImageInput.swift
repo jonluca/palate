@@ -8,26 +8,16 @@ extension UIImage {
       return nil
     }
 
-    let orientation: CGImagePropertyOrientation
-    switch imageOrientation {
-    case .up:
-      orientation = .up
-    case .upMirrored:
-      orientation = .upMirrored
-    case .down:
-      orientation = .down
-    case .downMirrored:
-      orientation = .downMirrored
-    case .left:
-      orientation = .left
-    case .leftMirrored:
-      orientation = .leftMirrored
-    case .right:
-      orientation = .right
-    case .rightMirrored:
-      orientation = .rightMirrored
-    @unknown default:
-      orientation = .up
+    let orientation: CGImagePropertyOrientation = switch imageOrientation {
+    case .up: .up
+    case .upMirrored: .upMirrored
+    case .down: .down
+    case .downMirrored: .downMirrored
+    case .left: .left
+    case .leftMirrored: .leftMirrored
+    case .right: .right
+    case .rightMirrored: .rightMirrored
+    @unknown default: .up
     }
 
     return VisionImageInput(image: cgImage, orientation: orientation)

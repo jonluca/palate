@@ -1,5 +1,3 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerExecutionCounts: Equatable, Sendable {
   struct Phase: Equatable, Sendable {
     var mutationItems = 0

@@ -21,9 +21,7 @@ actor PhotoLibraryReader: PhotoLibraryReading {
     let scan = try PhotoLibraryChangeScan(serializedToken: token)
     try Task.checkCancellation()
     let count = scan.session.totalCount
-    if count > 0 {
-      journal = try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true)
-    }
+    journal = count > 0 ? try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true) : nil
     session = scan.session
     return Snapshot(count: count, token: scan.changeToken)
   }
@@ -32,11 +30,10 @@ actor PhotoLibraryReader: PhotoLibraryReading {
     try Task.checkCancellation()
     guard let session, let journal else { throw PhotoScanError.invalidCheckpoint }
     return try session.page(offset: offset, limit: limit) { ids in
-      let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
-      var saved = Set<String>()
-      try journal.forEach(
-        "SELECT id FROM photos WHERE id IN (" + placeholders + ")", ids.map(SQLValue.text)
-      ) {
+      guard !ids.isEmpty else { return [] }
+      let placeholders = "?" + String(repeating: ",?", count: ids.count - 1)
+      var saved = Set<String>(minimumCapacity: ids.count)
+      try journal.forEach("SELECT id FROM photos WHERE id IN (\(placeholders))", ids.map(SQLValue.text)) {
         if let id = $0.string("id") { saved.insert(id) }
       }
       return saved

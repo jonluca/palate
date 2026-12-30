@@ -1,4 +1,5 @@
 import Foundation
+import ProfilerCore
 
 public struct CalendarBatchMutationProfilerRunner {
   private enum Strategy: String {
@@ -9,7 +10,7 @@ public struct CalendarBatchMutationProfilerRunner {
   private struct Execution {
     let semantics: CalendarBatchMutationProfilerSemanticResult
     let counts: CalendarBatchMutationProfilerExecutionCounts
-    let elapsedMilliseconds: Double?
+    let elapsedMilliseconds: Double
   }
 
   public init() {}
@@ -19,80 +20,51 @@ public struct CalendarBatchMutationProfilerRunner {
   ) throws -> CalendarBatchMutationProfilerReport {
     let dataset = CalendarBatchMutationProfilerDataset.generate(itemCount: arguments.itemCount)
 
-    // Establish exact parity before either strategy is warmed or timed.
-    let currentValidation = execute(
-      strategy: .currentJavaScriptOrchestration,
-      dataset: dataset,
-      measure: false
-    )
-    let nativeValidation = execute(
-      strategy: .nativeSingleCallOrchestration,
-      dataset: dataset,
-      measure: false
-    )
-    try validateParity(current: currentValidation.semantics, native: nativeValidation.semantics)
+    let current = execute(strategy: .currentJavaScriptOrchestration, dataset: dataset)
+    let native = execute(strategy: .nativeSingleCallOrchestration, dataset: dataset)
+    let expected = current.semantics
+    let digest = expected.digests()
+    guard expected == native.semantics else {
+      let other = native.semantics.digests()
+      throw CalendarBatchMutationProfilerError.semanticParityMismatch(
+        currentOutcomeDigest: digest.outcomes, nativeOutcomeDigest: other.outcomes,
+        currentFinalStateDigest: digest.events, nativeFinalStateDigest: other.events)
+    }
 
-    let expectedSemantics = currentValidation.semantics
-    let expectedOutcomeDigest = CalendarBatchMutationProfilerStableDigest.outcomes(
-      expectedSemantics.orderedOutcomes
-    )
-    let expectedFinalStateDigest = CalendarBatchMutationProfilerStableDigest.finalEvents(
-      expectedSemantics.finalEvents
-    )
+    // Derive expected successes from the fixture, independent of both implementations.
     let operationModel = CalendarBatchMutationProfilerOperationModel.make(
       itemCount: arguments.itemCount,
-      observedCreateCommits: currentValidation.counts.create.eventKitCommits,
-      observedDeleteCommits: currentValidation.counts.delete.eventKitCommits
-    )
-    try validateCounts(
-      currentValidation.counts,
-      expected: operationModel.currentJavaScriptOrchestration,
-      strategy: .currentJavaScriptOrchestration
-    )
-    try validateCounts(
-      nativeValidation.counts,
-      expected: operationModel.nativeSingleCallOrchestration,
-      strategy: .nativeSingleCallOrchestration
-    )
-
-    for iteration in 0..<arguments.warmupIterations {
-      for strategy in orderedStrategies(iteration: iteration) {
-        let execution = execute(strategy: strategy, dataset: dataset, measure: false)
-        try validateStable(
-          execution,
-          expected: expectedSemantics,
-          expectedOutcomeDigest: expectedOutcomeDigest,
-          expectedFinalStateDigest: expectedFinalStateDigest,
-          operationModel: operationModel,
-          strategy: strategy
-        )
-      }
-    }
+      observedCreateCommits: arguments.itemCount - dataset.syntheticCreateFailureCount,
+      observedDeleteCommits: arguments.itemCount - dataset.syntheticDeleteFailureCount
+        - dataset.syntheticAlreadyAbsentDeleteCount)
+    try validateCounts(current.counts, expected: operationModel.currentJavaScriptOrchestration,
+      strategy: .currentJavaScriptOrchestration)
+    try validateCounts(native.counts, expected: operationModel.nativeSingleCallOrchestration,
+      strategy: .nativeSingleCallOrchestration)
 
     var currentSamples: [Double] = []
     var nativeSamples: [Double] = []
-    currentSamples.reserveCapacity(arguments.iterations)
-    nativeSamples.reserveCapacity(arguments.iterations)
-    for iteration in 0..<arguments.iterations {
-      for strategy in orderedStrategies(iteration: iteration) {
-        let execution = execute(strategy: strategy, dataset: dataset, measure: true)
-        try validateStable(
-          execution,
-          expected: expectedSemantics,
-          expectedOutcomeDigest: expectedOutcomeDigest,
-          expectedFinalStateDigest: expectedFinalStateDigest,
-          operationModel: operationModel,
-          strategy: strategy
-        )
-        guard let elapsedMilliseconds = execution.elapsedMilliseconds else {
-          preconditionFailure("Measured execution did not produce a duration")
+    let forward: [Strategy] = [.currentJavaScriptOrchestration, .nativeSingleCallOrchestration]
+    let reverse = Array(forward.reversed())
+    for iteration in (-arguments.warmupIterations)..<arguments.iterations {
+      for strategy in iteration.isMultiple(of: 2) ? forward : reverse {
+        try Task.checkCancellation()
+        let result = execute(strategy: strategy, dataset: dataset)
+        guard result.semantics == expected else {
+          let actual = result.semantics.digests()
+          throw CalendarBatchMutationProfilerError.timedResultChanged(
+            strategy: strategy.rawValue,
+            expectedOutcomeDigest: digest.outcomes, actualOutcomeDigest: actual.outcomes,
+            expectedFinalStateDigest: digest.events, actualFinalStateDigest: actual.events)
         }
-        switch strategy {
-        case .currentJavaScriptOrchestration:
-          currentSamples.append(elapsedMilliseconds)
-        case .nativeSingleCallOrchestration:
-          nativeSamples.append(elapsedMilliseconds)
-        }
+        let isCurrent = strategy == .currentJavaScriptOrchestration
+        try validateCounts(
+          result.counts,
+          expected: isCurrent ? operationModel.currentJavaScriptOrchestration : operationModel.nativeSingleCallOrchestration,
+          strategy: strategy)
+        guard iteration >= 0 else { continue }
+        if isCurrent { currentSamples.append(result.elapsedMilliseconds) }
+        else { nativeSamples.append(result.elapsedMilliseconds) }
       }
     }
 
@@ -105,17 +77,15 @@ public struct CalendarBatchMutationProfilerRunner {
       samples: nativeSamples,
       mutationItemCount: mutationItemsPerSample
     )
-    let medianRatio =
-      nativeSummary.medianMilliseconds > 0
-      ? currentSummary.medianMilliseconds / nativeSummary.medianMilliseconds : 0
+    let medianRatio = SampleStatistics.speedup(
+      currentSummary.medianMilliseconds, nativeSummary.medianMilliseconds) ?? 0
 
     return CalendarBatchMutationProfilerReport(
       generatedAt: ISO8601DateFormatter().string(from: Date()),
       measurementScope:
-        "Measured timings cover deterministic Swift orchestration and in-memory mutations only; "
-        + "they exclude JavaScript, the React Native bridge, EventKit, permissions, and Calendar I/O. "
+        "Process CPU time covers Swift orchestration and in-memory mutations. "
         + "The native candidate models one commit per phase containing a successful mutation. "
-        + "The CPU ratio is not an EventKit speedup.",
+        + "The ratio is not an EventKit speedup. It excludes JavaScript, the bridge, permissions and Calendar I/O.",
       configuration: CalendarBatchMutationProfilerReport.Configuration(
         itemCountPerPhase: arguments.itemCount,
         measuredMutationItemsPerSample: mutationItemsPerSample,
@@ -136,10 +106,10 @@ public struct CalendarBatchMutationProfilerRunner {
         exactFinalStateParity: true,
         allWarmupAndMeasuredResultsStable: true,
         allWarmupAndMeasuredOperationCountsStable: true,
-        orderedOutcomeSHA256: expectedOutcomeDigest,
-        finalStateSHA256: expectedFinalStateDigest,
-        orderedOutcomeCount: expectedSemantics.orderedOutcomes.count,
-        finalEventCount: expectedSemantics.finalEvents.count
+        orderedOutcomeSHA256: digest.outcomes,
+        finalStateSHA256: digest.events,
+        orderedOutcomeCount: expected.orderedOutcomes.count,
+        finalEventCount: expected.finalEvents.count
       ),
       operationModel: operationModel,
       timings: CalendarBatchMutationProfilerReport.Timings(
@@ -150,109 +120,21 @@ public struct CalendarBatchMutationProfilerRunner {
     )
   }
 
-  private func orderedStrategies(iteration: Int) -> [Strategy] {
-    if iteration.isMultiple(of: 2) {
-      return [.currentJavaScriptOrchestration, .nativeSingleCallOrchestration]
-    }
-    return [.nativeSingleCallOrchestration, .currentJavaScriptOrchestration]
-  }
-
   private func execute(
-    strategy: Strategy,
-    dataset: CalendarBatchMutationProfilerDataset,
-    measure: Bool
+    strategy: Strategy, dataset: CalendarBatchMutationProfilerDataset
   ) -> Execution {
-    var store = CalendarBatchMutationProfilerInMemoryStore(
-      initialEvents: dataset.initialEvents
-    )
-    let clock = ContinuousClock()
-    let startedAt = clock.now
-    let orchestration: CalendarBatchMutationProfilerOrchestrationResult
-    switch strategy {
+    var store = CalendarBatchMutationProfilerInMemoryStore(initialEvents: dataset.initialEvents)
+    let start = clock()
+    let result = switch strategy {
     case .currentJavaScriptOrchestration:
-      orchestration = CalendarBatchMutationProfilerCurrentOrchestrator().run(
-        dataset: dataset,
-        store: &store
-      )
+      CalendarBatchMutationProfilerCurrentOrchestrator().run(dataset: dataset, store: &store)
     case .nativeSingleCallOrchestration:
-      orchestration = CalendarBatchMutationProfilerNativeOrchestrator().run(
-        dataset: dataset,
-        store: &store
-      )
+      CalendarBatchMutationProfilerNativeOrchestrator().run(dataset: dataset, store: &store)
     }
-    let duration = startedAt.duration(to: clock.now)
-
-    // Final-state sorting and all digest/parity checks deliberately happen outside the timer.
-    let semantics = CalendarBatchMutationProfilerSemanticResult(
-      orderedOutcomes: orchestration.orderedOutcomes,
-      finalEvents: store.sortedEvents()
-    )
+    let elapsed = Double(clock() - start) * 1_000 / Double(CLOCKS_PER_SEC)
     return Execution(
-      semantics: semantics,
-      counts: orchestration.counts,
-      elapsedMilliseconds: measure ? milliseconds(duration) : nil
-    )
-  }
-
-  private func milliseconds(_ duration: Duration) -> Double {
-    let components = duration.components
-    return Double(components.seconds) * 1_000
-      + Double(components.attoseconds) / 1_000_000_000_000_000
-  }
-
-  private func validateParity(
-    current: CalendarBatchMutationProfilerSemanticResult,
-    native: CalendarBatchMutationProfilerSemanticResult
-  ) throws {
-    guard current == native else {
-      throw CalendarBatchMutationProfilerError.semanticParityMismatch(
-        currentOutcomeDigest: CalendarBatchMutationProfilerStableDigest.outcomes(
-          current.orderedOutcomes
-        ),
-        nativeOutcomeDigest: CalendarBatchMutationProfilerStableDigest.outcomes(
-          native.orderedOutcomes
-        ),
-        currentFinalStateDigest: CalendarBatchMutationProfilerStableDigest.finalEvents(
-          current.finalEvents
-        ),
-        nativeFinalStateDigest: CalendarBatchMutationProfilerStableDigest.finalEvents(
-          native.finalEvents
-        )
-      )
-    }
-  }
-
-  private func validateStable(
-    _ execution: Execution,
-    expected: CalendarBatchMutationProfilerSemanticResult,
-    expectedOutcomeDigest: String,
-    expectedFinalStateDigest: String,
-    operationModel: CalendarBatchMutationProfilerOperationModel,
-    strategy: Strategy
-  ) throws {
-    let actualOutcomeDigest = CalendarBatchMutationProfilerStableDigest.outcomes(
-      execution.semantics.orderedOutcomes
-    )
-    let actualFinalStateDigest = CalendarBatchMutationProfilerStableDigest.finalEvents(
-      execution.semantics.finalEvents
-    )
-    guard execution.semantics == expected else {
-      throw CalendarBatchMutationProfilerError.timedResultChanged(
-        strategy: strategy.rawValue,
-        expectedOutcomeDigest: expectedOutcomeDigest,
-        actualOutcomeDigest: actualOutcomeDigest,
-        expectedFinalStateDigest: expectedFinalStateDigest,
-        actualFinalStateDigest: actualFinalStateDigest
-      )
-    }
-    let expectedCounts: CalendarBatchMutationProfilerOperationModel.Strategy
-    switch strategy {
-    case .currentJavaScriptOrchestration:
-      expectedCounts = operationModel.currentJavaScriptOrchestration
-    case .nativeSingleCallOrchestration:
-      expectedCounts = operationModel.nativeSingleCallOrchestration
-    }
-    try validateCounts(execution.counts, expected: expectedCounts, strategy: strategy)
+      semantics: .init(orderedOutcomes: result.orderedOutcomes, finalEvents: store.committedEvents()),
+      counts: result.counts, elapsedMilliseconds: elapsed)
   }
 
   private func validateCounts(

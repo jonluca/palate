@@ -6,4 +6,8 @@ enum SQLValue: Sendable, Equatable {
   case text(String)
   case blob(Data)
   case null
+
+  static func json(_ value: some Encodable) throws -> Self {
+    .text(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
+  }
 }

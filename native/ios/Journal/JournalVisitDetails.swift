@@ -8,12 +8,12 @@ struct JournalVisitDetails: Sendable {
   let ids: [String]
   let videos: [String: Double]
   let unscanned: Int
-  let hasLabels: Bool
+  let canScan, hasLabels: Bool
   let timeZone: TimeZone?
   private(set) var options: JournalNearby.Options
 
   var award: String {
-    if let award = visit.originalAward, !award.isEmpty { return award }
+    if let award = visit.originalAward?.trimmingCharacters(in: .whitespacesAndNewlines), !award.isEmpty { return award }
     return primary?.award ?? ""
   }
 
@@ -25,7 +25,7 @@ struct JournalVisitDetails: Sendable {
   }
 
   // Match titles only when new places arrive, never while rendering or typing notes.
-  func includingNearby(_ maps: [JournalPlace]) async -> Self {
+  @concurrent func includingNearby(_ maps: [JournalPlace]) async -> Self {
     guard !maps.isEmpty, visit.status == "pending", visit.restaurantID == nil else { return self }
     var details = self
     details.options = JournalNearby.options(guide: guide, maps: maps, visit: visit)
@@ -34,7 +34,7 @@ struct JournalVisitDetails: Sendable {
 
   static func load(_ db: SQLiteConnection, id: String) throws -> Self? {
     let args = [SQLValue.text(id)]
-    guard let row = try db.rows("\(JournalRead.visitSQL) WHERE v.id=?", args).first else {
+    guard let row = try db.first("\(JournalRead.visitSQL) WHERE v.id=?", args) else {
       return nil
     }
     let visit = JournalVisit(row)
@@ -55,11 +55,13 @@ struct JournalVisitDetails: Sendable {
     var ids = [String]()
     var videos = [String: Double]()
     var unscanned = 0
+    var canScan = false
     var hasLabels = false
     var photoTimeZone: TimeZone?
     try db.forEach(
       """
-      SELECT p.id,p.mediaType,p.duration,p.foodDetected,p.latitude,p.longitude,
+      SELECT p.id,p.mediaType,p.duration,p.latitude,p.longitude,
+        CASE WHEN p.foodDetected IS NULL THEN p.foodDetectionFailureCount END failures,
        (CASE WHEN json_valid(p.allLabels) THEN json_array_length(p.allLabels)>0 ELSE 0 END
          OR (?2 IS 1 AND p.foodDetected=1 AND CASE WHEN json_valid(p.foodLabels) THEN json_array_length(p.foodLabels)>0 ELSE 0 END)) hasLabels
       FROM photos p WHERE p.visitId=?1 ORDER BY \(JournalRead.photoOrder)
@@ -68,8 +70,11 @@ struct JournalVisitDetails: Sendable {
       try Task.checkCancellation()
       guard let asset = row.string("id") else { return }
       ids.append(asset)
-      if row.string("mediaType") == "video" { videos[asset] = row.double("duration") ?? 0 }
-      if row.int("foodDetected") == nil { unscanned += 1 }
+      if row.string("mediaType") == "video" { videos[asset] = row.double("duration") ?? -1 }
+      if let failures = row.int("failures") {
+        unscanned += 1
+        if failures < PalateSchema.foodRetryLimit { canScan = true }
+      }
       if row.int("hasLabels") == 1 { hasLabels = true }
       if photoTimeZone == nil, let lat = row.double("latitude"), let lon = row.double("longitude") {
         photoTimeZone = JournalTimeZone.find(latitude: lat, longitude: lon)
@@ -77,7 +82,7 @@ struct JournalVisitDetails: Sendable {
     }
     return Self(
       visit: visit, primary: primary, guide: guide, ids: ids, videos: videos,
-      unscanned: unscanned, hasLabels: hasLabels, timeZone: photoTimeZone ?? visit.timeZone,
+      unscanned: unscanned, canScan: canScan, hasLabels: hasLabels, timeZone: photoTimeZone ?? visit.timeZone,
       options: options)
   }
 }

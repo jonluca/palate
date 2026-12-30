@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarBatchMutationProfilerOperationModel: Encodable, Equatable, Sendable {
   public struct Phase: Encodable, Equatable, Sendable {
     public let mutationItems: Int
@@ -36,49 +34,25 @@ public struct CalendarBatchMutationProfilerOperationModel: Encodable, Equatable,
     observedCreateCommits: Int,
     observedDeleteCommits: Int
   ) -> CalendarBatchMutationProfilerOperationModel {
-    precondition(itemCount >= 0)
+    precondition(itemCount >= 0 && itemCount <= Int.max / 4)
     precondition(observedCreateCommits >= 0 && observedCreateCommits <= itemCount)
     precondition(observedDeleteCommits >= 0 && observedDeleteCommits <= itemCount)
 
-    let currentCreate = Phase(
-      mutationItems: itemCount,
-      jsToNativeCalls: itemCount * 2,
-      authorizationChecks: itemCount * 2,
-      eventKitCommitUpperBound: itemCount,
-      observedSyntheticEventKitCommits: observedCreateCommits
-    )
-    let currentDelete = Phase(
-      mutationItems: itemCount,
-      jsToNativeCalls: itemCount * 2,
-      authorizationChecks: itemCount * 2,
-      eventKitCommitUpperBound: itemCount,
-      observedSyntheticEventKitCommits: observedDeleteCommits
-    )
-    let nativeCreate = Phase(
-      mutationItems: itemCount,
-      jsToNativeCalls: itemCount == 0 ? 0 : 1,
-      authorizationChecks: itemCount == 0 ? 0 : 1,
-      eventKitCommitUpperBound: itemCount == 0 ? 0 : 1,
-      observedSyntheticEventKitCommits: observedCreateCommits == 0 ? 0 : 1
-    )
-    let nativeDelete = Phase(
-      mutationItems: itemCount,
-      jsToNativeCalls: itemCount == 0 ? 0 : 1,
-      authorizationChecks: itemCount == 0 ? 0 : 1,
-      eventKitCommitUpperBound: itemCount == 0 ? 0 : 1,
-      observedSyntheticEventKitCommits: observedDeleteCommits == 0 ? 0 : 1
-    )
-    let current = Strategy(
-      create: currentCreate,
-      delete: currentDelete,
-      combined: Phase.combined(currentCreate, currentDelete)
-    )
-    let native = Strategy(
-      create: nativeCreate,
-      delete: nativeDelete,
-      combined: Phase.combined(nativeCreate, nativeDelete)
-    )
+    func strategy(batched: Bool) -> Strategy {
+      let commitLimit = batched ? min(1, itemCount) : itemCount
+      let calls = batched ? commitLimit : itemCount * 2
+      func phase(_ commits: Int) -> Phase {
+        Phase(
+          mutationItems: itemCount, jsToNativeCalls: calls, authorizationChecks: calls,
+          eventKitCommitUpperBound: commitLimit, observedSyntheticEventKitCommits: min(commitLimit, commits))
+      }
+      let create = phase(observedCreateCommits)
+      let delete = phase(observedDeleteCommits)
+      return Strategy(create: create, delete: delete, combined: .combined(create, delete))
+    }
 
+    let current = strategy(batched: false)
+    let native = strategy(batched: true)
     return CalendarBatchMutationProfilerOperationModel(
       currentJavaScriptOrchestration: current,
       nativeSingleCallOrchestration: native,

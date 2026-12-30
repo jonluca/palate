@@ -291,7 +291,7 @@ struct JournalHomeView: View {
       previousGuide = .init(
         revision: displayed.revision,
         query: displayed.filter.query.trimmingCharacters(in: .whitespacesAndNewlines),
-        unvisited: true, results: guide)
+        results: guide)
     } else {
       previousGuide = nil
     }
@@ -308,7 +308,7 @@ struct JournalHomeView: View {
         if !append && award == "All" && !search.isEmpty {
           do {
             let matches = try JournalRead.search(
-              db, search, unvisited: true, revision: key.revision, previous: previousGuide)
+              db, search, revision: key.revision, previous: previousGuide)
             return (rows, matches, false)
           } catch {
             try Task.checkCancellation()

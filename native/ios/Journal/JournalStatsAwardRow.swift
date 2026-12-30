@@ -11,7 +11,7 @@ struct JournalStatsAwardRow: View {
       Button {
         withAnimation { expanded.toggle() }
       } label: {
-        Self.label(name, places, true, expanded)
+        Self.label(name, places, expanded)
       }.buttonStyle(.plain)
       if expanded {
         ScrollView {
@@ -47,7 +47,7 @@ struct JournalStatsAwardRow: View {
   }
 
   static func label(
-    _ name: String, _ places: [JournalStats.AwardRestaurant], _ interactive: Bool, _ expanded: Bool?
+    _ name: String, _ places: [JournalStats.AwardRestaurant], _ expanded: Bool?
   )
     -> some View
   {
@@ -60,8 +60,8 @@ struct JournalStatsAwardRow: View {
       ).foregroundStyle(JournalStatsPanels.amber)
       VStack(alignment: .leading) {
         Text(name).font(.headline)
-        if interactive {
-          Text(expanded == true ? "Hide restaurants" : "Show restaurants").font(.caption2)
+        if let expanded {
+          Text(expanded ? "Hide restaurants" : "Show restaurants").font(.caption2)
             .foregroundStyle(.secondary)
         }
       }

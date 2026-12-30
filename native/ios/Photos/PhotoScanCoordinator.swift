@@ -16,7 +16,13 @@ final class PhotoScanCoordinator {
   private(set) var refreshInterrupted = false
   private(set) var finishedScan = false
   private(set) var visionVisitID: String?
-  private(set) var authorization: PHAuthorizationStatus = .notDetermined
+  private(set) var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    didSet {
+      guard authorization != oldValue else { return }
+      libraryCount = nil
+      PhotoAssetThumbnailStore.shared.clearCaches()
+    }
+  }
   private(set) var libraryCount: Int?
   private(set) var pendingCount: Int?
   var isWorking: Bool { activity != .idle }
@@ -36,14 +42,16 @@ final class PhotoScanCoordinator {
   func updateCounts(store: PalateStore) async {
     authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     if hasAccess {
-      libraryCount = try? await PhotoLibraryReader.read {
+      let access = authorization
+      let count = try? await PhotoLibraryReader.read {
         let options = PHFetchOptions()
         options.includeAssetSourceTypes = .typeUserLibrary
         options.predicate = NSPredicate(format: "mediaType IN %@", [1, 2])
         return PHAsset.fetchAssets(with: options).count
       }
+      if !Task.isCancelled, authorization == access { libraryCount = count }
     }
-    await updatePendingCount(store: store)
+    if !Task.isCancelled { await updatePendingCount(store: store) }
   }
 
   func updatePendingCount(store: PalateStore) async {
@@ -52,13 +60,12 @@ final class PhotoScanCoordinator {
     }
   }
 
-  func prepareScreen(store: PalateStore) async {
+  func prepareScreen() {
     if !isWorking {
       finishedScan = false
       failure = nil
       message = nil
     }
-    await updateCounts(store: store)
   }
 
   func requestAccess(store: PalateStore) async {
@@ -232,9 +239,9 @@ final class PhotoScanCoordinator {
         try Task.checkCancellation()
         // Earlier releases could finish a Vision page before synchronizing the visit summaries.
         let dirty =
-          try db.rows(
+          try db.hasRow(
             "SELECT 1 FROM app_metadata WHERE key='automatic_photo_food_sync_required' AND value='1'"
-          ).first != nil
+          )
         if dirty {
           try db.execute(
             "UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos WHERE visitId=visits.id AND foodDetected=1)"
@@ -245,7 +252,7 @@ final class PhotoScanCoordinator {
           """
           DELETE FROM automatic_photo_deep_scan_queue WHERE NOT EXISTS (
               SELECT 1 FROM photos p LEFT JOIN visits v ON v.id=p.visitId WHERE p.id=assetId
-              AND p.foodDetected IS NULL AND p.foodDetectionFailureCount<3 AND (v.status IS NULL OR v.status!='rejected'))
+              AND \(PalateSchema.pendingVision) AND (v.status IS NULL OR v.status!='rejected'))
           """)
         return dirty
       }
@@ -306,8 +313,7 @@ final class PhotoScanCoordinator {
       [weak self] done, total in
       await self?.setProgress("Checking photos for food", done, total)
     }
-    if case .quick = scope { return }
-    if activity != .automatic {
+    if scope != .quick && activity != .automatic {
       func photos(_ count: Int) -> String {
         "\(count.formatted()) photo\(count == 1 ? "" : "s")"
       }

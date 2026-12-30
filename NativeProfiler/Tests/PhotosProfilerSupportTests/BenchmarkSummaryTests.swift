@@ -14,6 +14,13 @@ struct BenchmarkSummaryTests {
     #expect(summary.medianAssetsPerSecond == 10_000)
   }
 
+  @Test("Nearest-rank p95 lands exactly on the nineteenth of twenty samples")
+  func exactPercentile() {
+    let summary = BenchmarkSummary.calculate(milliseconds: (1...20).reversed().map(Double.init), assetCount: 0)
+    #expect(summary.p95Milliseconds == 19)
+    #expect(summary.medianAssetsPerSecond == 0)
+  }
+
   @Test("Even measurement count averages the two center values")
   func evenMedian() {
     let summary = BenchmarkSummary.calculate(milliseconds: [40, 10, 30, 20], assetCount: 100)

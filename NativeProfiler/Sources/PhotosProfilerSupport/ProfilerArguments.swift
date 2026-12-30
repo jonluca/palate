@@ -1,5 +1,5 @@
 import BatchAssetInfoCore
-import Foundation
+import ProfilerCore
 
 public struct ProfilerArguments: Equatable, Sendable {
   public static let maximumBatchSize = PhotoAssetScanSession.maximumPageSize
@@ -112,6 +112,12 @@ public struct ProfilerArguments: Equatable, Sendable {
     guard warmupIterations >= 0 else {
       throw ProfilerArgumentsError.negativeValue(option: "--warmup")
     }
+    guard iterations <= Int.max / MemoryLayout<Double>.stride else {
+      throw ProfilerArgumentsError.valueOutOfRange(option: "--iterations", maximum: Int.max / MemoryLayout<Double>.stride)
+    }
+    guard warmupIterations <= Int.max - iterations else {
+      throw ProfilerArgumentsError.valueOutOfRange(option: "--warmup", maximum: Int.max - iterations)
+    }
     if let maximumAssetCount, maximumAssetCount <= 0 {
       throw ProfilerArgumentsError.nonPositiveValue(option: "--max-assets")
     }
@@ -141,14 +147,21 @@ public struct ProfilerArguments: Equatable, Sendable {
     guard initialImageCounts.allSatisfy({ (1...Self.maximumInitialImageCount).contains($0) }) else {
       throw ProfilerArgumentsError.imageCountOutOfRange(maximum: Self.maximumInitialImageCount)
     }
-    guard (1...PhotoAssetThumbnailTarget.maximumDimension).contains(initialImagePixelWidth),
-      (1...PhotoAssetThumbnailTarget.maximumDimension).contains(initialImagePixelHeight)
-    else {
-      throw ProfilerArgumentsError.imageDimensionOutOfRange(
-        maximum: PhotoAssetThumbnailTarget.maximumDimension)
+    for (width, height) in [
+      (initialImagePixelWidth, initialImagePixelHeight),
+      (thumbnailScrollPixelWidth, thumbnailScrollPixelHeight),
+      (previewCardPixelWidth, previewCardPixelHeight),
+    ] {
+      guard (try? PhotoAssetThumbnailTarget(pixelWidth: width, pixelHeight: height)) != nil else {
+        throw ProfilerArgumentsError.imageDimensionOutOfRange(maximum: PhotoAssetThumbnailTarget.maximumDimension)
+      }
     }
-    guard initialImageIterations > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--image-iterations")
+    for (option, value) in [
+      ("--image-iterations", initialImageIterations), ("--image-timeout-ms", initialImageTimeoutMilliseconds),
+      ("--scroll-iterations", thumbnailScrollIterations), ("--scroll-timeout-ms", thumbnailScrollTimeoutMilliseconds),
+      ("--preview-iterations", previewCardIterations), ("--preview-timeout-ms", previewCardTimeoutMilliseconds),
+    ] {
+      guard value > 0 else { throw ProfilerArgumentsError.nonPositiveValue(option: option) }
     }
     guard initialImageIterations.isMultiple(of: 2) else {
       throw ProfilerArgumentsError.imageIterationsMustBeEven
@@ -156,93 +169,31 @@ public struct ProfilerArguments: Equatable, Sendable {
     guard mode != .initialImagePreheat || initialImageIterations.isMultiple(of: 4) else {
       throw ProfilerArgumentsError.imagePreheatIterationsMustBeMultipleOfFour
     }
-    guard initialImageTimeoutMilliseconds > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--image-timeout-ms")
-    }
-    for (option, value) in [
-      ("--scroll-visible-rows", thumbnailScrollVisibleRowCount),
-      ("--scroll-ahead-rows", thumbnailScrollAheadRowCount),
-      ("--scroll-behind-rows", thumbnailScrollBehindRowCount),
-    ] {
-      guard (1...Self.maximumThumbnailScrollRowCount).contains(value) else {
-        throw ProfilerArgumentsError.valueOutOfRange(
-          option: option,
-          maximum: Self.maximumThumbnailScrollRowCount
-        )
-      }
-    }
-    guard
-      (1...Self.maximumThumbnailScrollFlingTransitionCount).contains(
-        thumbnailScrollFlingTransitionCount)
-    else {
-      throw ProfilerArgumentsError.valueOutOfRange(
-        option: "--scroll-fling-windows",
-        maximum: Self.maximumThumbnailScrollFlingTransitionCount
-      )
-    }
-    guard (1...PhotoAssetThumbnailTarget.maximumDimension).contains(thumbnailScrollPixelWidth),
-      (1...PhotoAssetThumbnailTarget.maximumDimension).contains(thumbnailScrollPixelHeight)
-    else {
-      throw ProfilerArgumentsError.imageDimensionOutOfRange(
-        maximum: PhotoAssetThumbnailTarget.maximumDimension
-      )
-    }
-    guard thumbnailScrollIterations > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--scroll-iterations")
-    }
     guard thumbnailScrollIterations.isMultiple(of: 4) else {
       throw ProfilerArgumentsError.thumbnailScrollIterationsMustBeMultipleOfFour
-    }
-    guard thumbnailScrollTimeoutMilliseconds > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--scroll-timeout-ms")
-    }
-    guard
-      (1...Self.maximumThumbnailScrollRssSampleIntervalMilliseconds).contains(
-        thumbnailScrollRssSampleIntervalMilliseconds)
-    else {
-      throw ProfilerArgumentsError.valueOutOfRange(
-        option: "--scroll-rss-sample-ms",
-        maximum: Self.maximumThumbnailScrollRssSampleIntervalMilliseconds
-      )
-    }
-    guard (1...Self.maximumPreviewCardVisibleCount).contains(previewCardVisibleCount) else {
-      throw ProfilerArgumentsError.valueOutOfRange(
-        option: "--preview-visible-cards",
-        maximum: Self.maximumPreviewCardVisibleCount
-      )
-    }
-    guard (1...PhotoAssetThumbnailTarget.maximumDimension).contains(previewCardPixelWidth),
-      (1...PhotoAssetThumbnailTarget.maximumDimension).contains(previewCardPixelHeight)
-    else {
-      throw ProfilerArgumentsError.imageDimensionOutOfRange(
-        maximum: PhotoAssetThumbnailTarget.maximumDimension
-      )
-    }
-    guard
-      previewCardPixelWidth <= PhotoAssetThumbnailTarget.maximumPixelCount
-        / previewCardPixelHeight
-    else {
-      throw ProfilerArgumentsError.imageDimensionOutOfRange(
-        maximum: PhotoAssetThumbnailTarget.maximumDimension
-      )
-    }
-    guard previewCardIterations > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--preview-iterations")
     }
     guard previewCardIterations.isMultiple(of: 12) else {
       throw ProfilerArgumentsError.previewCardIterationsMustBeMultipleOfTwelve
     }
-    guard previewCardTimeoutMilliseconds > 0 else {
-      throw ProfilerArgumentsError.nonPositiveValue(option: "--preview-timeout-ms")
+    for (option, value) in [
+      ("--image-timeout-ms", initialImageTimeoutMilliseconds),
+      ("--scroll-timeout-ms", thumbnailScrollTimeoutMilliseconds),
+      ("--preview-timeout-ms", previewCardTimeoutMilliseconds),
+    ] where value > Int.max / 1_000_000 {
+      throw ProfilerArgumentsError.valueOutOfRange(option: option, maximum: Int.max / 1_000_000)
     }
-    guard
-      (1...Self.maximumPreviewCardRssSampleIntervalMilliseconds).contains(
-        previewCardRssSampleIntervalMilliseconds)
-    else {
-      throw ProfilerArgumentsError.valueOutOfRange(
-        option: "--preview-rss-sample-ms",
-        maximum: Self.maximumPreviewCardRssSampleIntervalMilliseconds
-      )
+    for (option, value, limit) in [
+      ("--scroll-visible-rows", thumbnailScrollVisibleRowCount, Self.maximumThumbnailScrollRowCount),
+      ("--scroll-ahead-rows", thumbnailScrollAheadRowCount, Self.maximumThumbnailScrollRowCount),
+      ("--scroll-behind-rows", thumbnailScrollBehindRowCount, Self.maximumThumbnailScrollRowCount),
+      ("--scroll-fling-windows", thumbnailScrollFlingTransitionCount, Self.maximumThumbnailScrollFlingTransitionCount),
+      ("--scroll-rss-sample-ms", thumbnailScrollRssSampleIntervalMilliseconds, Self.maximumThumbnailScrollRssSampleIntervalMilliseconds),
+      ("--preview-visible-cards", previewCardVisibleCount, Self.maximumPreviewCardVisibleCount),
+      ("--preview-rss-sample-ms", previewCardRssSampleIntervalMilliseconds, Self.maximumPreviewCardRssSampleIntervalMilliseconds),
+    ] {
+      guard (1...limit).contains(value) else {
+        throw ProfilerArgumentsError.valueOutOfRange(option: option, maximum: limit)
+      }
     }
 
     self.mode = mode
@@ -280,179 +231,59 @@ public struct ProfilerArguments: Equatable, Sendable {
   }
 
   public init(commandLineArguments: [String]) throws {
-    var mode = ProfilerMode.photos
-    var batchSizes = Self.defaultBatchSizes
-    var iterations = 5
-    var warmupIterations = 1
-    var maximumAssetCount: Int?
-    var visionSampleCount = 0
-    var visionConcurrency = PhotoAssetClassifier.recommendedConcurrency
-    var visionPipelineMaximumInFlight = PhotoAssetClassificationPipeline.defaultMaximumInFlight
-    var visionPipelineFirst = false
-    var authorizationTimeoutMilliseconds = Self.defaultAuthorizationTimeoutMilliseconds
-    var initialImageCounts = Self.defaultInitialImageCounts
-    var initialImagePixelWidth = Self.defaultInitialImagePixelWidth
-    var initialImagePixelHeight = Self.defaultInitialImagePixelHeight
-    var initialImageIterations = Self.defaultInitialImageIterations
-    var initialImageTimeoutMilliseconds = Self.defaultInitialImageTimeoutMilliseconds
-    var thumbnailScrollVisibleRowCount = Self.defaultThumbnailScrollVisibleRowCount
-    var thumbnailScrollAheadRowCount = Self.defaultThumbnailScrollAheadRowCount
-    var thumbnailScrollBehindRowCount = Self.defaultThumbnailScrollBehindRowCount
-    var thumbnailScrollFlingTransitionCount = Self.defaultThumbnailScrollFlingTransitionCount
-    var thumbnailScrollPixelWidth = Self.defaultThumbnailScrollPixelWidth
-    var thumbnailScrollPixelHeight = Self.defaultThumbnailScrollPixelHeight
-    var thumbnailScrollIterations = Self.defaultThumbnailScrollIterations
-    var thumbnailScrollTimeoutMilliseconds = Self.defaultThumbnailScrollTimeoutMilliseconds
-    var thumbnailScrollRssSampleIntervalMilliseconds =
-      Self.defaultThumbnailScrollRssSampleIntervalMilliseconds
-    var previewCardVisibleCount = Self.defaultPreviewCardVisibleCount
-    var previewCardPixelWidth = Self.defaultPreviewCardPixelWidth
-    var previewCardPixelHeight = Self.defaultPreviewCardPixelHeight
-    var previewCardIterations = Self.defaultPreviewCardIterations
-    var previewCardTimeoutMilliseconds = Self.defaultPreviewCardTimeoutMilliseconds
-    var previewCardRssSampleIntervalMilliseconds =
-      Self.defaultPreviewCardRssSampleIntervalMilliseconds
-    var showHelp = false
+    let options = try ProfilerOptions<ProfilerArgumentsError>(
+      commandLineArguments, integers: [
+        "--iterations", "--warmup", "--max-assets", "--vision-sample", "--vision-concurrency",
+        "--vision-pipeline-depth", "--authorization-timeout-ms", "--image-width", "--image-height",
+        "--image-iterations", "--image-timeout-ms", "--scroll-visible-rows", "--scroll-ahead-rows",
+        "--scroll-behind-rows", "--scroll-fling-windows", "--scroll-width", "--scroll-height",
+        "--scroll-iterations", "--scroll-timeout-ms", "--scroll-rss-sample-ms",
+        "--preview-visible-cards", "--preview-width", "--preview-height", "--preview-iterations",
+        "--preview-timeout-ms", "--preview-rss-sample-ms",
+      ], strings: ["--mode", "--batch-sizes", "--image-counts"], flags: ["--vision-pipeline-first"])
+    let name = options.strings["--mode"] ?? ProfilerMode.photos.rawValue
+    guard let mode = ProfilerMode(rawValue: name) else { throw ProfilerArgumentsError.invalidMode(name) }
 
-    var index = 0
-    while index < commandLineArguments.count {
-      let option = commandLineArguments[index]
-      switch option {
-      case "--mode":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        guard let parsedMode = ProfilerMode(rawValue: value) else {
-          throw ProfilerArgumentsError.invalidMode(value)
-        }
-        mode = parsedMode
-      case "--batch-sizes":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        batchSizes = try Self.parseBatchSizes(value)
-      case "--iterations":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        iterations = try Self.parseInteger(value, option: option)
-      case "--warmup":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        warmupIterations = try Self.parseInteger(value, option: option)
-      case "--max-assets":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        maximumAssetCount = try Self.parseInteger(value, option: option)
-      case "--vision-sample":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        visionSampleCount = try Self.parseInteger(value, option: option)
-      case "--vision-concurrency":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        visionConcurrency = try Self.parseInteger(value, option: option)
-      case "--vision-pipeline-depth":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        visionPipelineMaximumInFlight = try Self.parseInteger(value, option: option)
-      case "--vision-pipeline-first":
-        visionPipelineFirst = true
-      case "--authorization-timeout-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        authorizationTimeoutMilliseconds = try Self.parseInteger(value, option: option)
-      case "--image-counts":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        initialImageCounts = try Self.parseImageCounts(value)
-      case "--image-width":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        initialImagePixelWidth = try Self.parseInteger(value, option: option)
-      case "--image-height":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        initialImagePixelHeight = try Self.parseInteger(value, option: option)
-      case "--image-iterations":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        initialImageIterations = try Self.parseInteger(value, option: option)
-      case "--image-timeout-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        initialImageTimeoutMilliseconds = try Self.parseInteger(value, option: option)
-      case "--scroll-visible-rows":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollVisibleRowCount = try Self.parseInteger(value, option: option)
-      case "--scroll-ahead-rows":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollAheadRowCount = try Self.parseInteger(value, option: option)
-      case "--scroll-behind-rows":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollBehindRowCount = try Self.parseInteger(value, option: option)
-      case "--scroll-fling-windows":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollFlingTransitionCount = try Self.parseInteger(value, option: option)
-      case "--scroll-width":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollPixelWidth = try Self.parseInteger(value, option: option)
-      case "--scroll-height":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollPixelHeight = try Self.parseInteger(value, option: option)
-      case "--scroll-iterations":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollIterations = try Self.parseInteger(value, option: option)
-      case "--scroll-timeout-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollTimeoutMilliseconds = try Self.parseInteger(value, option: option)
-      case "--scroll-rss-sample-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        thumbnailScrollRssSampleIntervalMilliseconds = try Self.parseInteger(
-          value,
-          option: option
-        )
-      case "--preview-visible-cards":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardVisibleCount = try Self.parseInteger(value, option: option)
-      case "--preview-width":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardPixelWidth = try Self.parseInteger(value, option: option)
-      case "--preview-height":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardPixelHeight = try Self.parseInteger(value, option: option)
-      case "--preview-iterations":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardIterations = try Self.parseInteger(value, option: option)
-      case "--preview-timeout-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardTimeoutMilliseconds = try Self.parseInteger(value, option: option)
-      case "--preview-rss-sample-ms":
-        let value = try Self.value(after: option, at: &index, in: commandLineArguments)
-        previewCardRssSampleIntervalMilliseconds = try Self.parseInteger(value, option: option)
-      case "--help", "-h":
-        showHelp = true
-      default:
-        throw ProfilerArgumentsError.unknownOption(option)
+    func list(_ option: String, _ fallback: [Int], _ invalid: (String) -> ProfilerArgumentsError) throws -> [Int] {
+      guard let raw = options.strings[option] else { return fallback }
+      return try raw.split(separator: ",", omittingEmptySubsequences: false).map { component in
+        guard let value = Int(component) else { throw invalid(raw) }
+        return value
       }
-      index += 1
     }
 
     try self.init(
       mode: mode,
-      batchSizes: batchSizes,
-      iterations: iterations,
-      warmupIterations: warmupIterations,
-      maximumAssetCount: maximumAssetCount,
-      visionSampleCount: visionSampleCount,
-      visionConcurrency: visionConcurrency,
-      visionPipelineMaximumInFlight: visionPipelineMaximumInFlight,
-      visionPipelineFirst: visionPipelineFirst,
-      authorizationTimeoutMilliseconds: authorizationTimeoutMilliseconds,
-      initialImageCounts: initialImageCounts,
-      initialImagePixelWidth: initialImagePixelWidth,
-      initialImagePixelHeight: initialImagePixelHeight,
-      initialImageIterations: initialImageIterations,
-      initialImageTimeoutMilliseconds: initialImageTimeoutMilliseconds,
-      thumbnailScrollVisibleRowCount: thumbnailScrollVisibleRowCount,
-      thumbnailScrollAheadRowCount: thumbnailScrollAheadRowCount,
-      thumbnailScrollBehindRowCount: thumbnailScrollBehindRowCount,
-      thumbnailScrollFlingTransitionCount: thumbnailScrollFlingTransitionCount,
-      thumbnailScrollPixelWidth: thumbnailScrollPixelWidth,
-      thumbnailScrollPixelHeight: thumbnailScrollPixelHeight,
-      thumbnailScrollIterations: thumbnailScrollIterations,
-      thumbnailScrollTimeoutMilliseconds: thumbnailScrollTimeoutMilliseconds,
-      thumbnailScrollRssSampleIntervalMilliseconds: thumbnailScrollRssSampleIntervalMilliseconds,
-      previewCardVisibleCount: previewCardVisibleCount,
-      previewCardPixelWidth: previewCardPixelWidth,
-      previewCardPixelHeight: previewCardPixelHeight,
-      previewCardIterations: previewCardIterations,
-      previewCardTimeoutMilliseconds: previewCardTimeoutMilliseconds,
-      previewCardRssSampleIntervalMilliseconds: previewCardRssSampleIntervalMilliseconds,
-      showHelp: showHelp
+      batchSizes: try list("--batch-sizes", Self.defaultBatchSizes, ProfilerArgumentsError.invalidBatchSizes),
+      iterations: options.integers["--iterations"] ?? 5,
+      warmupIterations: options.integers["--warmup"] ?? 1,
+      maximumAssetCount: options.integers["--max-assets"],
+      visionSampleCount: options.integers["--vision-sample"] ?? 0,
+      visionConcurrency: options.integers["--vision-concurrency"] ?? PhotoAssetClassifier.recommendedConcurrency,
+      visionPipelineMaximumInFlight: options.integers["--vision-pipeline-depth"] ?? PhotoAssetClassificationPipeline.defaultMaximumInFlight,
+      visionPipelineFirst: options.flags.contains("--vision-pipeline-first"),
+      authorizationTimeoutMilliseconds: options.integers["--authorization-timeout-ms"] ?? Self.defaultAuthorizationTimeoutMilliseconds,
+      initialImageCounts: try list("--image-counts", Self.defaultInitialImageCounts, ProfilerArgumentsError.invalidImageCounts),
+      initialImagePixelWidth: options.integers["--image-width"] ?? Self.defaultInitialImagePixelWidth,
+      initialImagePixelHeight: options.integers["--image-height"] ?? Self.defaultInitialImagePixelHeight,
+      initialImageIterations: options.integers["--image-iterations"] ?? Self.defaultInitialImageIterations,
+      initialImageTimeoutMilliseconds: options.integers["--image-timeout-ms"] ?? Self.defaultInitialImageTimeoutMilliseconds,
+      thumbnailScrollVisibleRowCount: options.integers["--scroll-visible-rows"] ?? Self.defaultThumbnailScrollVisibleRowCount,
+      thumbnailScrollAheadRowCount: options.integers["--scroll-ahead-rows"] ?? Self.defaultThumbnailScrollAheadRowCount,
+      thumbnailScrollBehindRowCount: options.integers["--scroll-behind-rows"] ?? Self.defaultThumbnailScrollBehindRowCount,
+      thumbnailScrollFlingTransitionCount: options.integers["--scroll-fling-windows"] ?? Self.defaultThumbnailScrollFlingTransitionCount,
+      thumbnailScrollPixelWidth: options.integers["--scroll-width"] ?? Self.defaultThumbnailScrollPixelWidth,
+      thumbnailScrollPixelHeight: options.integers["--scroll-height"] ?? Self.defaultThumbnailScrollPixelHeight,
+      thumbnailScrollIterations: options.integers["--scroll-iterations"] ?? Self.defaultThumbnailScrollIterations,
+      thumbnailScrollTimeoutMilliseconds: options.integers["--scroll-timeout-ms"] ?? Self.defaultThumbnailScrollTimeoutMilliseconds,
+      thumbnailScrollRssSampleIntervalMilliseconds: options.integers["--scroll-rss-sample-ms"] ?? Self.defaultThumbnailScrollRssSampleIntervalMilliseconds,
+      previewCardVisibleCount: options.integers["--preview-visible-cards"] ?? Self.defaultPreviewCardVisibleCount,
+      previewCardPixelWidth: options.integers["--preview-width"] ?? Self.defaultPreviewCardPixelWidth,
+      previewCardPixelHeight: options.integers["--preview-height"] ?? Self.defaultPreviewCardPixelHeight,
+      previewCardIterations: options.integers["--preview-iterations"] ?? Self.defaultPreviewCardIterations,
+      previewCardTimeoutMilliseconds: options.integers["--preview-timeout-ms"] ?? Self.defaultPreviewCardTimeoutMilliseconds,
+      previewCardRssSampleIntervalMilliseconds: options.integers["--preview-rss-sample-ms"] ?? Self.defaultPreviewCardRssSampleIntervalMilliseconds,
+      showHelp: options.showHelp
     )
   }
 
@@ -493,54 +324,6 @@ public struct ProfilerArguments: Equatable, Sendable {
       --preview-rss-sample-ms N Sampled resident-memory interval (default: \(defaultPreviewCardRssSampleIntervalMilliseconds))
       --help, -h             Print this help
     """
-
-  private static func value(after option: String, at index: inout Int, in arguments: [String])
-    throws -> String
-  {
-    let valueIndex = index + 1
-    guard valueIndex < arguments.count else {
-      throw ProfilerArgumentsError.missingValue(option: option)
-    }
-    index = valueIndex
-    return arguments[valueIndex]
-  }
-
-  private static func parseInteger(_ value: String, option: String) throws -> Int {
-    guard let parsed = Int(value) else {
-      throw ProfilerArgumentsError.invalidInteger(option: option, value: value)
-    }
-    return parsed
-  }
-
-  private static func parseBatchSizes(_ value: String) throws -> [Int] {
-    let components = value.split(separator: ",", omittingEmptySubsequences: false)
-    guard !components.isEmpty else {
-      throw ProfilerArgumentsError.emptyBatchSizes
-    }
-
-    return try components.map { component in
-      let string = String(component)
-      guard !string.isEmpty, let size = Int(string) else {
-        throw ProfilerArgumentsError.invalidBatchSizes(value)
-      }
-      return size
-    }
-  }
-
-  private static func parseImageCounts(_ value: String) throws -> [Int] {
-    let components = value.split(separator: ",", omittingEmptySubsequences: false)
-    guard !components.isEmpty else {
-      throw ProfilerArgumentsError.emptyImageCounts
-    }
-
-    return try components.map { component in
-      let string = String(component)
-      guard !string.isEmpty, let count = Int(string) else {
-        throw ProfilerArgumentsError.invalidImageCounts(value)
-      }
-      return count
-    }
-  }
 
   private static func uniqued(_ values: [Int]) -> [Int] {
     var seen = Set<Int>()

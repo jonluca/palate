@@ -1,19 +1,22 @@
 @preconcurrency import EventKit
 import Foundation
+import ProfilerCore
 
 @MainActor
 public struct CalendarEventKitMutationProfilerRunner {
-  private struct Accumulator {
-    var createMilliseconds: [Double] = []
-    var deleteMilliseconds: [Double] = []
-    var createCommitCounts: [Int] = []
-    var deleteCommitCounts: [Int] = []
+  private typealias Report = CalendarEventKitMutationProfilerReport
+  private typealias Strategy = CalendarEventKitMutationProfilerStrategy
+  private typealias Sample = CalendarEventKitMutationProfilerSample
 
-    mutating func append(_ sample: CalendarEventKitMutationProfilerSample) {
-      createMilliseconds.append(sample.createMilliseconds)
-      deleteMilliseconds.append(sample.deleteMilliseconds)
-      createCommitCounts.append(sample.createCommitCount)
-      deleteCommitCounts.append(sample.deleteCommitCount)
+  private struct Workload {
+    let events: [CalendarEventKitMutationProfilerSemanticEvent]
+    let digest: String
+    var legacy: [Sample] = []
+    var candidate: [Sample] = []
+
+    init(count: Int) {
+      events = CalendarEventKitMutationProfilerDataset.events(count: count)
+      digest = CalendarEventKitMutationProfilerStableDigest.signature(for: events)
     }
   }
 
@@ -48,41 +51,32 @@ public struct CalendarEventKitMutationProfilerRunner {
       calendar: temporaryCalendar.calendar
     )
 
-    let benchmarkResult: Result<[CalendarEventKitMutationProfilerReport.SizeResult], Error>
-    do {
-      benchmarkResult = .success(
-        try runBenchmarks(arguments: arguments, store: profilerStore)
-      )
-    } catch {
-      benchmarkResult = .failure(error)
-    }
-
     let results = try CalendarEventKitMutationProfilerCleanupCoordinator.finish(
-      benchmarkResult: benchmarkResult,
+      benchmarkResult: Result { try runBenchmarks(arguments: arguments, store: profilerStore) },
       cleanupActiveEvents: { try profilerStore.cleanupActiveEvents() },
       cleanupTemporaryCalendar: { try temporaryCalendar.remove() }
     )
 
-    return CalendarEventKitMutationProfilerReport(
+    return Report(
       schemaVersion: 1,
       status: "ok",
       mode: "real-eventkit-temporary-calendar",
       generatedAt: ISO8601DateFormatter().string(from: Date()),
       authorizationStatus: authorizationName,
-      configuration: CalendarEventKitMutationProfilerReport.Configuration(
+      configuration: .init(
         eventCounts: arguments.eventCounts,
         iterations: arguments.iterations,
         warmupIterations: arguments.warmupIterations,
         requestAccess: arguments.requestAccess
       ),
-      temporaryCalendar: CalendarEventKitMutationProfilerReport.TemporaryCalendar(
+      temporaryCalendar: .init(
         uniqueNameUsed: true,
         sourceType: temporaryCalendar.sourceType,
         identifierWasNonempty: true,
         removedAfterBenchmark: true,
         calendarLifecycleCommitsExcludedFromMutationCounts: true
       ),
-      correctness: CalendarEventKitMutationProfilerReport.Correctness(
+      correctness: .init(
         exactSemanticEventFieldParity: true,
         stableEventCounts: true,
         nonemptyUniqueEventIdentifiers: true,
@@ -94,7 +88,7 @@ public struct CalendarEventKitMutationProfilerRunner {
           CalendarEventKitMutationProfilerSemanticEvent.comparedFieldNames,
         semanticDigestExcludesEventKitIdentifiers: true,
         semanticDigests: results.map {
-          CalendarEventKitMutationProfilerReport.DigestEntry(
+          .init(
             eventCount: $0.eventCount,
             semanticSHA256: $0.semanticSHA256
           )
@@ -114,137 +108,63 @@ public struct CalendarEventKitMutationProfilerRunner {
     )
   }
 
-  private func runBenchmarks(
+  func runBenchmarks(
     arguments: CalendarEventKitMutationProfilerArguments,
     store: any CalendarEventKitMutationProfilerStore
   ) throws -> [CalendarEventKitMutationProfilerReport.SizeResult] {
     let orchestrator = CalendarEventKitMutationProfilerOrchestrator()
-    var accumulators: [Int: [CalendarEventKitMutationProfilerStrategy: Accumulator]] = [:]
-    let expectedDigests = Dictionary(
-      uniqueKeysWithValues: arguments.eventCounts.map { eventCount in
-        let events = CalendarEventKitMutationProfilerDataset.events(count: eventCount)
-        return (
-          eventCount,
-          CalendarEventKitMutationProfilerStableDigest.signature(for: events)
-        )
-      }
-    )
-
-    let totalIterations = arguments.warmupIterations + arguments.iterations
-    for iteration in 0..<totalIterations {
-      for (sizeIndex, eventCount) in arguments.eventCounts.enumerated() {
-        let events = CalendarEventKitMutationProfilerDataset.events(count: eventCount)
-        for strategy in orderedStrategies(iteration: iteration, sizeIndex: sizeIndex) {
-          let sample = try orchestrator.runSample(
-            events: events,
-            strategy: strategy,
-            store: store
-          )
-          let expectedDigest = expectedDigests[eventCount]!
-          guard sample.semanticDigest == expectedDigest else {
+    var workloads = arguments.eventCounts.map(Workload.init)
+    for iteration in 0..<(arguments.warmupIterations + arguments.iterations) {
+      for index in workloads.indices {
+        let events = workloads[index].events
+        let legacyFirst = (iteration + index).isMultiple(of: 2)
+        let order: [Strategy] = legacyFirst ? [.legacy, .candidate] : [.candidate, .legacy]
+        for strategy in order {
+          try Task.checkCancellation()
+          let sample = try orchestrator.runSample(events: events, strategy: strategy, store: store)
+          guard sample.semanticDigest == workloads[index].digest else {
             throw CalendarEventKitMutationProfilerError.unstableSample(
-              eventCount: eventCount,
-              strategy: strategy.rawValue,
-              expectedDigest: expectedDigest,
-              actualDigest: sample.semanticDigest
-            )
+              eventCount: events.count, strategy: strategy.rawValue,
+              expectedDigest: workloads[index].digest, actualDigest: sample.semanticDigest)
           }
-          if iteration >= arguments.warmupIterations {
-            var byStrategy = accumulators[eventCount, default: [:]]
-            var accumulator = byStrategy[strategy, default: Accumulator()]
-            accumulator.append(sample)
-            byStrategy[strategy] = accumulator
-            accumulators[eventCount] = byStrategy
+          guard iteration >= arguments.warmupIterations else { continue }
+          switch strategy {
+          case .legacy: workloads[index].legacy.append(sample)
+          case .candidate: workloads[index].candidate.append(sample)
           }
         }
       }
     }
 
-    return try arguments.eventCounts.map { eventCount in
-      let byStrategy = accumulators[eventCount]!
-      let legacyAccumulator = byStrategy[.legacy]!
-      let candidateAccumulator = byStrategy[.candidate]!
-      let legacy = try strategyResult(
-        accumulator: legacyAccumulator,
-        eventCount: eventCount,
-        expectedCommitsPerSample: eventCount,
-        iterations: arguments.iterations,
-        strategy: .legacy
-      )
-      let candidate = try strategyResult(
-        accumulator: candidateAccumulator,
-        eventCount: eventCount,
-        expectedCommitsPerSample: 1,
-        iterations: arguments.iterations,
-        strategy: .candidate
-      )
-      return CalendarEventKitMutationProfilerReport.SizeResult(
-        eventCount: eventCount,
-        semanticSHA256: expectedDigests[eventCount]!,
-        legacy: legacy,
-        candidate: candidate,
-        candidateCreateMedianSpeedup: speedup(
-          baselineMilliseconds: legacy.create.medianMilliseconds,
-          candidateMilliseconds: candidate.create.medianMilliseconds
-        ),
-        candidateDeleteMedianSpeedup: speedup(
-          baselineMilliseconds: legacy.delete.medianMilliseconds,
-          candidateMilliseconds: candidate.delete.medianMilliseconds
-        )
-      )
+    return try workloads.map { workload in
+      let count = workload.events.count
+      let legacy = try summarize(workload.legacy, .legacy, count: count, iterations: arguments.iterations)
+      let candidate = try summarize(workload.candidate, .candidate, count: count, iterations: arguments.iterations)
+      return Report.SizeResult(
+        eventCount: count, semanticSHA256: workload.digest, legacy: legacy, candidate: candidate,
+        candidateCreateMedianSpeedup: SampleStatistics.speedup(
+          legacy.create.medianMilliseconds, candidate.create.medianMilliseconds) ?? 0,
+        candidateDeleteMedianSpeedup: SampleStatistics.speedup(
+          legacy.delete.medianMilliseconds, candidate.delete.medianMilliseconds) ?? 0)
     }
   }
 
-  private func orderedStrategies(
-    iteration: Int,
-    sizeIndex: Int
-  ) -> [CalendarEventKitMutationProfilerStrategy] {
-    if (iteration + sizeIndex).isMultiple(of: 2) {
-      return [.legacy, .candidate]
-    }
-    return [.candidate, .legacy]
-  }
-
-  private func strategyResult(
-    accumulator: Accumulator,
-    eventCount: Int,
-    expectedCommitsPerSample: Int,
-    iterations: Int,
-    strategy: CalendarEventKitMutationProfilerStrategy
-  ) throws -> CalendarEventKitMutationProfilerReport.StrategyResult {
-    guard accumulator.createMilliseconds.count == iterations,
-      accumulator.deleteMilliseconds.count == iterations,
-      Set(accumulator.createCommitCounts) == [expectedCommitsPerSample],
-      Set(accumulator.deleteCommitCounts) == [expectedCommitsPerSample]
+  private func summarize(
+    _ samples: [Sample], _ strategy: Strategy, count: Int, iterations: Int
+  ) throws -> Report.StrategyResult {
+    let commits = strategy == .legacy ? count : 1
+    guard samples.count == iterations,
+      samples.allSatisfy({ $0.createCommitCount == commits && $0.deleteCommitCount == commits })
     else {
       throw CalendarEventKitMutationProfilerError.unstableExecutionCounts(
-        eventCount: eventCount,
-        strategy: strategy.rawValue
-      )
+        eventCount: count, strategy: strategy.rawValue)
     }
-    return CalendarEventKitMutationProfilerReport.StrategyResult(
-      create: CalendarEventKitMutationProfilerBenchmarkSummary.calculate(
-        milliseconds: accumulator.createMilliseconds,
-        eventCount: eventCount
-      ),
-      delete: CalendarEventKitMutationProfilerBenchmarkSummary.calculate(
-        milliseconds: accumulator.deleteMilliseconds,
-        eventCount: eventCount
-      ),
-      createCommitsPerSample: expectedCommitsPerSample,
-      deleteCommitsPerSample: expectedCommitsPerSample,
-      totalMeasuredCreateCommits: expectedCommitsPerSample * iterations,
-      totalMeasuredDeleteCommits: expectedCommitsPerSample * iterations
-    )
-  }
-
-  private func speedup(
-    baselineMilliseconds: Double,
-    candidateMilliseconds: Double
-  ) -> Double {
-    guard candidateMilliseconds > 0 else {
-      return 0
-    }
-    return baselineMilliseconds / candidateMilliseconds
+    return Report.StrategyResult(
+      create: .calculate(milliseconds: samples.map(\.createMilliseconds), eventCount: count),
+      delete: .calculate(milliseconds: samples.map(\.deleteMilliseconds), eventCount: count),
+      createCommitsPerSample: commits,
+      deleteCommitsPerSample: commits,
+      totalMeasuredCreateCommits: commits * iterations,
+      totalMeasuredDeleteCommits: commits * iterations)
   }
 }

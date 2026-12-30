@@ -1,15 +1,7 @@
 import BatchAssetInfoCore
 import Foundation
-@preconcurrency import Photos
 
 public struct PreviewCardsBenchmarkRunner: Sendable {
-  private struct AssetSample {
-    let assets: [PreviewCardsSamplePlan.Asset]
-    let availableImageCount: Int
-    let availableVideoCount: Int
-    let imagesOnlyLimitation: String?
-  }
-
   static let targetVideoStride = 8
 
   public init() {}
@@ -19,7 +11,7 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
       visibleCardCount: arguments.previewCardVisibleCount,
       iterations: arguments.previewCardIterations
     )
-    let assetSample = Self.recentMixedAssets(limit: required)
+    let assetSample = RecentPhotoSample(limit: required, videoStride: Self.targetVideoStride, firstVideo: 0)
     let plan = try PreviewCardsSamplePlan(
       assets: assetSample.assets,
       visibleCardCount: arguments.previewCardVisibleCount,
@@ -33,25 +25,11 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     var measurements: [PreviewCardsBenchmarkReport.Measurement] = []
     measurements.reserveCapacity(plan.runs.count)
     for run in plan.runs {
-      let requests = try Self.requests(for: run.assignment, geometry: geometry)
-      let measurement: PreviewCardsBenchmarkReport.Measurement
-      switch run.strategy {
-      case .expoPhotoLibraryAssetLoaderPhotoKit:
-        measurement = try await measureBaseline(
-          run: run,
-          requests: requests,
-          timeoutMilliseconds: arguments.previewCardTimeoutMilliseconds,
-          rssSampleIntervalMilliseconds: arguments.previewCardRssSampleIntervalMilliseconds
-        )
-      case .photoAssetThumbnailStore:
-        measurement = try await measureCandidate(
-          run: run,
-          requests: requests,
-          timeoutMilliseconds: arguments.previewCardTimeoutMilliseconds,
-          rssSampleIntervalMilliseconds: arguments.previewCardRssSampleIntervalMilliseconds
-        )
-      }
-      measurements.append(measurement)
+      try Task.checkCancellation()
+      measurements.append(try await measure(
+        run: run, keys: Self.requests(for: run.assignment, geometry: geometry),
+        timeoutMilliseconds: arguments.previewCardTimeoutMilliseconds,
+        rssSampleIntervalMilliseconds: arguments.previewCardRssSampleIntervalMilliseconds))
     }
 
     let layouts = try PreviewCardsGeometry.supportedArities.map { arity in
@@ -158,27 +136,11 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
           && metrics.preheat.activeKeyCount == 0
           && metrics.preheat.pendingKeyCount == 0
       }
-    let candidatePreheatUnused = candidateMeasurements.allSatisfy { measurement in
-      guard let metrics = measurement.storeMetricsAtTerminal else {
-        return false
-      }
-      return metrics.preheat.updateCount == 0
-        && metrics.preheat.startedKeyCount == 0
-        && metrics.preheat.stoppedKeyCount == 0
-        && metrics.preheat.retainedKeyCount == 0
-        && metrics.preheat.fetchIdentifierCount == 0
-        && metrics.preheat.cacheStartCallCount == 0
-        && metrics.preheat.cacheStopCallCount == 0
-        && metrics.preheat.activeKeyCount == 0
-        && metrics.preheat.pendingKeyCount == 0
+    let candidatePreheatUnused = candidateMeasurements.allSatisfy {
+      $0.storeMetricsAtTerminal?.preheat == .zero
     }
-    let encodedMeasurements = try JSONEncoder().encode(measurements)
-    let encodedObject = try JSONSerialization.jsonObject(with: encodedMeasurements)
-    let encodedStrings = Self.strings(in: encodedObject)
-    let rawIdentifiers = plan.runs.flatMap { $0.assignment.assets.map(\.identifier) }
-    let noRawIdentifiersEncoded = encodedStrings.allSatisfy { encodedString in
-      rawIdentifiers.allSatisfy { !encodedString.contains($0) }
-    }
+    let noRawIdentifiersEncoded = try ProfileAsset.identifiersAbsent(
+      from: measurements, assets: plan.runs.lazy.flatMap(\.assignment.assets))
     let result = PreviewCardsBenchmarkReport.Validation(
       globallyDisjointAssignments: plan.hasGloballyDisjointAssignments,
       counterbalancedRecencyExecutionAndGeometry: plan.isFullyCounterbalanced,
@@ -215,112 +177,54 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     return result
   }
 
-  private func measureBaseline(
-    run: PreviewCardsSamplePlan.Run,
-    requests: [PreviewCardsAssetRequest],
-    timeoutMilliseconds: Int,
-    rssSampleIntervalMilliseconds: Int
+  private func measure(
+    run: PreviewCardsSamplePlan.Run, keys: [PhotoAssetThumbnailRequestKey],
+    timeoutMilliseconds: Int, rssSampleIntervalMilliseconds: Int
   ) async throws -> PreviewCardsBenchmarkReport.Measurement {
-    let callbackQueue = DispatchQueue(
-      label:
-        "com.jonluca.palate.photos-profiler.preview-cards.baseline.\(run.iteration)",
-      qos: .userInitiated
-    )
-    let loader = PreviewCardsBaselineLoader(callbackQueue: callbackQueue)
-    let sampler = PreviewCardsResidentMemorySampler(
-      sampleIntervalMilliseconds: rssSampleIntervalMilliseconds
-    )
+    let queue = DispatchQueue(
+      label: "com.jonluca.palate.photos-profiler.preview-cards.\(run.strategy.rawValue).\(run.iteration)",
+      qos: .userInitiated)
+    let candidate = run.strategy == .photoAssetThumbnailStore
+      ? InitialImageCandidateLoader(callbackQueue: queue) : nil
+    let loader: any ImageBenchmarkLoader = candidate ?? InitialImageBaselineLoader(callbackQueue: queue)
+    let sampler = ResidentMemorySampler(
+      sampleIntervalMilliseconds: rssSampleIntervalMilliseconds,
+      unavailable: PreviewCardsBenchmarkError.residentMemoryUnavailable)
     try await sampler.start()
     do {
-      let session = PreviewCardsMeasurementSession(
-        callbackQueue: callbackQueue,
-        requests: requests,
-        cardCount: run.assignment.cards.count,
-        displayDegradedImages: false,
-        timeoutMilliseconds: timeoutMilliseconds,
-        onAllStripRenderable: { sampler.capture(.allStripRenderable) },
-        onAllFinal: { sampler.capture(.allFinal) }
-      )
-      let load = await session.run { receive in
-        loader.request(requests: requests, receive: receive).map { token in
-          { token.cancel() }
-        }
+      let session = ImageMeasurementSession(
+        callbackQueue: queue, timeoutMilliseconds: timeoutMilliseconds,
+        accumulator: ImageMeasurementAccumulator(
+          requests: keys, cardCount: run.assignment.cards.count, displayDegradedImages: false),
+        recordQueuedEvents: true, onRenderable: { sampler.capture(.allStripRenderable) },
+        onFinal: { sampler.capture(.allFinal) }
+      ) { accumulator, elapsed in
+        accumulator.makeMeasurement(allTerminalMilliseconds: elapsed)
       }
+      let load = await session.run { loader.request(keys: keys, receive: $0) }
+      try Task.checkCancellation()
       try Self.validate(load, run: run)
+      var terminal: PhotoAssetThumbnailStoreMetrics?
+      var cleaned: PhotoAssetThumbnailStoreMetrics?
+      if let candidate {
+        let metrics = try await candidate.idleMetrics(
+          timeoutMilliseconds: timeoutMilliseconds,
+          onTimeout: PreviewCardsBenchmarkError.invalidMeasurement(
+            strategy: run.strategy, iteration: run.iteration, reason: "asset fetches did not finish before cleanup"))
+        try Self.validatePreheatUnused(metrics, run: run)
+        terminal = metrics
+        await candidate.clear()
+        let afterCleanup = await candidate.readMetrics()
+        try Self.validateSchedulerQuiescent(afterCleanup, run: run)
+        cleaned = afterCleanup
+      }
       sampler.capture(.afterTeardown)
       let memory = try await sampler.stop()
       try Self.validateMemory(memory, run: run)
       return Self.measurement(
-        run: run,
-        load: load,
-        metricsAtTerminal: nil,
-        metricsAfterCleanup: nil,
-        memory: memory
-      )
+        run: run, load: load, metricsAtTerminal: terminal, metricsAfterCleanup: cleaned, memory: memory)
     } catch {
-      _ = try? await sampler.stop()
-      throw error
-    }
-  }
-
-  private func measureCandidate(
-    run: PreviewCardsSamplePlan.Run,
-    requests: [PreviewCardsAssetRequest],
-    timeoutMilliseconds: Int,
-    rssSampleIntervalMilliseconds: Int
-  ) async throws -> PreviewCardsBenchmarkReport.Measurement {
-    let callbackQueue = DispatchQueue(
-      label:
-        "com.jonluca.palate.photos-profiler.preview-cards.candidate.\(run.iteration)",
-      qos: .userInitiated
-    )
-    let loader = InitialImageCandidateLoader(callbackQueue: callbackQueue)
-    let keys = try requests.map { request in
-      try PhotoAssetThumbnailRequestKey(
-        assetIdentifier: request.identifier,
-        target: request.target,
-        contentMode: .aspectFill
-      )
-    }
-    let sampler = PreviewCardsResidentMemorySampler(
-      sampleIntervalMilliseconds: rssSampleIntervalMilliseconds
-    )
-    try await sampler.start()
-    do {
-      let session = PreviewCardsMeasurementSession(
-        callbackQueue: callbackQueue,
-        requests: requests,
-        cardCount: run.assignment.cards.count,
-        displayDegradedImages: false,
-        timeoutMilliseconds: timeoutMilliseconds,
-        onAllStripRenderable: { sampler.capture(.allStripRenderable) },
-        onAllFinal: { sampler.capture(.allFinal) }
-      )
-      let load = await session.run { receive in
-        loader.request(keys: keys, receive: receive)
-      }
-      try Self.validate(load, run: run)
-      let metricsAtTerminal = try await Self.awaitSchedulerIdle(
-        loader: loader,
-        timeoutMilliseconds: timeoutMilliseconds,
-        run: run
-      )
-      try Self.validatePreheatUnused(metricsAtTerminal, run: run)
-      await loader.clear()
-      let metricsAfterCleanup = await loader.readMetrics()
-      try Self.validateSchedulerQuiescent(metricsAfterCleanup, run: run)
-      sampler.capture(.afterTeardown)
-      let memory = try await sampler.stop()
-      try Self.validateMemory(memory, run: run)
-      return Self.measurement(
-        run: run,
-        load: load,
-        metricsAtTerminal: metricsAtTerminal,
-        metricsAfterCleanup: metricsAfterCleanup,
-        memory: memory
-      )
-    } catch {
-      await loader.clear()
+      await candidate?.clear()
       _ = try? await sampler.stop()
       throw error
     }
@@ -331,7 +235,7 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     load: PreviewCardsBenchmarkReport.LoadMeasurement,
     metricsAtTerminal: PhotoAssetThumbnailStoreMetrics?,
     metricsAfterCleanup: PhotoAssetThumbnailStoreMetrics?,
-    memory: PreviewCardsResidentMemorySampler.Snapshot
+    memory: ResidentMemorySampler.Snapshot
   ) -> PreviewCardsBenchmarkReport.Measurement {
     PreviewCardsBenchmarkReport.Measurement(
       strategy: run.strategy,
@@ -380,9 +284,7 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
       reason = "requested identifier digest did not match the assignment"
     } else if load.finalIdentifierDigest != load.requestedIdentifierDigest {
       reason = "final identifier digest did not match the requested digest"
-    } else if load.finalDimensions == nil
-      || load.finalDimensions?.totalDecodedPixels ?? 0 <= 0
-    {
+    } else if (load.finalDimensions?.totalDecodedPixels ?? 0) <= 0 {
       reason = "final decoded dimensions were unavailable"
     } else {
       reason = nil
@@ -400,17 +302,7 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     _ metrics: PhotoAssetThumbnailStoreMetrics,
     run: PreviewCardsSamplePlan.Run
   ) throws {
-    let preheat = metrics.preheat
-    guard preheat.updateCount == 0,
-      preheat.startedKeyCount == 0,
-      preheat.stoppedKeyCount == 0,
-      preheat.retainedKeyCount == 0,
-      preheat.fetchIdentifierCount == 0,
-      preheat.cacheStartCallCount == 0,
-      preheat.cacheStopCallCount == 0,
-      preheat.activeKeyCount == 0,
-      preheat.pendingKeyCount == 0
-    else {
+    guard metrics.preheat == .zero else {
       throw PreviewCardsBenchmarkError.invalidMeasurement(
         strategy: run.strategy,
         iteration: run.iteration,
@@ -423,10 +315,7 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     _ metrics: PhotoAssetThumbnailStoreMetrics,
     run: PreviewCardsSamplePlan.Run
   ) throws {
-    let scheduler = metrics.assetFetchScheduler
-    guard scheduler.activeBatchPriority == nil,
-      scheduler.queuedPreheatIdentifierCount == 0,
-      scheduler.queuedVisibleIdentifierCount == 0,
+    guard metrics.assetFetchScheduler.isQuiescent,
       metrics.preheat.activeKeyCount == 0,
       metrics.preheat.pendingKeyCount == 0
     else {
@@ -439,12 +328,12 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
   }
 
   private static func validateMemory(
-    _ snapshot: PreviewCardsResidentMemorySampler.Snapshot,
+    _ snapshot: ResidentMemorySampler.Snapshot,
     run: PreviewCardsSamplePlan.Run
   ) throws {
-    guard snapshot.allStripRenderableBytes != nil,
-      snapshot.allFinalBytes != nil,
-      snapshot.afterTeardownBytes != nil,
+    guard snapshot.readings[.allStripRenderable] != nil,
+      snapshot.readings[.allFinal] != nil,
+      snapshot.readings[.afterTeardown] != nil,
       snapshot.sampleCount >= 5
     else {
       throw PreviewCardsBenchmarkError.invalidMeasurement(
@@ -455,145 +344,15 @@ public struct PreviewCardsBenchmarkRunner: Sendable {
     }
   }
 
-  private static func awaitSchedulerIdle(
-    loader: InitialImageCandidateLoader,
-    timeoutMilliseconds: Int,
-    run: PreviewCardsSamplePlan.Run
-  ) async throws -> PhotoAssetThumbnailStoreMetrics {
-    let startedAt = DispatchTime.now().uptimeNanoseconds
-    while true {
-      let metrics = await loader.readMetrics()
-      let scheduler = metrics.assetFetchScheduler
-      if scheduler.activeBatchPriority == nil,
-        scheduler.queuedPreheatIdentifierCount == 0,
-        scheduler.queuedVisibleIdentifierCount == 0
-      {
-        return metrics
-      }
-      let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
-      if elapsed >= Double(timeoutMilliseconds) {
-        throw PreviewCardsBenchmarkError.invalidMeasurement(
-          strategy: run.strategy,
-          iteration: run.iteration,
-          reason: "the candidate asset-fetch scheduler did not become idle"
-        )
-      }
-      try await Task.sleep(nanoseconds: 1_000_000)
-    }
-  }
-
   private static func requests(
     for assignment: PreviewCardsSamplePlan.Assignment,
     geometry: PreviewCardsGeometry
-  ) throws -> [PreviewCardsAssetRequest] {
+  ) throws -> [PhotoAssetThumbnailRequestKey] {
     try assignment.cards.flatMap { card in
       let target = try geometry.target(for: card.arity)
-      return card.assets.map { asset in
-        PreviewCardsAssetRequest(identifier: asset.identifier, target: target)
+      return try card.assets.map { asset in
+        try PhotoAssetThumbnailRequestKey(assetIdentifier: asset.identifier, target: target)
       }
     }
-  }
-
-  private static func strings(in value: Any) -> [String] {
-    if let string = value as? String {
-      return [string]
-    }
-    if let array = value as? [Any] {
-      return array.flatMap(strings(in:))
-    }
-    if let dictionary = value as? [String: Any] {
-      return dictionary.keys + dictionary.values.flatMap(strings(in:))
-    }
-    return []
-  }
-
-  private static func recentMixedAssets(limit: Int) -> AssetSample {
-    let images = recentIdentifiers(mediaType: .image, limit: limit)
-    let videos = recentIdentifiers(mediaType: .video, limit: limit)
-    let assets = interleave(
-      imageIdentifiers: images.identifiers,
-      videoIdentifiers: videos.identifiers,
-      limit: limit
-    )
-    return AssetSample(
-      assets: assets,
-      availableImageCount: images.availableCount,
-      availableVideoCount: videos.availableCount,
-      imagesOnlyLimitation: videos.identifiers.isEmpty
-        ? "This Photos library exposed no eligible videos, so the run is images-only."
-        : nil
-    )
-  }
-
-  static func interleave(
-    imageIdentifiers: [String],
-    videoIdentifiers: [String],
-    limit: Int
-  ) -> [PreviewCardsSamplePlan.Asset] {
-    guard limit > 0 else {
-      return []
-    }
-    let desiredVideoCount = min(
-      videoIdentifiers.count,
-      (limit + targetVideoStride - 1) / targetVideoStride
-    )
-    let desiredImageCount = min(imageIdentifiers.count, limit - desiredVideoCount)
-    let videoCount = min(videoIdentifiers.count, limit - desiredImageCount)
-    let imageCount = min(imageIdentifiers.count, limit - videoCount)
-    var imageIndex = 0
-    var videoIndex = 0
-    var assets: [PreviewCardsSamplePlan.Asset] = []
-    assets.reserveCapacity(imageCount + videoCount)
-    while assets.count < imageCount + videoCount {
-      let wantsVideo = assets.count.isMultiple(of: targetVideoStride)
-      if wantsVideo, videoIndex < videoCount {
-        assets.append(
-          PreviewCardsSamplePlan.Asset(
-            identifier: videoIdentifiers[videoIndex],
-            mediaType: .video
-          )
-        )
-        videoIndex += 1
-      } else if imageIndex < imageCount {
-        assets.append(
-          PreviewCardsSamplePlan.Asset(
-            identifier: imageIdentifiers[imageIndex],
-            mediaType: .image
-          )
-        )
-        imageIndex += 1
-      } else if videoIndex < videoCount {
-        assets.append(
-          PreviewCardsSamplePlan.Asset(
-            identifier: videoIdentifiers[videoIndex],
-            mediaType: .video
-          )
-        )
-        videoIndex += 1
-      }
-    }
-    return assets
-  }
-
-  private static func recentIdentifiers(
-    mediaType: PHAssetMediaType,
-    limit: Int
-  ) -> (identifiers: [String], availableCount: Int) {
-    let options = PHFetchOptions()
-    options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-    options.includeAssetSourceTypes = .typeUserLibrary
-    options.includeAllBurstAssets = false
-    options.includeHiddenAssets = false
-    let result = PHAsset.fetchAssets(with: mediaType, options: options)
-    var identifiers: [String] = []
-    identifiers.reserveCapacity(min(limit, result.count))
-    result.enumerateObjects { asset, index, stop in
-      guard index < limit else {
-        stop.pointee = true
-        return
-      }
-      identifiers.append(asset.localIdentifier)
-    }
-    return (identifiers, result.count)
   }
 }

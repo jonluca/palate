@@ -11,6 +11,9 @@ final class InMemoryCalendarEventKitMutationProfilerStore:
   var corruptReadback = false
   var leaveFirstEventAfterDelete = false
   var rewriteReadbackIdentifiers = false
+  var swapReadbackEvents = false
+  var rewriteDeletedIdentifiers = false
+  private(set) var strategyOrder: [CalendarEventKitMutationProfilerStrategy] = []
 
   private var eventsByIdentifier: [String: CalendarEventKitMutationProfilerSemanticEvent] = [:]
   private var generation = 0
@@ -20,6 +23,7 @@ final class InMemoryCalendarEventKitMutationProfilerStore:
     strategy: CalendarEventKitMutationProfilerStrategy
   ) throws -> CalendarEventKitMutationProfilerMutationExecution {
     generation += 1
+    strategyOrder.append(strategy)
     let identifiers = events.indices.map { "event-\(generation)-\($0)" }
     for (identifier, event) in zip(identifiers, events) {
       eventsByIdentifier[identifier] = event
@@ -36,7 +40,8 @@ final class InMemoryCalendarEventKitMutationProfilerStore:
   func fetchEvents(
     in range: DateInterval
   ) throws -> [CalendarEventKitMutationProfilerEventSnapshot] {
-    eventsByIdentifier.sorted { $0.key < $1.key }.enumerated().map { index, entry in
+    let entries = eventsByIdentifier.sorted { $0.key < $1.key }
+    return entries.enumerated().map { index, entry in
       let semanticEvent: CalendarEventKitMutationProfilerSemanticEvent
       if corruptReadback, index == 0 {
         semanticEvent = CalendarEventKitMutationProfilerSemanticEvent(
@@ -47,6 +52,8 @@ final class InMemoryCalendarEventKitMutationProfilerStore:
           notes: entry.value.notes,
           isAllDay: entry.value.isAllDay
         )
+      } else if swapReadbackEvents, index < 2, entries.count >= 2 {
+        semanticEvent = entries[1 - index].value
       } else {
         semanticEvent = entry.value
       }
@@ -70,7 +77,8 @@ final class InMemoryCalendarEventKitMutationProfilerStore:
     return CalendarEventKitMutationProfilerMutationExecution(
       elapsedMilliseconds: Double(eventIdentifiers.count) / 2,
       commitCount: strategy == .legacy ? eventIdentifiers.count : 1,
-      eventIdentifiers: eventIdentifiers,
+      eventIdentifiers: rewriteDeletedIdentifiers
+        ? eventIdentifiers.map { "unrelated-\($0)" } : eventIdentifiers,
       identifiersObservedBeforeFinalCommit: false
     )
   }

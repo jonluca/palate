@@ -12,15 +12,20 @@ extension JournalWrite {
   static func changePhotos(_ db: SQLiteConnection, visit: String, ids: [String], add: Bool) throws
     -> PhotoChange
   {
-    let data = SQLValue.text(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
+    let data = try SQLValue.json(ids)
     let selection = "id IN (SELECT value FROM json_each(?2))"
     let args: [SQLValue] = [.text(visit), data]
-    let matches = try db.rows(
-      "SELECT visitId, visitId IS ?1 linked FROM photos WHERE \(selection)", args)
-    let changed = matches.filter { ($0.int("linked") == 1) != add }
-    guard !changed.isEmpty else {
-      return add && !matches.isEmpty && matches.count == Set(ids).count
-        ? .alreadyLinked : .unavailable
+    var affected: Set<String> = [visit]
+    var matched = 0
+    var changed = 0
+    try db.forEach("SELECT visitId,visitId IS ?1 linked FROM photos WHERE \(selection)", args) { row in
+      matched += 1
+      guard (row.int("linked") == 1) != add else { return }
+      changed += 1
+      if let owner = row.string("visitId") { affected.insert(owner) }
+    }
+    guard changed > 0 else {
+      return add && matched > 0 && matched == Set(ids).count ? .alreadyLinked : .unavailable
     }
 
     if add {
@@ -36,8 +41,6 @@ extension JournalWrite {
         """, args)
       try db.execute("UPDATE photos SET visitId=NULL WHERE visitId=?1 AND \(selection)", args)
     }
-    var affected = Set(changed.compactMap { $0.string("visitId") })
-    affected.insert(visit)
     for id in affected {
       try db.execute(
         """
@@ -48,6 +51,6 @@ extension JournalWrite {
               FROM photos WHERE visitId=?2) p WHERE id=?2
         """, [.text(visit), .text(id)])
     }
-    return .changed(count: changed.count, sourceCount: affected.count - 1)
+    return .changed(count: changed, sourceCount: affected.count - 1)
   }
 }

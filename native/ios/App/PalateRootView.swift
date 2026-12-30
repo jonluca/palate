@@ -40,10 +40,7 @@ struct PalateRootView: View {
         if !onboarded {
           OnboardingView { onboarded = true }
         } else {
-          PhotoScanView(initial: true) {
-            navigation.tab = .review
-            scanned = true
-          }
+          PhotoScanView { scanned = true }
         }
       } else {
         TabView(selection: $selection.tab) {
@@ -92,10 +89,9 @@ struct PalateRootView: View {
                 .environment(\.symbolVariants, .none)
             }
           }.tag(PalateNavigation.Tab.settings)
-        }.tint(PalateStyle.blue).onChange(
-          of: navigation.tab
-        ) { _, selected in PalateReporting.screen(selected.rawValue) }
-        .onAppear { PalateReporting.screen(navigation.tab.rawValue) }
+        }.tint(PalateStyle.blue).onChange(of: navigation.tab, initial: true) { _, selected in
+          PalateReporting.screen(selected.rawValue)
+        }
 
       }
     }
@@ -140,11 +136,12 @@ struct PalateRootView: View {
   }
 
   private func open(_ url: URL) {
-    guard let scheme = url.scheme,
+    guard let scheme = url.scheme?.lowercased(),
       ["palate", "com.jonluca.photo-restaurant-matcher"].contains(scheme)
     else { return }
-    let route = ([url.host].compactMap { $0 } + url.pathComponents.filter { $0 != "/" }).joined(
-      separator: "/")
+    let parts = [url.host].compactMap { $0 }.filter { !$0.isEmpty }
+      + url.pathComponents.filter { $0 != "/" }
+    let route = parts.joined(separator: "/")
     if let target = PalateNavigation.Tab(rawValue: route) {
       navigation.tab = target
       return
@@ -158,7 +155,7 @@ struct PalateRootView: View {
       "visits", "restaurants-map", "calendar-import", "rescan", "scan", "settings-imports",
       "settings-advanced", "quick-actions", "resy-import", "tock-import", "opentable-import",
     ]
-    guard known.contains(route) || route.hasPrefix("visit/") || route.hasPrefix("restaurant/")
+    guard known.contains(route) || (parts.count >= 2 && ["visit", "restaurant"].contains(parts[0]))
     else { return }
     let photo = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first {
       $0.name == "photo"

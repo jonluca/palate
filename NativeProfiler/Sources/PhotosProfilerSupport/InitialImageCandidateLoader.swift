@@ -1,7 +1,7 @@
 import BatchAssetInfoCore
 import Foundation
 
-final class InitialImageCandidateLoader: @unchecked Sendable {
+final class InitialImageCandidateLoader: ImageBenchmarkLoader {
   private let store: PhotoAssetThumbnailStore
   private let preheatOwnerID = UUID()
   private let preheatScopeID = "real-photos-benchmark"
@@ -54,13 +54,20 @@ final class InitialImageCandidateLoader: @unchecked Sendable {
     }
   }
 
-  func endPreheatAndReadMetrics() async -> PhotoAssetThumbnailStoreMetrics {
+  func endPreheat() {
     store.endPreheat(ownerID: preheatOwnerID, scopeID: preheatScopeID)
-    return await readMetrics()
+  }
+
+  func idleMetrics(timeoutMilliseconds: Int, onTimeout: @autoclosure () -> any Error) async throws
+    -> PhotoAssetThumbnailStoreMetrics
+  {
+    let metrics = await store.metricsWhenFetchesFinish(timeoutMilliseconds: timeoutMilliseconds)
+    try Task.checkCancellation()
+    guard let metrics else { throw onTimeout() }
+    return metrics
   }
 
   func clear() async {
-    store.endPreheat(ownerID: preheatOwnerID, scopeID: preheatScopeID)
     await withCheckedContinuation { continuation in
       store.clearCaches {
         continuation.resume()

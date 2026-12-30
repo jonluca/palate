@@ -14,8 +14,6 @@ struct PhotoAssetIncrementalScanPlan: Equatable, Sendable {
       excludedMetrics: () -> PhotoAssetScanStoredMetrics
     )
   ) {
-    precondition(assetCount >= 0, "Photo asset count cannot be negative")
-
     let existingIdentifiers = Set(existingAssetIdentifiers)
     self.init(
       assetCount: assetCount,
@@ -35,8 +33,6 @@ struct PhotoAssetIncrementalScanPlan: Equatable, Sendable {
     storedMetricsByIdentifier: [String: PhotoAssetScanStoredMetrics],
     identifierAt: (Int) -> String
   ) {
-    precondition(assetCount >= 0, "Photo asset count cannot be negative")
-
     self.init(
       assetCount: assetCount,
       estimatedExistingCount: storedMetricsByIdentifier.count,
@@ -51,9 +47,9 @@ struct PhotoAssetIncrementalScanPlan: Equatable, Sendable {
     estimatedExistingCount: Int,
     existingMetricsAt: (Int) -> PhotoAssetScanStoredMetrics?
   ) {
+    precondition(assetCount >= 0, "Photo asset count cannot be negative")
     var unknownIndexes: [Int] = []
     unknownIndexes.reserveCapacity(max(0, assetCount - estimatedExistingCount))
-    var visibleCount = 0
     var photosWithLocation = 0
     var skippedAssets = 0
 
@@ -63,7 +59,6 @@ struct PhotoAssetIncrementalScanPlan: Equatable, Sendable {
         continue
       }
 
-      visibleCount += 1
       if !metrics.hasUsableCreationTime {
         skippedAssets += 1
       } else if metrics.hasValidLocation {
@@ -72,7 +67,7 @@ struct PhotoAssetIncrementalScanPlan: Equatable, Sendable {
     }
 
     unknownAssetIndexes = unknownIndexes
-    excludedVisibleCount = visibleCount
+    excludedVisibleCount = assetCount - unknownIndexes.count
     excludedPhotosWithLocation = photosWithLocation
     excludedSkippedAssets = skippedAssets
   }

@@ -24,8 +24,7 @@ struct PhotoDeepScanView: View {
             SettingsUI.Action(title: "Deep Scan All Photos", symbol: "eye.fill", color: .pink) {
               confirm = true
             }
-            .disabled(scan.isWorking || (scan.pendingCount ?? 0) == 0)
-
+            .disabled(scan.isWorking)
           }
         }
       }

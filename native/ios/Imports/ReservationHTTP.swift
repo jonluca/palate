@@ -15,10 +15,10 @@ final class ReservationHTTP: NSObject, URLSessionTaskDelegate, Sendable {
     configuration.urlCredentialStorage = nil
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
     configuration.timeoutIntervalForRequest = 25
+    let host = provider.account.host ?? ""
     for cookie in cookies {
       let domain = cookie.domain.lowercased().trimmingCharacters(
         in: CharacterSet(charactersIn: "."))
-      let host = provider.account.host ?? ""
       guard host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain)) else {
         continue
       }
@@ -30,14 +30,13 @@ final class ReservationHTTP: NSObject, URLSessionTaskDelegate, Sendable {
   deinit { session.invalidateAndCancel() }
 
   func data(_ request: URLRequest) async throws -> (Data, Int) {
-    guard let url = request.url, provider.accepts(url), url.user == nil, url.password == nil else {
+    guard provider.accepts(request.url) else {
       throw StorageError("Return to your \(provider.rawValue) account.")
     }
     try Task.checkCancellation()
     do {
       let (data, response) = try await session.data(for: request, delegate: self)
-      guard let http = response as? HTTPURLResponse, let final = http.url, provider.accepts(final)
-      else {
+      guard let http = response as? HTTPURLResponse, provider.accepts(http.url) else {
         throw StorageError("Return to your \(provider.rawValue) account.")
       }
       if [401, 403, 429].contains(http.statusCode) || (300..<400).contains(http.statusCode) {
@@ -62,8 +61,6 @@ final class ReservationHTTP: NSObject, URLSessionTaskDelegate, Sendable {
     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
-    let allowed =
-      request.url.map { provider.accepts($0) && $0.user == nil && $0.password == nil } ?? false
-    completionHandler(allowed ? request : nil)
+    completionHandler(provider.accepts(request.url) ? request : nil)
   }
 }

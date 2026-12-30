@@ -12,14 +12,11 @@ struct JournalReviewManifest: Sendable {
     let startMilliseconds: Double
     var time: Date { Date(timeIntervalSince1970: startMilliseconds / 1000) }
     let food: Bool
-    let primary: Bool
     let photoCount: Int
-    let calendar: Bool
-    let suggestionCount: Int
-    let fuzzy: Bool
+    let matched: Bool
     let matchedRestaurant: MatchedRestaurant?
     var exact: JournalPlace? { matchedRestaurant?.place }
-    var priority: Int { (suggestionCount > 0 || primary ? 0 : 2) + (food ? 0 : 1) }
+    var priority: Int { (matched ? 0 : 2) + (food ? 0 : 1) }
   }
   let entries: [Entry]
   var exact: [Entry] { entries.filter { $0.matchedRestaurant != nil } }
@@ -27,7 +24,7 @@ struct JournalReviewManifest: Sendable {
   func matching(food: Bool, restaurant: Bool) -> [Entry] {
     guard food || restaurant else { return entries }
     return entries.filter {
-      $0.matchedRestaurant != nil || ((!food || $0.food) && (!restaurant || $0.suggestionCount > 0))
+      $0.matchedRestaurant != nil || ((!food || $0.food) && (!restaurant || $0.matched))
     }
   }
 
@@ -35,15 +32,11 @@ struct JournalReviewManifest: Sendable {
     Self(entries: entries.filter { !ids.contains($0.id) })
   }
 
-  static func load(_ db: SQLiteConnection) throws -> Self {
-    try load(db, quickOrder: false)
-  }
-
-  private static func load(_ db: SQLiteConnection, quickOrder: Bool) throws -> Self {
+  static func load(_ db: SQLiteConnection, quickOrder: Bool = false) throws -> Self {
     let sql = """
-      SELECT v.id,v.startTime,v.photoCount,v.foodProbable,v.suggestedRestaurantId IS NOT NULL hasPrimary,
+      SELECT v.id,v.startTime,v.photoCount,v.foodProbable,
            coalesce(v.calendarEventTitle,'')<>'' hasCalendar,
-           EXISTS(SELECT 1 FROM visit_suggested_restaurants s JOIN michelin_restaurants m
+           v.suggestedRestaurantId IS NOT NULL OR EXISTS(SELECT 1 FROM visit_suggested_restaurants s JOIN michelin_restaurants m
                     ON m.id=s.restaurantId WHERE s.visitId=v.id) hasSuggestions FROM visits v
       WHERE status='pending' ORDER BY v.startTime DESC,v.id
       """
@@ -77,15 +70,9 @@ struct JournalReviewManifest: Sendable {
       if let cached = matchesForPair[key] {
         flags = cached
       } else {
-        let event = PreparedReviewName.event(title)
-        let restaurant = PreparedReviewName.restaurant(name)
-        flags = (
-          CalendarRestaurantNameMatcher.isExactMatch(
-            normalizedCalendar: event.exact, cleanedRestaurant: restaurant.stripped,
-            normalizedRestaurant: restaurant.exact),
-          CalendarRestaurantNameMatcher.isFuzzyMatch(
-            normalizedFirst: event.fuzzy, normalizedSecond: restaurant.fuzzy)
-        )
+        let event = CalendarMatchName.event(title)
+        let restaurant = CalendarMatchName.restaurant(name)
+        flags = (event.matchesExactly(restaurant), event.matchesFuzzily(restaurant))
         if matchesForPair.count < 4096 { matchesForPair[key] = flags }
       }
       if flags.exact, match.exact == nil, let placeID = row.string("id") {
@@ -99,7 +86,6 @@ struct JournalReviewManifest: Sendable {
     // SQLite streams visits newest first. Retain that order in each review-priority group.
     // Time and binary ID order already come from SQLite. Within each category
     // fuzzy matches precede the other entries, followed by the four review priorities.
-    let prioritiesPerCategory = 8
     var groups = Array(repeating: [Entry](), count: quickOrder ? 8 : 24)
     var total = 0
     try db.forEach(sql) { row in
@@ -110,13 +96,11 @@ struct JournalReviewManifest: Sendable {
       let entry = Entry(
         id: id, startMilliseconds: row.double("startTime") ?? 0,
         food: row.int("foodProbable") == 1,
-        primary: row.int("hasPrimary") == 1,
         photoCount: row.int("photoCount") ?? 0,
-        calendar: row.int("hasCalendar") == 1,
-        suggestionCount: row.int("hasSuggestions") ?? 0, fuzzy: match?.fuzzy ?? false,
+        matched: row.int("hasSuggestions") == 1,
         matchedRestaurant: match?.exact)
-      let category = quickOrder || entry.matchedRestaurant != nil ? 0 : entry.calendar ? 1 : 2
-      let rank = category * prioritiesPerCategory + (entry.fuzzy ? 0 : 4) + entry.priority
+      let category = quickOrder || entry.matchedRestaurant != nil ? 0 : row.int("hasCalendar") == 1 ? 1 : 2
+      let rank = category * 8 + (match?.fuzzy == true ? 0 : 4) + entry.priority
       groups[rank].append(entry)
     }
     var entries = [Entry]()
@@ -196,23 +180,20 @@ struct JournalReviewManifest: Sendable {
 
   static func hydrate(_ db: SQLiteConnection, ids: [String]) throws -> [JournalVisit] {
     guard !ids.isEmpty else { return [] }
-    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
     return try db.rows(
       "\(JournalRead.visitSelect) FROM json_each(?) page CROSS JOIN visits v ON v.id=page.value \(JournalRead.visitJoins) WHERE v.status='pending' ORDER BY CAST(page.key AS INTEGER)",
-      [.text(json)]
-    ).map(JournalVisit.init)
+      [.json(ids)], map: JournalVisit.init)
   }
 
   static func suggestions(_ db: SQLiteConnection, ids: [String]) throws -> [String: [JournalPlace]]
   {
     guard !ids.isEmpty else { return [:] }
-    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
     var result = [String: [JournalPlace]]()
     try db.forEach(
       """
-      SELECT s.visitId,json_extract(json_array(s.distance),'$[0]') suggestedDistance,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
+      SELECT s.visitId,s.distance suggestedDistance,m.* FROM json_each(?) page CROSS JOIN visit_suggested_restaurants s ON s.visitId=page.value
       JOIN michelin_restaurants m ON m.id=s.restaurantId ORDER BY page.key,s.distance,m.id
-      """, [.text(json)]
+      """, [.json(ids)]
     ) { row in
       if let id = row.string("visitId") { result[id, default: []].append(JournalPlace(row)) }
     }
@@ -224,11 +205,10 @@ struct JournalReviewManifest: Sendable {
   {
     let ids = visits.flatMap(\.preview)
     guard !ids.isEmpty else { return [:] }
-    let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
     var videos = [String: Double]()
     try db.forEach(
       "SELECT p.id,p.duration FROM json_each(?) page CROSS JOIN photos p ON p.id=page.value WHERE p.mediaType='video'",
-      [.text(json)]
+      [.json(ids)]
     ) { row in
       if let id = row.string("id") { videos[id] = row.double("duration") ?? -1 }
     }
@@ -238,8 +218,7 @@ struct JournalReviewManifest: Sendable {
   static func approve(_ db: SQLiteConnection, records: [Entry]) throws {
     // The confirmation dialog may outlive a calendar edit or a second review.
     // Recheck its matches in the same write transaction as the confirmations.
-    let current = try load(db).exact
-    let matches = Dictionary(uniqueKeysWithValues: current.map { (Data($0.id.utf8), $0) })
+    let matches = Dictionary(uniqueKeysWithValues: try load(db).exact.lazy.map { (Data($0.id.utf8), $0) })
     for record in records {
       guard let match = matches[Data(record.id.utf8)], let place = match.exact,
         place.id == record.exact?.id, match.startMilliseconds == record.startMilliseconds

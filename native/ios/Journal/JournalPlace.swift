@@ -16,7 +16,7 @@ struct JournalPlace: Identifiable, Sendable {
   let award: String
   let visitedAwardBadge: String?
   let visitCount: Int
-  var suggestedDistance: Double? = nil
+  var suggestedDistance: Double?
   var matchCount = 0
   let lastVisit: Date?
   let preview: [String]
@@ -49,7 +49,7 @@ struct JournalPlace: Identifiable, Sendable {
   }
 
   init(mapItem: MKMapItem) {
-    let coordinate = mapItem.placemark.coordinate
+    let (coordinate, street, city) = mapItem.journalLocation
     name = mapItem.name ?? "Restaurant"
     latitude = coordinate.latitude
     longitude = coordinate.longitude
@@ -57,18 +57,24 @@ struct JournalPlace: Identifiable, Sendable {
       format: "%.6f-%.6f", locale: Locale(identifier: "en_US_POSIX"), coordinate.latitude,
       coordinate.longitude)
     id = "mapkit-\(position)-\(name.lowercased().trimmingCharacters(in:.whitespacesAndNewlines))"
-    address = mapItem.placemark.title ?? ""
+    address = street ?? ""
     cuisine = ""
     phone = mapItem.phoneNumber ?? ""
     website = mapItem.url?.absoluteString ?? ""
     notes = ""
     price = nil
-    location = mapItem.placemark.locality ?? ""
+    location = city ?? ""
     award = ""
     visitedAwardBadge = nil
     visitCount = 0
     lastVisit = nil
     preview = []
+  }
+
+  var lastVisitLabel: String? {
+    guard let lastVisit else { return nil }
+    let zone = JournalTimeZone.find(latitude: latitude, longitude: longitude) ?? .current
+    return lastVisit.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: zone))
   }
 
   var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
@@ -84,7 +90,14 @@ struct JournalPlace: Identifiable, Sendable {
   }
 
   static func stars(_ value: String) -> Int {
-    for n in [3, 2, 1] where value.localizedCaseInsensitiveContains("\(n) Star") { return n }
-    return 0
+    switch value {
+    case "", "Selected", "Selected Restaurants", "Bib Gourmand", "Green Star": return 0
+    case "1 Star": return 1
+    case "2 Stars": return 2
+    case "3 Stars": return 3
+    default:
+      for n in [3, 2, 1] where value.localizedCaseInsensitiveContains("\(n) Star") { return n }
+      return 0
+    }
   }
 }

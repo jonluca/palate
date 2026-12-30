@@ -1,15 +1,12 @@
 import AppKit
 import CalendarEventKitMutationProfilerSupport
 import Foundation
+import ProfilerCore
 
 @main
 struct PalateCalendarEventKitMutationProfilerMain {
+  @MainActor
   static func main() async {
-    await MainActor.run {
-      _ = NSApplication.shared
-      NSApp.setActivationPolicy(.accessory)
-    }
-
     do {
       let arguments = try CalendarEventKitMutationProfilerArguments(
         commandLineArguments: Array(CommandLine.arguments.dropFirst())
@@ -19,32 +16,17 @@ struct PalateCalendarEventKitMutationProfilerMain {
         return
       }
 
+      NSApplication.shared.setActivationPolicy(.accessory)
       let report = try await CalendarEventKitMutationProfilerRunner().run(
         arguments: arguments
       )
       print(try CalendarEventKitMutationProfilerJSONEncoder.string(for: report))
     } catch {
-      let authorizationStatus: String?
-      if case CalendarEventKitMutationProfilerError.calendarAccessUnavailable(let status, _) =
-        error
-      {
+      var authorizationStatus: String?
+      if case CalendarEventKitMutationProfilerError.calendarAccessUnavailable(let status, _) = error {
         authorizationStatus = status
-      } else {
-        authorizationStatus = nil
       }
-      let failure = CalendarEventKitMutationProfilerFailureReport(
-        errorType: String(reflecting: type(of: error)),
-        message: error.localizedDescription,
-        authorizationStatus: authorizationStatus
-      )
-      if let json = try? CalendarEventKitMutationProfilerJSONEncoder.string(for: failure) {
-        print(json)
-      } else {
-        print(
-          "{\"schemaVersion\":1,\"status\":\"error\",\"message\":\"Failed to encode profiler error\"}"
-        )
-      }
-      Foundation.exit(EXIT_FAILURE)
+      ReportJSON.fail(ProfilerFailure(error, authorizationStatus: authorizationStatus), pretty: true)
     }
   }
 }

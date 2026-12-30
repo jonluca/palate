@@ -3,13 +3,12 @@ import SwiftUI
 struct OnboardingCalendars: View {
   let active: Bool
   @State private var choices = [PalateCalendar.Choice]()
-  @State private var selection = UserDefaults.standard.stringArray(forKey: "selectedCalendarIds")
-    .map(Set.init)
+  @State private var selection = PalateCalendar.selectedIDs
   @State private var authorized = false
   @State private var loaded = false
-  private var ids: Set<String> { selection ?? Set(choices.map(\.id)) }
-  private var selectedCount: Int { choices.filter { ids.contains($0.id) }.count }
   var body: some View {
+    let ids = selection ?? Set(choices.map(\.id))
+    let selectedCount = choices.count { ids.contains($0.id) }
     VStack(spacing: 12) {
       if !authorized || !loaded || choices.isEmpty {
         VStack(spacing: 8) {
@@ -72,19 +71,16 @@ struct OnboardingCalendars: View {
           let text = (item.title + " " + item.source).lowercased()
           return text.contains("holiday") || text.contains("flight")
         }
-        choices = available.filter { !normallyExcluded($0) } + available.filter(normallyExcluded)
-        if selection == nil && !available.isEmpty {
-          save(
-            Set(
-              available.filter { !normallyExcluded($0) }.map(\.id)))
-        }
+        let groups = Dictionary(grouping: available, by: normallyExcluded)
+        let suggested = groups[false] ?? []
+        choices = suggested + (groups[true] ?? [])
+        if selection == nil && !available.isEmpty { save(Set(suggested.map(\.id))) }
       }
       loaded = true
     }
   }
   private func save(_ value: Set<String>?) {
     selection = value
-    UserDefaults.standard.set(value.map { $0.sorted() }, forKey: "selectedCalendarIds")
-    Task { await PalateCalendar.shared.invalidate() }
+    PalateCalendar.selectedIDs = value
   }
 }

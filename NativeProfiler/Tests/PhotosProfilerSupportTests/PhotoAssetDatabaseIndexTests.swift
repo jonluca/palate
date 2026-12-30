@@ -182,12 +182,13 @@ struct PhotoAssetDatabaseIndexTests {
     #expect(databasePlan == identifierPlan)
   }
 
-  @Test("Read-only loading leaves the source bytes and directory unchanged")
-  func sourceIsImmutable() throws {
+  @Test("Read-only loading leaves the source bytes and directory unchanged", arguments: [false, true])
+  func sourceIsImmutable(wal: Bool) throws {
     let database = try TemporaryDatabase(rows: [
       Row(id: "one", creationTime: 1, latitude: 0, longitude: 0)
     ])
     defer { database.remove() }
+    if wal { try database.execute("PRAGMA journal_mode=WAL") }
     let beforeData = try Data(contentsOf: database.fileURL)
     let beforeFiles = try FileManager.default.contentsOfDirectory(
       atPath: database.directoryURL.path)
@@ -227,6 +228,17 @@ struct PhotoAssetDatabaseIndexTests {
     #expect(index.metricsByIdentifier["unknown"] == nil)
     #expect(index.metricsByIdentifier["quoted-'食'-🍜"]?.hasValidLocation == false)
     #expect(try Data(contentsOf: database.fileURL) == beforeData)
+  }
+
+  @Test("Delta lookups keep embedded NULs distinct from shorter IDs")
+  func embeddedNullInIdentifier() throws {
+    let database = try TemporaryDatabase()
+    defer { database.remove() }
+    try database.execute("""
+      INSERT INTO photos (id, creationTime) VALUES ('a',1),('a'||char(0)||'b',2)
+      """)
+    let index = try PhotoAssetDatabaseIndex(databasePath: database.fileURL.path, identifiers: ["a\0b"])
+    #expect(Array(index.metricsByIdentifier.keys) == ["a\0b"])
   }
 
   @Test("No changed identifiers bypasses SQLite entirely")

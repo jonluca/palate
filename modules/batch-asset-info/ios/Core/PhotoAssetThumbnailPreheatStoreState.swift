@@ -11,7 +11,6 @@ public struct PhotoAssetThumbnailPreheatStoreState<
     pendingKeys.map(\.assetIdentifier)
   }
 
-  private var planner: PhotoAssetThumbnailPreheatPlanner
   private var nextLeaseSequence: UInt64 = 0
   private var pendingAssetIdentifierSet: Set<String> = []
   private var activeBindingsByKey:
@@ -19,7 +18,6 @@ public struct PhotoAssetThumbnailPreheatStoreState<
 
   public init(cacheGeneration: UInt64 = 0) {
     self.cacheGeneration = cacheGeneration
-    planner = PhotoAssetThumbnailPreheatPlanner(generation: cacheGeneration)
   }
 
   /// Replaces the one active lease. A fresh sequence makes callbacks and `endLease` calls from
@@ -31,7 +29,6 @@ public struct PhotoAssetThumbnailPreheatStoreState<
     budget: PhotoAssetThumbnailPreheatBudget,
     availableAssetsByIdentifier: [String: Asset] = [:]
   ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    let stoppedBindings = removeAllState()
     nextLeaseSequence &+= 1
     activeLease = PhotoAssetThumbnailPreheatLease(
       ownerID: ownerID,
@@ -39,22 +36,9 @@ public struct PhotoAssetThumbnailPreheatStoreState<
       sequence: nextLeaseSequence
     )
 
-    var reusableAssets = availableAssetsByIdentifier
-    for binding in stoppedBindings where reusableAssets[binding.key.assetIdentifier] == nil {
-      reusableAssets[binding.key.assetIdentifier] = binding.asset
-    }
-    let applied = apply(
-      candidates: candidates,
-      budget: budget,
-      availableAssetsByIdentifier: reusableAssets
-    )
-
-    return makeChange(
-      accepted: true,
-      stoppedBindings: stoppedBindings,
-      startedBindings: applied.startedBindings,
-      identifiersToFetch: applied.identifiersToFetch
-    )
+    return apply(
+      candidates: candidates, budget: budget,
+      availableAssetsByIdentifier: availableAssetsByIdentifier, replacingLease: true)
   }
 
   /// Updates only the matching active lease. Stale lease tokens cannot replace current state.
@@ -68,17 +52,9 @@ public struct PhotoAssetThumbnailPreheatStoreState<
       return makeChange(accepted: false)
     }
 
-    let applied = apply(
-      candidates: candidates,
-      budget: budget,
-      availableAssetsByIdentifier: availableAssetsByIdentifier
-    )
-    return makeChange(
-      accepted: true,
-      stoppedBindings: applied.stoppedBindings,
-      startedBindings: applied.startedBindings,
-      identifiersToFetch: applied.identifiersToFetch
-    )
+    return apply(
+      candidates: candidates, budget: budget,
+      availableAssetsByIdentifier: availableAssetsByIdentifier, replacingLease: false)
   }
 
   /// Ends only the matching active lease. An end arriving after replacement is a no-op.
@@ -89,9 +65,7 @@ public struct PhotoAssetThumbnailPreheatStoreState<
       return makeChange(accepted: false)
     }
 
-    let stoppedBindings = removeAllState()
-    activeLease = nil
-    return makeChange(accepted: true, stoppedBindings: stoppedBindings)
+    return clear()
   }
 
   /// Resolves one completed asset fetch. Results are accepted only for the exact generation and
@@ -106,148 +80,92 @@ public struct PhotoAssetThumbnailPreheatStoreState<
       return makeChange(accepted: false)
     }
 
-    let resolvedIdentifiers = Self.orderedUniqueIdentifiers(identifiers)
-    let resolvedIdentifierSet = Set(resolvedIdentifiers)
-    let pendingAtResolution = pendingAssetIdentifierSet
-    pendingAssetIdentifierSet.subtract(resolvedIdentifierSet)
-
-    var startedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>] = []
-    startedBindings.reserveCapacity(resolvedIdentifiers.count)
-    for key in desiredKeys {
-      let identifier = key.assetIdentifier
-      guard resolvedIdentifierSet.contains(identifier), pendingAtResolution.contains(identifier),
-        activeBindingsByKey[key] == nil, let asset = assetsByIdentifier[identifier]
-      else {
-        continue
-      }
-
+    let resolved = pendingAssetIdentifierSet.intersection(identifiers)
+    guard !resolved.isEmpty else { return makeChange(accepted: true) }
+    pendingAssetIdentifierSet.subtract(resolved)
+    var operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = []
+    for key in pendingKeys where resolved.contains(key.assetIdentifier) {
+      guard let asset = assetsByIdentifier[key.assetIdentifier] else { continue }
       let binding = PhotoAssetThumbnailPreheatAssetBinding(key: key, asset: asset)
       activeBindingsByKey[key] = binding
-      startedBindings.append(binding)
+      operations.append(.start(binding))
     }
-    rebuildTrackedKeys()
-
-    return makeChange(accepted: true, startedBindings: startedBindings)
+    pendingKeys.removeAll { resolved.contains($0.assetIdentifier) }
+    activeKeys = desiredKeys.filter { activeBindingsByKey[$0] != nil }
+    return makeChange(accepted: true, operations: operations)
   }
 
   /// Clears lease state without changing the cache generation. The next lease still receives a
   /// new sequence, so callbacks from the cleared lease cannot attach to it.
   public mutating func clear() -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    let stoppedBindings = removeAllState()
+    let stops = activeKeys.compactMap { key in
+      activeBindingsByKey[key].map(PhotoAssetThumbnailPreheatStoreOperation.stop)
+    }
     activeLease = nil
-    return makeChange(accepted: true, stoppedBindings: stoppedBindings)
+    desiredKeys = []
+    pendingKeys = []
+    activeKeys = []
+    pendingAssetIdentifierSet = []
+    activeBindingsByKey = [:]
+    return makeChange(accepted: true, operations: stops)
   }
 
-  /// Clears lease state and advances the cache generation, invalidating all in-flight fetches.
+  /// Invalidate both the current lease and any fetches started before this generation.
   public mutating func invalidateCache()
     -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset>
   {
-    let stoppedBindings = removeAllState()
-    activeLease = nil
     cacheGeneration &+= 1
-    planner = PhotoAssetThumbnailPreheatPlanner(generation: cacheGeneration)
-    return makeChange(accepted: true, stoppedBindings: stoppedBindings)
+    return clear()
   }
 
   private mutating func apply(
     candidates: [PhotoAssetThumbnailRequestKey],
     budget: PhotoAssetThumbnailPreheatBudget,
-    availableAssetsByIdentifier: [String: Asset]
-  ) -> (
-    stoppedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>],
-    startedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>],
-    identifiersToFetch: [String]
-  ) {
-    let normalizedCandidates = Self.normalizedCandidates(candidates)
-    let delta = planner.transition(
-      to: normalizedCandidates,
-      budget: budget,
-      generation: cacheGeneration
-    )
-    let nextDesiredKeys = delta.activeKeys
-    let nextDesiredKeySet = Set(nextDesiredKeys)
-    let nextDesiredIdentifierSet = Set(nextDesiredKeys.map(\.assetIdentifier))
-
-    var reusableAssets = availableAssetsByIdentifier
-    var stoppedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>] = []
-    for key in activeKeys where !nextDesiredKeySet.contains(key) {
-      guard let binding = activeBindingsByKey.removeValue(forKey: key) else {
-        continue
-      }
-      stoppedBindings.append(binding)
-      if reusableAssets[key.assetIdentifier] == nil {
-        reusableAssets[key.assetIdentifier] = binding.asset
-      }
+    availableAssetsByIdentifier: [String: Asset],
+    replacingLease: Bool
+  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
+    // The first rendering requested for each asset wins, before applying the budget.
+    var seen = Set<String>(minimumCapacity: candidates.count)
+    let selection = PhotoAssetThumbnailPreheatPlanner.boundedSelection(
+      candidates.filter { seen.insert($0.assetIdentifier).inserted }, budget: budget)
+    desiredKeys = selection.keys
+    var operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = []
+    var reusable = availableAssetsByIdentifier
+    for key in activeKeys where replacingLease || !selection.membership.contains(key) {
+      guard let binding = activeBindingsByKey.removeValue(forKey: key) else { continue }
+      operations.append(.stop(binding))
+      if reusable[key.assetIdentifier] == nil { reusable[key.assetIdentifier] = binding.asset }
     }
 
-    desiredKeys = nextDesiredKeys
-    pendingAssetIdentifierSet.formIntersection(nextDesiredIdentifierSet)
-
-    var startedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>] = []
-    var identifiersToFetch: [String] = []
-    for key in desiredKeys where activeBindingsByKey[key] == nil {
-      let identifier = key.assetIdentifier
-      if let asset = reusableAssets[identifier] {
+    let previouslyPending = replacingLease ? [] : pendingAssetIdentifierSet
+    activeKeys.removeAll(keepingCapacity: true)
+    pendingKeys.removeAll(keepingCapacity: true)
+    pendingAssetIdentifierSet.removeAll(keepingCapacity: true)
+    var fetch: [String] = []
+    for key in desiredKeys {
+      let id = key.assetIdentifier
+      if activeBindingsByKey[key] == nil {
+        guard let asset = reusable[id] else {
+          pendingKeys.append(key)
+          pendingAssetIdentifierSet.insert(id)
+          if !previouslyPending.contains(id) { fetch.append(id) }
+          continue
+        }
         let binding = PhotoAssetThumbnailPreheatAssetBinding(key: key, asset: asset)
         activeBindingsByKey[key] = binding
-        pendingAssetIdentifierSet.remove(identifier)
-        startedBindings.append(binding)
-      } else if pendingAssetIdentifierSet.insert(identifier).inserted {
-        identifiersToFetch.append(identifier)
+        operations.append(.start(binding))
       }
+      activeKeys.append(key)
     }
-    rebuildTrackedKeys()
-
-    return (stoppedBindings, startedBindings, identifiersToFetch)
-  }
-
-  private mutating func removeAllState() -> [PhotoAssetThumbnailPreheatAssetBinding<Asset>] {
-    let stoppedBindings = activeKeys.compactMap { activeBindingsByKey[$0] }
-    desiredKeys.removeAll(keepingCapacity: false)
-    pendingKeys.removeAll(keepingCapacity: false)
-    activeKeys.removeAll(keepingCapacity: false)
-    pendingAssetIdentifierSet.removeAll(keepingCapacity: false)
-    activeBindingsByKey.removeAll(keepingCapacity: false)
-    planner = PhotoAssetThumbnailPreheatPlanner(generation: cacheGeneration)
-    return stoppedBindings
-  }
-
-  private mutating func rebuildTrackedKeys() {
-    pendingKeys = desiredKeys.filter {
-      pendingAssetIdentifierSet.contains($0.assetIdentifier)
-    }
-    activeKeys = desiredKeys.filter { activeBindingsByKey[$0] != nil }
+    return makeChange(accepted: true, operations: operations, identifiersToFetch: fetch)
   }
 
   private func makeChange(
     accepted: Bool,
-    stoppedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>] = [],
-    startedBindings: [PhotoAssetThumbnailPreheatAssetBinding<Asset>] = [],
+    operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = [],
     identifiersToFetch: [String] = []
   ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    let operations =
-      stoppedBindings.map(PhotoAssetThumbnailPreheatStoreOperation.stop)
-      + startedBindings.map(PhotoAssetThumbnailPreheatStoreOperation.start)
-    return PhotoAssetThumbnailPreheatStoreChange(
-      accepted: accepted,
-      cacheGeneration: cacheGeneration,
-      activeLease: activeLease,
-      operations: operations,
-      identifiersToFetch: identifiersToFetch
-    )
-  }
-
-  private static func normalizedCandidates(
-    _ candidates: [PhotoAssetThumbnailRequestKey]
-  ) -> [PhotoAssetThumbnailRequestKey] {
-    var seenAssetIdentifiers: Set<String> = []
-    return candidates.filter {
-      seenAssetIdentifiers.insert($0.assetIdentifier).inserted
-    }
-  }
-
-  private static func orderedUniqueIdentifiers(_ identifiers: [String]) -> [String] {
-    var seen: Set<String> = []
-    return identifiers.filter { seen.insert($0).inserted }
+    .init(accepted: accepted, cacheGeneration: cacheGeneration, activeLease: activeLease,
+      operations: operations, identifiersToFetch: identifiersToFetch)
   }
 }

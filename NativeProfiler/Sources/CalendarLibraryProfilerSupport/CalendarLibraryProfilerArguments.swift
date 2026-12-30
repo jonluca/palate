@@ -1,4 +1,4 @@
-import Foundation
+import ProfilerCore
 
 public struct CalendarLibraryProfilerArguments: Equatable, Sendable {
   public static let defaultPastDays = 4 * 365
@@ -28,60 +28,42 @@ public struct CalendarLibraryProfilerArguments: Equatable, Sendable {
     requestAccess: Bool = false,
     showHelp: Bool = false
   ) throws {
+    typealias ArgumentError = CalendarLibraryProfilerArgumentsError
     guard pastDays >= 0 else {
-      throw CalendarLibraryProfilerArgumentsError.negativeValue(option: "--past-days")
+      throw ArgumentError.negativeValue(option: "--past-days")
     }
     guard futureDays >= 0 else {
-      throw CalendarLibraryProfilerArgumentsError.negativeValue(option: "--future-days")
+      throw ArgumentError.negativeValue(option: "--future-days")
     }
     guard pastDays <= Self.maximumRangeDays else {
-      throw CalendarLibraryProfilerArgumentsError.optionAboveMaximum(
-        option: "--past-days",
-        maximum: Self.maximumRangeDays
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--past-days", maximum: Self.maximumRangeDays)
     }
     guard futureDays <= Self.maximumRangeDays else {
-      throw CalendarLibraryProfilerArgumentsError.optionAboveMaximum(
-        option: "--future-days",
-        maximum: Self.maximumRangeDays
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--future-days", maximum: Self.maximumRangeDays)
     }
     guard pastDays > 0 || futureDays > 0 else {
-      throw CalendarLibraryProfilerArgumentsError.zeroLengthRange
+      throw ArgumentError.zeroLengthRange
     }
     guard pastDays + futureDays <= Self.maximumRangeDays else {
-      throw CalendarLibraryProfilerArgumentsError.rangeAboveMaximum(
-        maximumDays: Self.maximumRangeDays
-      )
+      throw ArgumentError.rangeAboveMaximum(maximumDays: Self.maximumRangeDays)
     }
     guard referenceWindowDays > 0 else {
-      throw CalendarLibraryProfilerArgumentsError.nonPositiveValue(
-        option: "--reference-window-days"
-      )
+      throw ArgumentError.nonPositiveValue(option: "--reference-window-days")
     }
     guard referenceWindowDays <= Self.maximumReferenceWindowDays else {
-      throw CalendarLibraryProfilerArgumentsError.optionAboveMaximum(
-        option: "--reference-window-days",
-        maximum: Self.maximumReferenceWindowDays
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--reference-window-days", maximum: Self.maximumReferenceWindowDays)
     }
     guard iterations > 0 else {
-      throw CalendarLibraryProfilerArgumentsError.nonPositiveValue(option: "--iterations")
+      throw ArgumentError.nonPositiveValue(option: "--iterations")
     }
     guard iterations <= Self.maximumIterations else {
-      throw CalendarLibraryProfilerArgumentsError.optionAboveMaximum(
-        option: "--iterations",
-        maximum: Self.maximumIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--iterations", maximum: Self.maximumIterations)
     }
     guard warmupIterations >= 0 else {
-      throw CalendarLibraryProfilerArgumentsError.negativeValue(option: "--warmup")
+      throw ArgumentError.negativeValue(option: "--warmup")
     }
     guard warmupIterations <= Self.maximumWarmupIterations else {
-      throw CalendarLibraryProfilerArgumentsError.optionAboveMaximum(
-        option: "--warmup",
-        maximum: Self.maximumWarmupIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--warmup", maximum: Self.maximumWarmupIterations)
     }
 
     self.pastDays = pastDays
@@ -94,60 +76,17 @@ public struct CalendarLibraryProfilerArguments: Equatable, Sendable {
   }
 
   public init(commandLineArguments: [String]) throws {
-    var pastDays = Self.defaultPastDays
-    var futureDays = Self.defaultFutureDays
-    var referenceWindowDays = Self.defaultReferenceWindowDays
-    var iterations = Self.defaultIterations
-    var warmupIterations = Self.defaultWarmupIterations
-    var requestAccess = false
-    var showHelp = false
-    var seenOptions = Set<String>()
-
-    var index = 0
-    while index < commandLineArguments.count {
-      let option = commandLineArguments[index]
-      guard seenOptions.insert(option).inserted else {
-        throw CalendarLibraryProfilerArgumentsError.duplicateOption(option)
-      }
-
-      switch option {
-      case "--past-days":
-        pastDays = try Self.integerValue(after: option, at: &index, in: commandLineArguments)
-      case "--future-days":
-        futureDays = try Self.integerValue(after: option, at: &index, in: commandLineArguments)
-      case "--reference-window-days":
-        referenceWindowDays = try Self.integerValue(
-          after: option,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--iterations":
-        iterations = try Self.integerValue(after: option, at: &index, in: commandLineArguments)
-      case "--warmup":
-        warmupIterations = try Self.integerValue(
-          after: option,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--request-access":
-        requestAccess = true
-      case "--help", "-h":
-        showHelp = true
-      default:
-        throw CalendarLibraryProfilerArgumentsError.unknownOption(option)
-      }
-      index += 1
-    }
-
+    let options = try ProfilerOptions<CalendarLibraryProfilerArgumentsError>(
+      commandLineArguments, integers: ["--past-days", "--future-days", "--reference-window-days", "--iterations", "--warmup"],
+      flags: ["--request-access"], duplicate: CalendarLibraryProfilerArgumentsError.duplicateOption)
     try self.init(
-      pastDays: pastDays,
-      futureDays: futureDays,
-      referenceWindowDays: referenceWindowDays,
-      iterations: iterations,
-      warmupIterations: warmupIterations,
-      requestAccess: requestAccess,
-      showHelp: showHelp
-    )
+      pastDays: options.integers["--past-days"] ?? Self.defaultPastDays,
+      futureDays: options.integers["--future-days"] ?? Self.defaultFutureDays,
+      referenceWindowDays: options.integers["--reference-window-days"] ?? Self.defaultReferenceWindowDays,
+      iterations: options.integers["--iterations"] ?? Self.defaultIterations,
+      warmupIterations: options.integers["--warmup"] ?? Self.defaultWarmupIterations,
+      requestAccess: options.flags.contains("--request-access"),
+      showHelp: options.showHelp)
   }
 
   public static let usage = """
@@ -164,21 +103,4 @@ public struct CalendarLibraryProfilerArguments: Equatable, Sendable {
     The date range is capped at \(maximumRangeDays) total days. By default the profiler only
     checks current Calendar authorization and never displays a permission prompt.
     """
-
-  private static func integerValue(
-    after option: String,
-    at index: inout Int,
-    in arguments: [String]
-  ) throws -> Int {
-    let valueIndex = index + 1
-    guard valueIndex < arguments.count, !arguments[valueIndex].hasPrefix("--") else {
-      throw CalendarLibraryProfilerArgumentsError.missingValue(option: option)
-    }
-    let value = arguments[valueIndex]
-    guard let result = Int(value) else {
-      throw CalendarLibraryProfilerArgumentsError.invalidInteger(option: option, value: value)
-    }
-    index = valueIndex
-    return result
-  }
 }

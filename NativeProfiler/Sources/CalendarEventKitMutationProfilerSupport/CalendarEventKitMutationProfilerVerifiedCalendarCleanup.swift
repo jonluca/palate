@@ -1,5 +1,3 @@
-import Foundation
-
 public enum CalendarEventKitMutationProfilerVerifiedCalendarCleanup {
   public enum InitialPresenceRequirement: Equatable, Sendable {
     case bestEffort
@@ -16,23 +14,18 @@ public enum CalendarEventKitMutationProfilerVerifiedCalendarCleanup {
     reset()
     guard persistedCalendarIsPresent() else {
       if initialPresenceRequirement == .required {
-        throw
-          CalendarEventKitMutationProfilerError
-          .temporaryCalendarCleanupLookupFailed(identifier: identifier)
+        throw CalendarEventKitMutationProfilerError.temporaryCalendarCleanupLookupFailed(
+          identifier: identifier)
       }
       return
     }
     do {
+      defer { reset() }
       try removePersistedCalendarIfPresent()
-    } catch {
-      reset()
-      throw error
     }
-    reset()
     guard !persistedCalendarIsPresent() else {
-      throw
-        CalendarEventKitMutationProfilerError
-        .temporaryCalendarCleanupVerificationFailed(identifier: identifier)
+      throw CalendarEventKitMutationProfilerError.temporaryCalendarCleanupVerificationFailed(
+        identifier: identifier)
     }
   }
 }

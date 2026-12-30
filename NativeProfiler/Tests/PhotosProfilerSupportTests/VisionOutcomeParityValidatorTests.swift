@@ -31,6 +31,15 @@ struct VisionOutcomeParityValidatorTests {
     #expect(validation.comparisonRuns == 1)
   }
 
+  @Test("Exact parity distinguishes canonically equivalent asset IDs")
+  func unicodeIDs() {
+    let validation = VisionOutcomeParityValidator.validate(
+      baseline: [.failure(assetId: "caf\u{e9}", message: "missing")],
+      pipeline: [.failure(assetId: "cafe\u{301}", message: "missing")])
+    #expect(!validation.exactOutcomeParity)
+    #expect(validation.mismatchCount == 1)
+  }
+
   @Test("Order, outcome kind, labels, and confidence bits are all significant")
   func mismatches() {
     let baseline: [PhotoAssetClassificationOutcome] = [

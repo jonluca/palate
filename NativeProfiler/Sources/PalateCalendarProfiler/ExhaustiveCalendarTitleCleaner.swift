@@ -48,41 +48,41 @@ enum ExhaustiveCalendarTitleCleaner {
     #"^(pranzo|almuerzo|déjeuner|mittagessen|almoço)\s+(at|@|a|à|en|bei|em)?\s*"#,
     #"^(cena|comida|dîner|abendessen|jantar)\s+(at|@|a|à|en|bei|em)?\s*"#,
     #"^(colazione|desayuno|petit\s*déjeuner|frühstück|café\s*da\s*manhã)\s+(at|@|a|à|en|bei|em)?\s*"#,
-    #"^[🍴🍕🍔🍣🍜🥘🍝🍲🥗🍛🍱🥡🍷🍺🍸🥂🍾☕🍵🍽]\s*"#,
+    #"^[🍴🍕🍔🍣🍜🥘🍝🍲🥗🍛🍱🥡🍷🍺🍸🥂🍾☕🍵🍽][\uFE0E\uFE0F]?\s*"#,
   ])
 
   private static let titleSuffixes = expressions([
-    #"\s*[-–—]\s*[0-9]+\s*(people|guests|pax|persons?)$"#,
-    #"\s*[-–—]\s*table\s+for\s+[0-9]+$"#,
-    #"\s*[-–—]\s*party\s+of\s+[0-9]+$"#,
+    #"\s*[–—−‐‑‒―-]\s*[0-9]+\s*(people|guests|pax|persons?)$"#,
+    #"\s*[–—−‐‑‒―-]\s*table\s+for\s+[0-9]+$"#,
+    #"\s*[–—−‐‑‒―-]\s*party\s+of\s+[0-9]+$"#,
     #"\s*\([0-9]+\s*(people|guests|pax|persons?)\)$"#,
     #"\s*\(party\s+of\s+[0-9]+\)$"#,
     #"\s*\(table\s+for\s+[0-9]+\)$"#,
     #"\s*\(for\s+[0-9]+\)$"#,
     #"\s*for\s+[0-9]+$"#,
     #"\s*(dinner|lunch|brunch|cena|breakfast|supper)\s*$"#,
-    #"\s*[-–—]\s*(confirmed|pending|waitlist|wait\s*list)$"#,
+    #"\s*[–—−‐‑‒―-]\s*(confirmed|pending|waitlist|wait\s*list)$"#,
     #"\s*\((confirmed|pending|waitlist|wait\s*list)\)$"#,
-    #"\s*[-–—]\s*[0-9]{1,2}:[0-9]{2}\s*(am|pm)?$"#,
+    #"\s*[–—−‐‑‒―-]\s*[0-9]{1,2}:[0-9]{2}\s*(am|pm)?$"#,
     #"\s*@\s*[0-9]{1,2}:[0-9]{2}\s*(am|pm)?$"#,
     #"\s*on\s+[A-Za-z0-9_]+\s*,\s*[A-Za-z0-9_]+\s+[0-9]{1,2}(st|nd|rd|th)?\s*,\s*[0-9]{4}\s*,?\s*[0-9]{1,2}:[0-9]{2}\s*(AM|PM)?$"#,
-    #"\s*[-–—]\s*[0-9]{1,2}/[0-9]{1,2}(/[0-9]{2,4})?$"#,
-    #"\s*[-–—]\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[A-Za-z0-9_]*\s+[0-9]{1,2}(st|nd|rd|th)?$"#,
+    #"\s*[–—−‐‑‒―-]\s*[0-9]{1,2}/[0-9]{1,2}(/[0-9]{2,4})?$"#,
+    #"\s*[–—−‐‑‒―-]\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[A-Za-z0-9_]*\s+[0-9]{1,2}(st|nd|rd|th)?$"#,
     #"\s*\((jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[A-Za-z0-9_]*\s+[0-9]{1,2}(st|nd|rd|th)?\)$"#,
-    #"\s*[-–—]\s*(conf|confirmation)\s*#?\s*[A-Za-z0-9_]+$"#,
+    #"\s*[–—−‐‑‒―-]\s*(conf|confirmation)\s*#?\s*[A-Za-z0-9_]+$"#,
     #"\s*\(confirmation\s*:?\s*[A-Za-z0-9_]+\)$"#,
     #"\s*\(reservation\s*:?\s*[A-Za-z0-9_]+\)$"#,
     #"\s*\(booking\s*:?\s*[A-Za-z0-9_]+\)$"#,
     #"\s*#\s*[A-Za-z0-9_]{4,}$"#,
-    #"\s*[-–—]\s*w/?\s+[A-Za-z0-9_]+.*$"#,
-    #"\s*[-–—]\s*with\s+[A-Za-z0-9_]+.*$"#,
+    #"\s*[–—−‐‑‒―-]\s*w/?\s+[A-Za-z0-9_]+.*$"#,
+    #"\s*[–—−‐‑‒―-]\s*with\s+[A-Za-z0-9_]+.*$"#,
     #"\s*\(w/?\s+[A-Za-z0-9_]+.*\)$"#,
     #"\s*\(with\s+[A-Za-z0-9_]+.*\)$"#,
-    #"\s*[-–—]\s*via\s+(resy|opentable|tock|yelp|thefork)$"#,
+    #"\s*[–—−‐‑‒―-]\s*via\s+(resy|opentable|tock|yelp|thefork)$"#,
     #"\s*\(via\s+(resy|opentable|tock|yelp|thefork)\)$"#,
     #"\s*\((resy|opentable|tock|yelp|thefork)\)$"#,
-    #"\s*[-–—]\s*(downtown|midtown|uptown|westside|eastside)$"#,
-    #"\s*[-–—]\s*(main|flagship|original)\s*(location|branch)?$"#,
+    #"\s*[–—−‐‑‒―-]\s*(downtown|midtown|uptown|westside|eastside)$"#,
+    #"\s*[–—−‐‑‒―-]\s*(main|flagship|original)\s*(location|branch)?$"#,
     #"\s+reservation$"#,
     #"\s+booking$"#,
   ])
@@ -148,7 +148,16 @@ enum ExhaustiveCalendarTitleCleaner {
     guard !title.isEmpty else {
       return ""
     }
-    var result = normalizeSpacing(title)
+    // A delimiter can be part of a suffix, as in "Lilia - 4 people".
+    let spaced = whitespacePattern.replacingMatches(
+      in: ExhaustiveCalendarJavaScriptWhitespace.trim(title), with: " ")
+    let cleaned = removeTitleAffixes(spaced)
+    let normalized = normalizeSpacing(cleaned)
+    return normalized == cleaned ? cleaned : removeTitleAffixes(normalized)
+  }
+
+  private static func removeTitleAffixes(_ value: String) -> String {
+    var result = value
     var previous: String
     repeat {
       previous = result

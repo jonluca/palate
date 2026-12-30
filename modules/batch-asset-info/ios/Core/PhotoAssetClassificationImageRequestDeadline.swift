@@ -4,7 +4,6 @@ import Foundation
 final class PhotoAssetClassificationImageRequestDeadline: @unchecked Sendable {
   static let timeout: DispatchTimeInterval = .seconds(30)
 
-  private var isPending = true
   private var workItem: DispatchWorkItem?
   private let onTimeout: () -> Void
 
@@ -28,11 +27,8 @@ final class PhotoAssetClassificationImageRequestDeadline: @unchecked Sendable {
   }
 
   /// A degraded preview is not a completed high-quality image request.
-  func receive(_ result: PhotoAssetClassificationImageResult) -> Bool {
-    guard !result.isDegraded || result.isCancelled || result.errorDescription != nil else {
-      return false
-    }
-    return finish()
+  func receive(_ result: PhotoAssetImageResult) -> Bool {
+    result.isTerminal && finish()
   }
 
   func cancel() {
@@ -40,12 +36,9 @@ final class PhotoAssetClassificationImageRequestDeadline: @unchecked Sendable {
   }
 
   private func finish() -> Bool {
-    guard isPending else {
-      return false
-    }
-    isPending = false
-    workItem?.cancel()
-    workItem = nil
+    guard let workItem else { return false }
+    workItem.cancel()
+    self.workItem = nil
     return true
   }
 }

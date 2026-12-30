@@ -3,5 +3,5 @@ public struct PhotoAssetScanPage: Sendable {
   public let offset: Int
   public let nextOffset: Int?
   public let totalCount: Int
-  public let hasNextPage: Bool
+  public var hasNextPage: Bool { nextOffset != nil }
 }

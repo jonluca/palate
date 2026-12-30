@@ -13,6 +13,7 @@ import SwiftUI
   @ObservationIgnored private(set) var initialPage: [JournalPlace]?
   private(set) var error: String?
   private(set) var ready = false
+  @ObservationIgnored private var preparing = false
 
   init(url: URL?) {
     if let url { receive(url) }
@@ -21,6 +22,9 @@ import SwiftUI
   func receive(_ url: URL) { request = OpenRequest(url: url) }
 
   func prepare() async {
+    guard !ready, !preparing else { return }
+    preparing = true
+    defer { preparing = false }
     do {
       try await store.prepare()
       if UserDefaults.standard.bool(forKey: "hasCompletedInitialScan") {

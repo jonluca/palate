@@ -8,8 +8,8 @@ struct PhotoScanView: View {
   @Environment(PalateNavigation.self) private var navigation
   @Environment(\.openURL) private var openURL
   @Environment(\.scenePhase) private var scenePhase
-  var initial = false
-  var onContinue: (() -> Void)? = nil
+  var onContinue: (() -> Void)?
+  private var initial: Bool { onContinue != nil }
   @State private var requesting = false
 
   var body: some View {
@@ -50,19 +50,20 @@ struct PhotoScanView: View {
             }
           } else if !initial || !scan.finishedScan {
             SettingsUI.Card {
+              let progress = progressTitle
               if let count = scan.libraryCount {
                 SettingsUI.Row(
-                  title: "\(count.formatted()) Photos", detail: scanStatus, symbol: "photo.stack",
+                  title: "\(count.formatted()) Photos", detail: progress ?? (scan.finishedScan ? "Scan complete" : "Ready to scan"),
+                  symbol: "photo.stack",
                   color: .green)
               }
-              if scan.activity == .manual || scan.activity == .vision || scan.activity == .automatic
-              {
+              if progress != nil {
                 ProgressView(value: scan.fraction).accessibilityLabel(scan.detail)
                 Text(scan.detail).font(.subheadline)
                 if let pace = scan.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
                 Button("Pause", action: scan.cancel)
               } else {
-                if let message = scan.message, scan.activity != .automatic {
+                if let message = scan.message {
                   Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
                 if !scan.finishedScan {
@@ -82,13 +83,9 @@ struct PhotoScanView: View {
             }
           }
           if scan.finishedScan {
-            SettingsUI.Action(title: "Continue to Restaurants", prominent: true) {
-              if let onContinue {
-                onContinue()
-              } else {
-                dismiss()
-                navigation.tab = .review
-              }
+            SettingsUI.Action(title: "Continue to Review", prominent: true) {
+              if let onContinue { onContinue() } else { dismiss() }
+              navigation.tab = .review
             }
           } else if !initial && scan.activity != .manual && scan.activity != .vision {
             Button("Go Back") { dismiss() }.padding(8)
@@ -98,15 +95,18 @@ struct PhotoScanView: View {
           .frame(minHeight: bounds.size.height, alignment: initial ? .top : .center)
       }.background(SettingsUI.background)
     }.toolbar(.hidden, for: .navigationBar, .tabBar)
-      .task { await scan.prepareScreen(store: store) }
-      .onChange(of: scenePhase) { _, phase in
-        if phase == .active { Task { await scan.updateCounts(store: store) } }
+      .onAppear { scan.prepareScreen() }
+      .task(id: scenePhase) {
+        if scenePhase == .active { await scan.updateCounts(store: store) }
       }
   }
-  private var scanStatus: String {
-    if scan.activity == .automatic { return "Updating photos…" }
-    if scan.activity == .vision { return "Deep scanning…" }
-    if scan.activity == .manual { return "Scanning…" }
-    return scan.finishedScan ? "Scan complete" : "Ready to scan"
+
+  private var progressTitle: String? {
+    switch scan.activity {
+    case .automatic: "Updating photos…"
+    case .vision: "Deep scanning…"
+    case .manual: "Scanning…"
+    case .idle, .resetting, .keywords: nil
+    }
   }
 }

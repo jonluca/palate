@@ -26,13 +26,11 @@ public enum CalendarEventKitMutationProfilerDataset {
   public static func queryRange(
     for events: [CalendarEventKitMutationProfilerSemanticEvent]
   ) -> DateInterval {
-    precondition(!events.isEmpty)
-    let paddingMilliseconds: Int64 = 86_400_000
-    let start = events.map(\.startMilliseconds).min()! - paddingMilliseconds
-    let end = events.map(\.endMilliseconds).max()! + paddingMilliseconds
+    let first = events.lazy.map(\.startMilliseconds).min() ?? anchorMilliseconds
+    let last = events.lazy.map(\.endMilliseconds).max() ?? first
     return DateInterval(
-      start: Date(timeIntervalSince1970: Double(start) / 1_000),
-      end: Date(timeIntervalSince1970: Double(end) / 1_000)
+      start: Date(timeIntervalSince1970: Double(first) / 1_000 - 86_400),
+      end: Date(timeIntervalSince1970: Double(max(first, last)) / 1_000 + 86_400)
     )
   }
 }

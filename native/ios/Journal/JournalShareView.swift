@@ -1,9 +1,9 @@
 import SwiftUI
 
-struct JournalShareView: UIViewControllerRepresentable {
-  let image: UIImage
+struct JournalShareView<Item>: UIViewControllerRepresentable {
+  let item: Item
   func makeUIViewController(context: Context) -> UIActivityViewController {
-    UIActivityViewController(activityItems: [image], applicationActivities: nil)
+    UIActivityViewController(activityItems: [item], applicationActivities: nil)
   }
   func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

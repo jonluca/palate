@@ -4,14 +4,14 @@ import Testing
 
 @Suite("Photo asset Vision visit-food validation mode")
 struct PhotoAssetVisionVisitFoodValidationModeTests {
+  typealias Attestation = PhotoAssetVisionResultTransportRuntimeAttestation
+
   @Test("Both validator environment values enable the isolated entry point")
   func enabled() {
     #expect(
-      PhotoAssetVisionVisitFoodValidationMode.isEnabled(environment: [
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationRunIDEnvironmentKey: "vision-run",
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json",
+      Attestation.isEnabled(environment: [
+        Attestation.validationRunIDEnvironmentKey: "vision-run",
+        Attestation.validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json",
       ])
     )
   }
@@ -21,28 +21,22 @@ struct PhotoAssetVisionVisitFoodValidationModeTests {
     arguments: [
       [:],
       [
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationRunIDEnvironmentKey: "vision-run"
+        Attestation.validationRunIDEnvironmentKey: "vision-run"
       ],
       [
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json"
+        Attestation.validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json"
       ],
       [
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationRunIDEnvironmentKey: "",
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json",
+        Attestation.validationRunIDEnvironmentKey: "",
+        Attestation.validationAttestationPathEnvironmentKey: "/private/tmp/vision-attestation.json",
       ],
       [
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationRunIDEnvironmentKey: "vision-run",
-        PhotoAssetVisionResultTransportRuntimeAttestation
-          .validationAttestationPathEnvironmentKey: "relative-attestation.json",
+        Attestation.validationRunIDEnvironmentKey: "vision-run",
+        Attestation.validationAttestationPathEnvironmentKey: "relative-attestation.json",
       ],
     ]
   )
   func disabled(environment: [String: String]) {
-    #expect(!PhotoAssetVisionVisitFoodValidationMode.isEnabled(environment: environment))
+    #expect(!Attestation.isEnabled(environment: environment))
   }
 }

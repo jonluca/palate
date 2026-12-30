@@ -1,4 +1,4 @@
-import Foundation
+import ProfilerCore
 
 public struct CalendarEventKitMutationProfilerArguments: Equatable, Sendable {
   public static let defaultMaximumEventCount = 100
@@ -26,40 +26,24 @@ public struct CalendarEventKitMutationProfilerArguments: Equatable, Sendable {
     requestAccess: Bool = false,
     showHelp: Bool = false
   ) throws {
+    typealias ArgumentError = CalendarEventKitMutationProfilerArgumentsError
     guard maximumEventCount >= Self.minimumMaximumEventCount else {
-      throw CalendarEventKitMutationProfilerArgumentsError.optionBelowMinimum(
-        option: "--items",
-        minimum: Self.minimumMaximumEventCount
-      )
+      throw ArgumentError.optionBelowMinimum(option: "--items", minimum: Self.minimumMaximumEventCount)
     }
     guard maximumEventCount <= Self.maximumEventCountLimit else {
-      throw CalendarEventKitMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--items",
-        maximum: Self.maximumEventCountLimit
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--items", maximum: Self.maximumEventCountLimit)
     }
     guard iterations > 0 else {
-      throw CalendarEventKitMutationProfilerArgumentsError.nonPositiveValue(
-        option: "--iterations"
-      )
+      throw ArgumentError.nonPositiveValue(option: "--iterations")
     }
     guard iterations <= Self.maximumIterations else {
-      throw CalendarEventKitMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--iterations",
-        maximum: Self.maximumIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--iterations", maximum: Self.maximumIterations)
     }
     guard warmupIterations >= 0 else {
-      throw CalendarEventKitMutationProfilerArgumentsError.optionBelowMinimum(
-        option: "--warmup",
-        minimum: 0
-      )
+      throw ArgumentError.optionBelowMinimum(option: "--warmup", minimum: 0)
     }
     guard warmupIterations <= Self.maximumWarmupIterations else {
-      throw CalendarEventKitMutationProfilerArgumentsError.optionAboveMaximum(
-        option: "--warmup",
-        maximum: Self.maximumWarmupIterations
-      )
+      throw ArgumentError.optionAboveMaximum(option: "--warmup", maximum: Self.maximumWarmupIterations)
     }
 
     self.maximumEventCount = maximumEventCount
@@ -70,52 +54,15 @@ public struct CalendarEventKitMutationProfilerArguments: Equatable, Sendable {
   }
 
   public init(commandLineArguments: [String]) throws {
-    var maximumEventCount = Self.defaultMaximumEventCount
-    var iterations = Self.defaultIterations
-    var warmupIterations = Self.defaultWarmupIterations
-    var requestAccess = false
-    var showHelp = false
-    var seenOptions = Set<String>()
-
-    var index = 0
-    while index < commandLineArguments.count {
-      let option = commandLineArguments[index]
-      guard seenOptions.insert(option).inserted else {
-        throw CalendarEventKitMutationProfilerArgumentsError.duplicateOption(option)
-      }
-
-      switch option {
-      case "--items":
-        maximumEventCount = try Self.integerValue(
-          after: option,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--iterations":
-        iterations = try Self.integerValue(after: option, at: &index, in: commandLineArguments)
-      case "--warmup":
-        warmupIterations = try Self.integerValue(
-          after: option,
-          at: &index,
-          in: commandLineArguments
-        )
-      case "--request-access":
-        requestAccess = true
-      case "--help", "-h":
-        showHelp = true
-      default:
-        throw CalendarEventKitMutationProfilerArgumentsError.unknownOption(option)
-      }
-      index += 1
-    }
-
+    let options = try ProfilerOptions<CalendarEventKitMutationProfilerArgumentsError>(
+      commandLineArguments, integers: ["--items", "--iterations", "--warmup"],
+      flags: ["--request-access"], duplicate: CalendarEventKitMutationProfilerArgumentsError.duplicateOption)
     try self.init(
-      maximumEventCount: maximumEventCount,
-      iterations: iterations,
-      warmupIterations: warmupIterations,
-      requestAccess: requestAccess,
-      showHelp: showHelp
-    )
+      maximumEventCount: options.integers["--items"] ?? Self.defaultMaximumEventCount,
+      iterations: options.integers["--iterations"] ?? Self.defaultIterations,
+      warmupIterations: options.integers["--warmup"] ?? Self.defaultWarmupIterations,
+      requestAccess: options.flags.contains("--request-access"),
+      showHelp: options.showHelp)
   }
 
   public static let usage = """
@@ -131,24 +78,4 @@ public struct CalendarEventKitMutationProfilerArguments: Equatable, Sendable {
     temporary calendar. By default the profiler only checks Calendar authorization and never
     displays a permission prompt.
     """
-
-  private static func integerValue(
-    after option: String,
-    at index: inout Int,
-    in arguments: [String]
-  ) throws -> Int {
-    let valueIndex = index + 1
-    guard valueIndex < arguments.count, !arguments[valueIndex].hasPrefix("--") else {
-      throw CalendarEventKitMutationProfilerArgumentsError.missingValue(option: option)
-    }
-    let value = arguments[valueIndex]
-    guard let result = Int(value) else {
-      throw CalendarEventKitMutationProfilerArgumentsError.invalidInteger(
-        option: option,
-        value: value
-      )
-    }
-    index = valueIndex
-    return result
-  }
 }

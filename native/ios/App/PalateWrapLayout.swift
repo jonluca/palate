@@ -1,11 +1,21 @@
 import SwiftUI
 
-/// Lays out date choices and facility tags in reading order at the available width.
+/// Wrap tags in reading order. Measure and place with the same line breaks.
 struct PalateWrapLayout: Layout {
   var spacing: CGFloat = 8
+  var fillWidth = true
 
-  private func arrange(_ subviews: Subviews, width: CGFloat) -> ([CGPoint], CGSize) {
-    var positions: [CGPoint] = []
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    arrange(subviews, width: proposal.width ?? .infinity)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    _ = arrange(subviews, width: bounds.width, origin: bounds.origin)
+  }
+
+  private func arrange(_ subviews: Subviews, width: CGFloat, origin: CGPoint? = nil) -> CGSize {
     var x: CGFloat = 0
     var y: CGFloat = 0
     var rowHeight: CGFloat = 0
@@ -17,25 +27,13 @@ struct PalateWrapLayout: Layout {
         y += rowHeight + spacing
         rowHeight = 0
       }
-      positions.append(CGPoint(x: x, y: y))
+      if let origin {
+        item.place(at: CGPoint(x: origin.x + x, y: origin.y + y), anchor: .topLeading, proposal: .unspecified)
+      }
       used = max(used, x + size.width)
       x += size.width + spacing
       rowHeight = max(rowHeight, size.height)
     }
-    return (positions, CGSize(width: used, height: y + rowHeight))
-  }
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let size = arrange(subviews, width: proposal.width ?? .infinity).1
-    return CGSize(width: proposal.width ?? size.width, height: size.height)
-  }
-  func placeSubviews(
-    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-  ) {
-    for (item, point) in zip(subviews, arrange(subviews, width: bounds.width).0) {
-      item.place(
-        at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), anchor: .topLeading,
-        proposal: .unspecified)
-    }
+    return CGSize(width: fillWidth && width.isFinite ? width : used, height: y + rowHeight)
   }
 }

@@ -1,6 +1,8 @@
 import Foundation
 
 public enum CalendarLibraryProfilerError: Error, Equatable, LocalizedError, Sendable {
+  case invalidRange
+  case invalidEvent
   case calendarAccessUnavailable(status: String, requestAttempted: Bool)
   case eventSetChanged(
     strategy: String,
@@ -18,6 +20,10 @@ public enum CalendarLibraryProfilerError: Error, Equatable, LocalizedError, Send
 
   public var errorDescription: String? {
     switch self {
+    case .invalidRange:
+      return "The requested dates are outside the supported calendar range."
+    case .invalidEvent:
+      return "An EventKit result has a missing identifier or invalid dates."
     case .calendarAccessUnavailable(let status, let requestAttempted):
       let requestDescription =
         requestAttempted

@@ -6,30 +6,6 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
   private struct Measurement: Sendable {
     let outcomes: [PhotoAssetClassificationOutcome]
     let elapsedMilliseconds: Double
-
-    var outcomeSummary: OutcomeSummary {
-      let failureCount = outcomes.reduce(into: 0) { count, outcome in
-        if case .failure = outcome {
-          count += 1
-        }
-      }
-      let totalLabelCount = outcomes.reduce(into: 0) { count, outcome in
-        if case .success(let classification) = outcome {
-          count += classification.labels.count
-        }
-      }
-      return OutcomeSummary(
-        processedSampleCount: outcomes.count,
-        failureCount: failureCount,
-        totalLabelCount: totalLabelCount
-      )
-    }
-  }
-
-  private struct OutcomeSummary: Sendable {
-    let processedSampleCount: Int
-    let failureCount: Int
-    let totalLabelCount: Int
   }
 
   private struct StrategyMeasurements {
@@ -39,11 +15,17 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
     private(set) var latestTotalLabelCount = 0
 
     mutating func record(_ measurement: Measurement) {
-      let outcomes = measurement.outcomeSummary
       samplesMilliseconds.append(measurement.elapsedMilliseconds)
-      processedSampleCount = outcomes.processedSampleCount
-      maximumFailureCount = max(maximumFailureCount, outcomes.failureCount)
-      latestTotalLabelCount = outcomes.totalLabelCount
+      processedSampleCount = measurement.outcomes.count
+      latestTotalLabelCount = 0
+      var failures = 0
+      for outcome in measurement.outcomes {
+        switch outcome {
+        case .failure: failures += 1
+        case .success(let result): latestTotalLabelCount += result.labels.count
+        }
+      }
+      maximumFailureCount = max(maximumFailureCount, failures)
     }
 
     func report(assetCount: Int) -> ProfilerReport.Vision.Strategy {
@@ -71,10 +53,8 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
   }
 
   struct AssetWindowPlan: Equatable, Sendable {
-    let requestedAssetsPerComparison: Int
     let assetsPerComparison: Int
     let comparisonCount: Int
-    let availableAssetCount: Int
     let requestedUniqueAssetCount: Int
     let profiledUniqueAssetCount: Int
 
@@ -110,38 +90,30 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
       )
     }
 
+    for (option, value) in [
+      ("--iterations", iterations), ("--vision-concurrency", concurrency),
+      ("--vision-pipeline-depth", pipelineMaximumInFlight),
+    ] where value <= 0 {
+      throw ProfilerArgumentsError.nonPositiveValue(option: option)
+    }
+    guard warmupIterations >= 0 else { throw ProfilerArgumentsError.negativeValue(option: "--warmup") }
+    guard warmupIterations <= Int.max - iterations else {
+      throw ProfilerArgumentsError.valueOutOfRange(option: "--warmup", maximum: Int.max - iterations)
+    }
     let comparisonWindowCount = warmupIterations + iterations
-    let identifierPlan = Self.assetWindowPlan(
+    let requested = Self.assetWindowPlan(
       availableAssetCount: assetIdentifiers.count,
       requestedAssetsPerComparison: sampleCount,
-      comparisonCount: comparisonWindowCount
-    )
-    let candidateIdentifiers = Array(
-      assetIdentifiers.prefix(
-        min(identifierPlan.requestedUniqueAssetCount, assetIdentifiers.count)
-      )
-    )
-    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: candidateIdentifiers, options: nil)
-    var assetsByIdentifier: [String: PHAsset] = [:]
-    assetsByIdentifier.reserveCapacity(fetchResult.count)
-    fetchResult.enumerateObjects { asset, _, _ in
-      assetsByIdentifier[asset.localIdentifier] = asset
-    }
-    let availableAssets = candidateIdentifiers.compactMap { assetsByIdentifier[$0] }
-    let unavailableAssetCount = candidateIdentifiers.count - availableAssets.count
+      comparisonCount: comparisonWindowCount)
+    try Task.checkCancellation()
+    let candidates = assetIdentifiers.prefix(requested.requestedUniqueAssetCount)
+    let availableAssets = Self.refetch(candidates)
+    let unavailableAssetCount = candidates.count - availableAssets.count
     let windowPlan = Self.assetWindowPlan(
       availableAssetCount: availableAssets.count,
       requestedAssetsPerComparison: sampleCount,
       comparisonCount: comparisonWindowCount
     )
-    let profiledAssets = Array(availableAssets.prefix(windowPlan.profiledUniqueAssetCount))
-    let measurementOrder = Self.measurementOrder(
-      iterations: iterations,
-      warmupIterations: warmupIterations,
-      startingWithPipeline: pipelineFirst
-    )
-    let firstMeasuredPipelineFirst = measurementOrder.first == "pipeline-then-baseline"
-
     guard windowPlan.assetsPerComparison > 0 else {
       return ProfilerReport.Vision(
         status: "partial",
@@ -155,8 +127,7 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
         details:
           "The available Photos snapshot is too small to allocate one disjoint asset to each comparison window",
         pipelineMaximumInFlight: pipelineMaximumInFlight,
-        pipelineRanFirst: firstMeasuredPipelineFirst,
-        measurementOrder: measurementOrder,
+        measurementOrder: [],
         availableAssetCount: assetIdentifiers.count,
         requestedUniqueAssetCount: windowPlan.requestedUniqueAssetCount,
         profiledUniqueAssetCount: 0,
@@ -174,47 +145,19 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
     var pipelineMeasurements = StrategyMeasurements()
     var parityAccumulator = VisionOutcomeParityValidator.Accumulator()
 
-    for runIndex in 0..<warmupIterations {
-      let runPipelineFirst = Self.pipelineRunsFirst(
-        at: runIndex,
-        startingWithPipeline: pipelineFirst
-      )
+    for index in 0..<comparisonWindowCount {
+      try Task.checkCancellation()
       let pair = await measurePair(
-        assets: Array(
-          profiledAssets[windowPlan.range(forComparisonAt: runIndex)]
-        ),
+        assets: Array(availableAssets[windowPlan.range(forComparisonAt: index)]),
         options: options,
         concurrency: concurrency,
         maximumInFlight: pipelineMaximumInFlight,
-        pipelineFirst: runPipelineFirst
-      )
-      parityAccumulator.compare(
-        baseline: pair.baseline.outcomes,
-        pipeline: pair.pipeline.outcomes
-      )
-    }
-
-    for runIndex in 0..<iterations {
-      let runPipelineFirst = Self.pipelineRunsFirst(
-        at: warmupIterations + runIndex,
-        startingWithPipeline: pipelineFirst
-      )
-      let comparisonIndex = warmupIterations + runIndex
-      let pair = await measurePair(
-        assets: Array(
-          profiledAssets[windowPlan.range(forComparisonAt: comparisonIndex)]
-        ),
-        options: options,
-        concurrency: concurrency,
-        maximumInFlight: pipelineMaximumInFlight,
-        pipelineFirst: runPipelineFirst
-      )
-      parityAccumulator.compare(
-        baseline: pair.baseline.outcomes,
-        pipeline: pair.pipeline.outcomes
-      )
-      baselineMeasurements.record(pair.baseline)
-      pipelineMeasurements.record(pair.pipeline)
+        pipelineFirst: Self.pipelineRunsFirst(at: index, startingWithPipeline: pipelineFirst))
+      parityAccumulator.compare(baseline: pair.baseline.outcomes, pipeline: pair.pipeline.outcomes)
+      if index >= warmupIterations {
+        baselineMeasurements.record(pair.baseline)
+        pipelineMeasurements.record(pair.pipeline)
+      }
     }
 
     let baselineReport = baselineMeasurements.report(assetCount: windowPlan.assetsPerComparison)
@@ -252,14 +195,24 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
       pipeline: pipelineReport,
       validation: validation,
       pipelineMaximumInFlight: pipelineMaximumInFlight,
-      pipelineRanFirst: firstMeasuredPipelineFirst,
-      measurementOrder: measurementOrder,
+      pipelineRanFirst: Self.pipelineRunsFirst(at: warmupIterations, startingWithPipeline: pipelineFirst),
+      measurementOrder: Self.measurementOrder(
+        iterations: iterations, warmupIterations: warmupIterations, startingWithPipeline: pipelineFirst),
       availableAssetCount: assetIdentifiers.count,
       requestedUniqueAssetCount: windowPlan.requestedUniqueAssetCount,
       profiledUniqueAssetCount: windowPlan.profiledUniqueAssetCount,
       comparisonWindowCount: comparisonWindowCount,
       unavailableAssetCount: unavailableAssetCount
     )
+  }
+
+  private static func refetch(_ identifiers: ArraySlice<String>) -> [PHAsset] {
+    guard !identifiers.isEmpty else { return [] }
+    let result = PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers), options: nil)
+    var byID = [String: PHAsset](minimumCapacity: result.count)
+    result.enumerateObjects { asset, _, _ in byID[asset.localIdentifier] = asset }
+    // Preserve snapshot order and never claim duplicate identifiers as disjoint samples.
+    return identifiers.compactMap { byID.removeValue(forKey: $0) }
   }
 
   static func assetWindowPlan(
@@ -279,10 +232,8 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
       availableAssetCount / comparisonCount
     )
     return AssetWindowPlan(
-      requestedAssetsPerComparison: requestedAssetsPerComparison,
       assetsPerComparison: assetsPerComparison,
       comparisonCount: comparisonCount,
-      availableAssetCount: availableAssetCount,
       requestedUniqueAssetCount: requestedUniqueCount,
       profiledUniqueAssetCount: assetsPerComparison * comparisonCount
     )
@@ -316,33 +267,19 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
     maximumInFlight: Int,
     pipelineFirst: Bool
   ) async -> MeasurementPair {
-    if pipelineFirst {
-      let pipeline = await measurePipeline(
-        assets: assets,
-        options: options,
-        concurrency: concurrency,
-        maximumInFlight: maximumInFlight
-      )
-      let baseline = await measureBaseline(
-        assets: assets,
-        options: options,
-        concurrency: concurrency
-      )
-      return MeasurementPair(baseline: baseline, pipeline: pipeline)
+    func baseline() async -> Measurement {
+      await measureBaseline(assets: assets, options: options, concurrency: concurrency)
     }
-
-    let baseline = await measureBaseline(
-      assets: assets,
-      options: options,
-      concurrency: concurrency
-    )
-    let pipeline = await measurePipeline(
-      assets: assets,
-      options: options,
-      concurrency: concurrency,
-      maximumInFlight: maximumInFlight
-    )
-    return MeasurementPair(baseline: baseline, pipeline: pipeline)
+    func pipeline() async -> Measurement {
+      await measurePipeline(
+        assets: assets, options: options, concurrency: concurrency, maximumInFlight: maximumInFlight)
+    }
+    if pipelineFirst {
+      let first = await pipeline()
+      return await MeasurementPair(baseline: baseline(), pipeline: first)
+    }
+    let first = await baseline()
+    return await MeasurementPair(baseline: first, pipeline: pipeline())
   }
 
   private func measureBaseline(
@@ -393,6 +330,7 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
       maximumInFlight: maximumInFlight,
       visionConcurrency: concurrency
     )
+    defer { pipeline.shutdown() }
     let start = DispatchTime.now().uptimeNanoseconds
     let outcomes = await withCheckedContinuation { continuation in
       pipeline.classify(assets: assets, options: options) { outcomes in
@@ -402,5 +340,4 @@ public struct PhotoLibraryVisionProfiler: VisionProfiling {
     let elapsedMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     return Measurement(outcomes: outcomes, elapsedMilliseconds: elapsedMilliseconds)
   }
-
 }

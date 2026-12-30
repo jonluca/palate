@@ -4,6 +4,8 @@ import Testing
 
 @Suite("Sparse Calendar EventKit query windows")
 struct CalendarVisitEventQueryWindowPlannerTests {
+  private typealias PlanningError = CalendarVisitEventQueryWindowPlannerError
+
   private struct EventIdentity: Hashable {
     let id: String
     let startDateMs: Double
@@ -13,11 +15,7 @@ struct CalendarVisitEventQueryWindowPlannerTests {
   @Test("Empty visit input produces no EventKit queries")
   func emptyInput() throws {
     #expect(
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [],
-        bufferMilliseconds: 1_000,
-        coalescingGapMilliseconds: 1_000
-      ).isEmpty
+      try windows([], buffer: 1_000, gap: 1_000).isEmpty
     )
   }
 
@@ -68,18 +66,18 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     )
   }
 
+  @Test("Huge but finite gaps coalesce without overflowing")
+  func largeGap() throws {
+    let visits = [visit(id: "one", start: -200, end: 0), visit(id: "two", start: 5, end: 10)]
+    #expect(try windows(visits, gap: .greatestFiniteMagnitude) == [window(start: -200, end: 10)])
+  }
+
   @Test("Zero-duration visits retain an exact point window before buffering")
   func zeroDuration() throws {
     let pointVisit = visit(id: "point", start: 100, end: 100)
 
     #expect(try windows([pointVisit], gap: 0) == [window(start: 100, end: 100)])
-    #expect(
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [pointVisit],
-        bufferMilliseconds: 25,
-        coalescingGapMilliseconds: 0
-      ) == [window(start: 75, end: 125)]
-    )
+    #expect(try windows([pointVisit], buffer: 25, gap: 0) == [window(start: 75, end: 125)])
   }
 
   @Test("Exact TimeClip boundaries are supported")
@@ -88,47 +86,19 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     let lower = visit(id: "lower", start: -maximum + 10, end: -maximum + 20)
     let upper = visit(id: "upper", start: maximum - 20, end: maximum - 10)
 
-    #expect(
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [lower],
-        bufferMilliseconds: 10,
-        coalescingGapMilliseconds: 0
-      ) == [window(start: -maximum, end: -maximum + 30)]
-    )
-    #expect(
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [upper],
-        bufferMilliseconds: 10,
-        coalescingGapMilliseconds: 0
-      ) == [window(start: maximum - 30, end: maximum)]
-    )
+    #expect(try windows([lower], buffer: 10, gap: 0) == [window(start: -maximum, end: -maximum + 30)])
+    #expect(try windows([upper], buffer: 10, gap: 0) == [window(start: maximum - 30, end: maximum)])
   }
 
   @Test("Buffer expansion beyond either TimeClip boundary throws a focused error")
   func timeClipOverflow() {
     let maximum = CalendarMatchingTimestamp.maximumAbsoluteMilliseconds
 
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.bufferedStartOutsideSupportedRange(
-        visitID: "lower"
-      )
-    ) {
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [visit(id: "lower", start: -maximum, end: -maximum)],
-        bufferMilliseconds: 0.5,
-        coalescingGapMilliseconds: 0
-      )
+    #expect(throws: PlanningError.bufferedStartOutsideSupportedRange(visitID: "lower")) {
+      try windows([visit(id: "lower", start: -maximum, end: -maximum)], buffer: 0.5, gap: 0)
     }
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.bufferedEndOutsideSupportedRange(
-        visitID: "upper"
-      )
-    ) {
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [visit(id: "upper", start: maximum, end: maximum)],
-        bufferMilliseconds: 0.5,
-        coalescingGapMilliseconds: 0
-      )
+    #expect(throws: PlanningError.bufferedEndOutsideSupportedRange(visitID: "upper")) {
+      try windows([visit(id: "upper", start: maximum, end: maximum)], buffer: 0.5, gap: 0)
     }
   }
 
@@ -160,11 +130,7 @@ struct CalendarVisitEventQueryWindowPlannerTests {
       visit(id: "overlap", start: 1_040, end: 1_300),
       visit(id: "long", start: 20_000, end: 20_000 + maximum * 1.5),
     ]
-    let planned = try CalendarVisitEventQueryWindowPlanner.windows(
-      visits: visits,
-      bufferMilliseconds: buffer,
-      coalescingGapMilliseconds: 100
-    )
+    let planned = try windows(visits, buffer: buffer, gap: 100)
 
     for visit in visits {
       #expect(
@@ -202,15 +168,8 @@ struct CalendarVisitEventQueryWindowPlannerTests {
       event(id: "tie-second", title: "Team Sync", start: 200_020_000, end: 200_080_000),
     ]
 
-    let broadWindows = CalendarEventQueryWindowPlanner.windows(
-      startDateMs: visits.map(\.startTimeMs).min()! - buffer,
-      endDateMs: visits.map(\.endTimeMs).max()! + buffer
-    )
-    let sparseWindows = try CalendarVisitEventQueryWindowPlanner.windows(
-      visits: visits,
-      bufferMilliseconds: buffer,
-      coalescingGapMilliseconds: 0
-    )
+    let broadWindows = try broadWindows(for: visits, buffer: buffer)
+    let sparseWindows = try windows(visits, buffer: buffer, gap: 0)
     let broadEvents = eventStoreOrderedEvents(events, matching: broadWindows)
     let sparseEvents = eventStoreOrderedEvents(events, matching: sparseWindows)
 
@@ -219,16 +178,8 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     #expect(sparseEvents.filter { $0.id == "long-cross-window" }.count == 1)
     #expect(!sparseEvents.contains { $0.id == "irrelevant-gap" })
 
-    let broadMatches = CalendarMatcher.matchEligibleEvents(
-      visits: visits,
-      events: broadEvents,
-      bufferMilliseconds: buffer
-    )
-    let sparseMatches = CalendarMatcher.matchEligibleEvents(
-      visits: visits,
-      events: sparseEvents,
-      bufferMilliseconds: buffer
-    )
+    let broadMatches = CalendarMatcher.matchEligibleEvents(visits: visits, events: broadEvents, bufferMilliseconds: buffer)
+    let sparseMatches = CalendarMatcher.matchEligibleEvents(visits: visits, events: sparseEvents, bufferMilliseconds: buffer)
 
     #expect(sparseMatches == broadMatches)
     #expect(sparseMatches.map { $0.event.id } == ["exact-blue", "second-dinner", "tie-first"])
@@ -252,15 +203,8 @@ struct CalendarVisitEventQueryWindowPlannerTests {
         end: 100_050_000
       ),
     ]
-    let broadWindows = CalendarEventQueryWindowPlanner.windows(
-      startDateMs: visits.map(\.startTimeMs).min()! - buffer,
-      endDateMs: visits.map(\.endTimeMs).max()! + buffer
-    )
-    let splitWindows = try CalendarVisitEventQueryWindowPlanner.windows(
-      visits: visits,
-      bufferMilliseconds: buffer,
-      coalescingGapMilliseconds: 0
-    )
+    let broadWindows = try broadWindows(for: visits, buffer: buffer)
+    let splitWindows = try windows(visits, buffer: buffer, gap: 0)
 
     let broadFetchOrder = eventStoreOrderedEvents(
       events,
@@ -275,16 +219,8 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     )
     #expect(broadFetchOrder.map(\.id) != reversedSplitFetchOrder.map(\.id))
     #expect(
-      CalendarMatcher.matchEligibleEvents(
-        visits: visits,
-        events: broadFetchOrder,
-        bufferMilliseconds: buffer
-      )
-        == CalendarMatcher.matchEligibleEvents(
-          visits: visits,
-          events: reversedSplitFetchOrder,
-          bufferMilliseconds: buffer
-        )
+      CalendarMatcher.matchEligibleEvents(visits: visits, events: broadFetchOrder, bufferMilliseconds: buffer)
+        == CalendarMatcher.matchEligibleEvents(visits: visits, events: reversedSplitFetchOrder, bufferMilliseconds: buffer)
     )
 
     let broadEvents = eventStoreOrderedEvents(events, matching: broadWindows)
@@ -295,58 +231,24 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     )
     #expect(broadEvents == splitEvents)
 
-    let broadMatches = CalendarMatcher.matchEligibleEvents(
-      visits: visits,
-      events: broadEvents,
-      bufferMilliseconds: buffer
-    )
-    let splitMatches = CalendarMatcher.matchEligibleEvents(
-      visits: visits,
-      events: splitEvents,
-      bufferMilliseconds: buffer
-    )
+    let broadMatches = CalendarMatcher.matchEligibleEvents(visits: visits, events: broadEvents, bufferMilliseconds: buffer)
+    let splitMatches = CalendarMatcher.matchEligibleEvents(visits: visits, events: splitEvents, bufferMilliseconds: buffer)
     #expect(splitMatches == broadMatches)
     #expect(splitMatches.map { $0.event.id } == ["long-cross-window", "a-event"])
   }
 
   @Test("Invalid configuration and unvalidated visits throw")
   func invalidInputs() {
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.invalidBufferMilliseconds(-1)
-    ) {
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [],
-        bufferMilliseconds: -1,
-        coalescingGapMilliseconds: 0
-      )
+    #expect(throws: PlanningError.invalidBufferMilliseconds(-1)) {
+      try windows([], buffer: -1, gap: 0)
     }
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.invalidCoalescingGapMilliseconds(
-        .infinity
-      )
-    ) {
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [],
-        bufferMilliseconds: 0,
-        coalescingGapMilliseconds: .infinity
-      )
+    #expect(throws: PlanningError.invalidCoalescingGapMilliseconds(.infinity)) {
+      try windows([], gap: .infinity)
     }
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.invalidCoalescingGapMilliseconds(-1)
-    ) {
-      try CalendarVisitEventQueryWindowPlanner.windows(
-        visits: [],
-        bufferMilliseconds: 0,
-        coalescingGapMilliseconds: -1
-      )
+    #expect(throws: PlanningError.invalidCoalescingGapMilliseconds(-1)) {
+      try windows([], gap: -1)
     }
-    #expect(
-      throws: CalendarVisitEventQueryWindowPlannerError.invalidVisitRange(
-        visitID: "reversed",
-        startTimeMs: 2,
-        endTimeMs: 1
-      )
-    ) {
+    #expect(throws: PlanningError.invalidVisitRange(visitID: "reversed", startTimeMs: 2, endTimeMs: 1)) {
       try windows([visit(id: "reversed", start: 2, end: 1)], gap: 0)
     }
   }
@@ -374,14 +276,21 @@ struct CalendarVisitEventQueryWindowPlannerTests {
   }
 
   private func windows<S: Sequence>(
-    _ visits: S,
-    gap: Double
+    _ visits: S, buffer: Double = 0, gap: Double
   ) throws -> [CalendarEventQueryWindow] where S.Element == CalendarMatchingVisit {
     try CalendarVisitEventQueryWindowPlanner.windows(
       visits: Array(visits),
-      bufferMilliseconds: 0,
+      bufferMilliseconds: buffer,
       coalescingGapMilliseconds: gap
     )
+  }
+
+  private func broadWindows(
+    for visits: [CalendarMatchingVisit], buffer: Double
+  ) throws -> [CalendarEventQueryWindow] {
+    let start = try #require(visits.lazy.map(\.startTimeMs).min())
+    let end = try #require(visits.lazy.map(\.endTimeMs).max())
+    return CalendarEventQueryWindowPlanner.windows(startDateMs: start - buffer, endDateMs: end + buffer)
   }
 
   private func covers(
@@ -390,18 +299,14 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     with windows: [CalendarEventQueryWindow]
   ) -> Bool {
     var coveredThrough = start
-    var foundStart = false
-    for window in windows {
-      if window.endDateMs < coveredThrough || window.startDateMs > coveredThrough {
-        continue
-      }
-      foundStart = true
-      coveredThrough = max(coveredThrough, window.endDateMs)
+    for window in windows where window.endDateMs >= coveredThrough {
+      guard window.startDateMs <= coveredThrough else { return false }
+      coveredThrough = window.endDateMs
       if coveredThrough >= end {
         return true
       }
     }
-    return foundStart && coveredThrough >= end
+    return false
   }
 
   private func eventStoreOrderedEvents(
@@ -414,10 +319,10 @@ struct CalendarVisitEventQueryWindowPlannerTests {
     var composedEvents: [CalendarMatchingEvent] = []
 
     for window in windows {
-      let matchingEvents = events.filter { event in
+      var batch = events.filter { event in
         event.startDateMs < window.endDateMs && event.endDateMs > window.startDateMs
       }
-      let batch = reverseEachBatch ? Array(matchingEvents.reversed()) : matchingEvents
+      if reverseEachBatch { batch.reverse() }
       for event in batch {
         let identity = EventIdentity(
           id: event.id,
@@ -431,17 +336,11 @@ struct CalendarVisitEventQueryWindowPlannerTests {
       }
     }
 
-    guard canonicalize else {
-      return composedEvents
-    }
-    return composedEvents.sorted { first, second in
-      if first.startDateMs != second.startDateMs {
-        return first.startDateMs < second.startDateMs
+    if canonicalize {
+      composedEvents.sort {
+        ($0.startDateMs, $0.endDateMs, $0.id) < ($1.startDateMs, $1.endDateMs, $1.id)
       }
-      if first.endDateMs != second.endDateMs {
-        return first.endDateMs < second.endDateMs
-      }
-      return first.id < second.id
     }
+    return composedEvents
   }
 }

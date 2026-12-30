@@ -49,6 +49,18 @@ struct CalendarMatcherRankingTests {
     #expect(selectedEventIDs == Array(repeating: "a-event", count: permutations.count))
   }
 
+  @Test("An early long event survives shorter events and invalid timestamps")
+  func nestedIntervals() {
+    let long = CalendarMatchingTestFixtures.event(id: "long", startDateMs: 0, endDateMs: 1_001)
+    let expired = CalendarMatchingTestFixtures.event(id: "expired", startDateMs: 900, endDateMs: 1_000)
+    let invalid = CalendarMatchingTestFixtures.event(id: "invalid", startDateMs: .nan)
+    let visit = CalendarMatchingTestFixtures.visit()
+    let index = CalendarMatcher(events: [expired, invalid, long], buffer: 0)
+    #expect(index.overlaps(visit))
+    #expect(index.matches([visit]).first?.event.id == long.id)
+    #expect(!CalendarMatcher(events: [expired], buffer: 0).overlaps(visit))
+  }
+
   @Test("An exact restaurant match wins before a higher-ranked fuzzy match")
   func exactBeforeFuzzy() {
     let restaurant = CalendarMatchingRestaurant(id: "blue-cedar", name: "Blue Cedar")

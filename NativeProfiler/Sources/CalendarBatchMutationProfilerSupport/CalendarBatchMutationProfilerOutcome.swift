@@ -1,5 +1,3 @@
-import Foundation
-
 struct CalendarBatchMutationProfilerOutcome: Equatable, Sendable {
   enum Phase: String, Sendable {
     case create

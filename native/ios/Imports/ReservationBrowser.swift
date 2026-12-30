@@ -34,7 +34,6 @@ import WebKit
     }
     UserDefaults.standard.set(true, forKey: marker)
   }
-
 }
 
 @MainActor @Observable final class ReservationBrowser: NSObject, WKNavigationDelegate, WKUIDelegate
@@ -58,7 +57,7 @@ import WebKit
       _ controller: WKUserContentController, didReceive message: WKScriptMessage
     ) {
       guard let owner, message.frameInfo.isMainFrame,
-        let url = message.frameInfo.request.url, owner.provider.accepts(url),
+        owner.provider.accepts(message.frameInfo.request.url),
         let ready = message.body as? Bool
       else { return }
       owner.showsSignedInHistory = ready
@@ -68,7 +67,6 @@ import WebKit
   init(provider: ReservationProvider) {
     self.provider = provider
     let configuration = WKWebViewConfiguration()
-    configuration.websiteDataStore = .default()
     let content = configuration.userContentController
     content.add(historyStatus, contentWorld: .defaultClient, name: "palateHistoryStatus")
     let control: String
@@ -119,11 +117,11 @@ import WebKit
     decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
   ) {
     if action.targetFrame?.isMainFrame != false {
-      guard let url = action.request.url, provider.accepts(url, signIn: true) else {
+      guard provider.accepts(action.request.url, signIn: true) else {
         decisionHandler(.cancel)
         return
       }
-      onProvider = provider.accepts(url)
+      onProvider = provider.accepts(action.request.url)
       if !onProvider { showsSignedInHistory = false }
     }
     decisionHandler(.allow)
@@ -133,7 +131,7 @@ import WebKit
     _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
-    if let url = navigationAction.request.url, provider.accepts(url, signIn: true) {
+    if provider.accepts(navigationAction.request.url, signIn: true) {
       webView.load(navigationAction.request)
     }
     return nil
@@ -147,9 +145,7 @@ import WebKit
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     loading = false
-    if let url = webView.url, provider.accepts(url), url.path == provider.account.path {
-      historyPage &+= 1
-    }
+    if provider.isAccount(webView.url) { historyPage &+= 1 }
   }
 
   func webView(
@@ -170,9 +166,7 @@ import WebKit
   }
 
   func read() async throws -> [ProviderBooking] {
-    guard let address = webView.url, provider.accepts(address) else {
-      throw ReservationHTTP.signIn(provider)
-    }
+    guard provider.accepts(webView.url) else { throw ReservationHTTP.signIn(provider) }
     switch provider {
     case .resy:
       capturedCount = 0

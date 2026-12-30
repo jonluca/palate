@@ -48,7 +48,7 @@ final class SQLiteConnection {
 
   private static func registerSearch(on handle: OpaquePointer) throws {
     let code = sqlite3_create_function_v2(
-      handle, "palate_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+      handle, "palate_contains_lowercase", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
       nil,
       { context, count, argv in
         guard count == 2, let argv, let text = sqlite3_value_text(argv[0]),
@@ -64,7 +64,7 @@ final class SQLiteConnection {
           decoding: UnsafeBufferPointer(start: query, count: Int(sqlite3_value_bytes(argv[1]))),
           as: UTF8.self)
         sqlite3_result_int(
-          context, needle.isEmpty || haystack.lowercased().contains(needle.lowercased()) ? 1 : 0)
+          context, needle.isEmpty || haystack.lowercased().contains(needle) ? 1 : 0)
       }, nil, nil, nil)
     guard code == SQLITE_OK else { throw StorageError(String(cString: sqlite3_errmsg(handle))) }
     let collation = sqlite3_create_collation_v2(
@@ -126,19 +126,23 @@ final class SQLiteConnection {
       case .integer(let number): code = sqlite3_bind_int64(statement, index, number)
       case .real(let number): code = sqlite3_bind_double(statement, index, number)
       case .text(let text):
-        code = sqlite3_bind_text(statement, index, text, Int32(text.utf8.count), transient)
+        code = sqlite3_bind_text64(
+          statement, index, text, UInt64(text.utf8.count), transient, UInt8(SQLITE_UTF8))
       case .blob(let data):
         code =
           data.isEmpty
           ? sqlite3_bind_zeroblob(statement, index, 0)
           : data.withUnsafeBytes {
-            sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), transient)
+            sqlite3_bind_blob64(statement, index, $0.baseAddress, UInt64($0.count), transient)
           }
       }
       guard code == SQLITE_OK else { throw failure() }
     }
     return try body(preparedStatement)
   }
+
+  var filePath: String? { sqlite3_db_filename(handle, "main").map { String(cString: $0) } }
+  var changes: Int { Int(sqlite3_changes(handle)) }
 
   func execute(_ sql: String, _ args: [SQLValue] = []) throws {
     try withStatement(sql, args) { prepared in
@@ -164,9 +168,31 @@ final class SQLiteConnection {
     }
   }
 
+  func first(_ sql: String, _ args: [SQLValue] = []) throws -> SQLRow? {
+    try first(sql, args) { SQLRow($0.handle, columns: $0.resultColumns()) }
+  }
+
+  func hasRow(_ sql: String, _ args: [SQLValue] = []) throws -> Bool {
+    try first(sql, args) { _ in true } ?? false
+  }
+
+  private func first<T>(_ sql: String, _ args: [SQLValue], _ read: (Statement) -> T) throws -> T? {
+    try withStatement(sql, args) { prepared in
+      switch sqlite3_step(prepared.handle) {
+      case SQLITE_ROW: return read(prepared)
+      case SQLITE_DONE: return nil
+      default: throw failure()
+      }
+    }
+  }
+
   func rows(_ sql: String, _ args: [SQLValue] = []) throws -> [SQLRow] {
-    var result: [SQLRow] = []
-    try forEach(sql, args) { result.append($0) }
+    try rows(sql, args, map: { $0 })
+  }
+
+  func rows<T>(_ sql: String, _ args: [SQLValue] = [], map: (SQLRow) throws -> T) throws -> [T] {
+    var result: [T] = []
+    try forEach(sql, args) { result.append(try map($0)) }
     return result
   }
 

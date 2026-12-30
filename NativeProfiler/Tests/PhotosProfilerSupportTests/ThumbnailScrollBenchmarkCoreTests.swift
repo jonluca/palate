@@ -6,6 +6,12 @@ import Testing
 
 @Suite("Thumbnail-scroll benchmark core")
 struct ThumbnailScrollBenchmarkCoreTests {
+  private static func plan(_ assets: [ProfileAsset]) throws -> ThumbnailScrollSamplePlan {
+    try ThumbnailScrollSamplePlan(
+      assets: assets, columnCount: 3, visibleRowCount: 2, aheadRowCount: 1,
+      behindRowCount: 2, flingTransitionCount: 2, iterations: 4)
+  }
+
   @Test("Four-arm plans use globally disjoint assignments and balanced marginal order")
   func disjointCounterbalancedPlan() throws {
     let required = try ThumbnailScrollSamplePlan.requiredIdentifierCount(
@@ -23,15 +29,7 @@ struct ThumbnailScrollBenchmarkCoreTests {
         mediaType: index.isMultiple(of: 6) ? .video : .image
       )
     }
-    let plan = try ThumbnailScrollSamplePlan(
-      assets: assets,
-      columnCount: 3,
-      visibleRowCount: 2,
-      aheadRowCount: 1,
-      behindRowCount: 2,
-      flingTransitionCount: 2,
-      iterations: 4
-    )
+    let plan = try Self.plan(assets)
 
     #expect(plan.runs.count == 16)
     #expect(plan.assetsPerAssignment == 27)
@@ -55,22 +53,14 @@ struct ThumbnailScrollBenchmarkCoreTests {
     let assets = (0..<432).map { index in
       ThumbnailScrollSamplePlan.Asset(identifier: "asset-\(index)", mediaType: .image)
     }
-    let plan = try ThumbnailScrollSamplePlan(
-      assets: assets,
-      columnCount: 3,
-      visibleRowCount: 2,
-      aheadRowCount: 1,
-      behindRowCount: 2,
-      flingTransitionCount: 2,
-      iterations: 4
-    )
+    let plan = try Self.plan(assets)
     let assignment = try #require(
       plan.runs.first { $0.iteration == 1 && $0.arm == .currentVisibleFirst }
     ).assignment
 
     func rowIdentifiers(_ row: Int) -> [String] {
-      let lower = row * 3
-      return assignment.assets[lower..<(lower + 3)].map(\.identifier)
+      let lower = plan.assetsPerAssignment + row * 3
+      return assets[lower..<(lower + 3)].map(\.identifier)
     }
 
     #expect(
@@ -90,6 +80,21 @@ struct ThumbnailScrollBenchmarkCoreTests {
       assignment.candidateAssets(for: .futureOnly, at: 0).map(\.identifier)
         == rowIdentifiers(4)
     )
+    let target = try PhotoAssetThumbnailTarget(pixelWidth: 96, pixelHeight: 128)
+    for run in plan.runs {
+      let windows = try ThumbnailScrollBenchmarkRunner.preheatWindows(for: run, target: target)
+      let submitted = [windows.initial] + windows.rapid + [windows.next]
+      if run.arm == .control {
+        #expect(windows.rapid.isEmpty && windows.initial.isEmpty && windows.next.isEmpty)
+      } else {
+        #expect(submitted.count == 3)
+        for (index, keys) in submitted.enumerated() {
+          let assets = run.assignment.candidateAssets(for: run.arm, at: index)
+          #expect(keys.map(\.assetIdentifier) == assets.map(\.identifier))
+          #expect(keys.allSatisfy { $0.target == target })
+        }
+      }
+    }
     #expect(assignment.candidateAssets(for: .control, at: 0).isEmpty)
   }
 
@@ -101,15 +106,7 @@ struct ThumbnailScrollBenchmarkCoreTests {
     #expect(
       throws: ThumbnailScrollBenchmarkError.insufficientAssets(required: 432, available: 431)
     ) {
-      _ = try ThumbnailScrollSamplePlan(
-        assets: assets,
-        columnCount: 3,
-        visibleRowCount: 2,
-        aheadRowCount: 1,
-        behindRowCount: 2,
-        flingTransitionCount: 2,
-        iterations: 4
-      )
+      _ = try Self.plan(assets)
     }
     #expect(throws: ThumbnailScrollBenchmarkError.iterationsMustBeMultipleOfFour) {
       _ = try ThumbnailScrollSamplePlan(
@@ -133,20 +130,9 @@ struct ThumbnailScrollBenchmarkCoreTests {
       )
     }
 
-    var duplicateAssets = (0..<432).map {
-      ThumbnailScrollSamplePlan.Asset(identifier: "asset-\($0)", mediaType: .image)
-    }
-    duplicateAssets[431] = duplicateAssets[0]
+    let duplicateAssets = assets + [assets[0]]
     #expect(throws: ThumbnailScrollBenchmarkError.duplicateAssetIdentifier) {
-      _ = try ThumbnailScrollSamplePlan(
-        assets: duplicateAssets,
-        columnCount: 3,
-        visibleRowCount: 2,
-        aheadRowCount: 1,
-        behindRowCount: 2,
-        flingTransitionCount: 2,
-        iterations: 4
-      )
+      _ = try Self.plan(duplicateAssets)
     }
   }
 
@@ -308,14 +294,13 @@ struct ThumbnailScrollBenchmarkCoreTests {
     )
     let metrics = ThumbnailScrollBenchmarkReport.StoreMetrics(Self.storeMetrics)
     let memory = ThumbnailScrollBenchmarkReport.MemoryMeasurement(
-      ThumbnailScrollResidentMemorySampler.Snapshot(
+      ResidentMemorySampler.Snapshot(
         baselineBytes: 10_000,
-        currentVisibleTerminalBytes: 10_500,
-        nextVisibleTerminalBytes: 10_800,
-        currentVisibleTerminalSampledPeakBytes: 10_700,
+        readings: [
+          .currentVisibleTerminal: 10_500, .nextVisibleTerminal: 10_800,
+          .afterPreheatEnd: 10_600, .afterCacheCleanup: 9_900,
+        ],
         nextVisibleTerminalSampledPeakBytes: 10_000 + peakDeltaBytes,
-        afterPreheatEndBytes: 10_600,
-        afterCacheCleanupBytes: 9_900,
         sampledPeakBytes: 10_000 + peakDeltaBytes,
         sampleCount: 8
       )

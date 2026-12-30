@@ -5,16 +5,15 @@ public struct CalendarLibraryDateRange: Equatable, Sendable {
 
   public let startDate: Date
   public let endDate: Date
+  public let durationDays: Int
 
   public init(anchorDate: Date, pastDays: Int, futureDays: Int) {
     precondition(pastDays >= 0 && futureDays >= 0)
     precondition(pastDays > 0 || futureDays > 0)
+    precondition(pastDays <= Int.max - futureDays)
 
     startDate = anchorDate.addingTimeInterval(-Double(pastDays) * Self.secondsPerDay)
     endDate = anchorDate.addingTimeInterval(Double(futureDays) * Self.secondsPerDay)
-  }
-
-  public var durationDays: Int {
-    Int((endDate.timeIntervalSince(startDate) / Self.secondsPerDay).rounded())
+    durationDays = pastDays + futureDays
   }
 }

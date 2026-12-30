@@ -17,7 +17,7 @@ enum PhotoAssetScanRuntimeAttestation {
   struct Payload: Encodable, Equatable, Sendable {
     let schemaVersion: Int
     let runId: String
-    let configuredPhotoScanStrategy: String?
+    @ExplicitNullString var configuredPhotoScanStrategy: String?
     let resolvedPhotoScanStrategy: String
     let selectedScanKind: String
     let selectedScanImplementation: String
@@ -27,47 +27,6 @@ enum PhotoAssetScanRuntimeAttestation {
     let excludedPhotosWithLocation: Int
     let excludedSkippedAssets: Int
     let observedAtEpochSeconds: Double
-
-    private enum CodingKeys: String, CodingKey {
-      case schemaVersion
-      case runId
-      case configuredPhotoScanStrategy
-      case resolvedPhotoScanStrategy
-      case selectedScanKind
-      case selectedScanImplementation
-      case libraryTotalCount
-      case unknownVisibleCount
-      case excludedVisibleCount
-      case excludedPhotosWithLocation
-      case excludedSkippedAssets
-      case observedAtEpochSeconds
-    }
-
-    func encode(to encoder: Encoder) throws {
-      var container = encoder.container(keyedBy: CodingKeys.self)
-      try container.encode(schemaVersion, forKey: .schemaVersion)
-      try container.encode(runId, forKey: .runId)
-      if let configuredPhotoScanStrategy {
-        try container.encode(
-          configuredPhotoScanStrategy,
-          forKey: .configuredPhotoScanStrategy
-        )
-      } else {
-        try container.encodeNil(forKey: .configuredPhotoScanStrategy)
-      }
-      try container.encode(resolvedPhotoScanStrategy, forKey: .resolvedPhotoScanStrategy)
-      try container.encode(selectedScanKind, forKey: .selectedScanKind)
-      try container.encode(selectedScanImplementation, forKey: .selectedScanImplementation)
-      try container.encode(libraryTotalCount, forKey: .libraryTotalCount)
-      try container.encode(unknownVisibleCount, forKey: .unknownVisibleCount)
-      try container.encode(excludedVisibleCount, forKey: .excludedVisibleCount)
-      try container.encode(
-        excludedPhotosWithLocation,
-        forKey: .excludedPhotosWithLocation
-      )
-      try container.encode(excludedSkippedAssets, forKey: .excludedSkippedAssets)
-      try container.encode(observedAtEpochSeconds, forKey: .observedAtEpochSeconds)
-    }
   }
 
   enum ValidationError: Error, Equatable {
@@ -81,26 +40,15 @@ enum PhotoAssetScanRuntimeAttestation {
     environment: [String: String],
     observedAtEpochSeconds: Double
   ) throws -> Payload {
-    let (visibleCount, visibleCountOverflow) = metrics.unknownVisibleCount.addingReportingOverflow(
-      metrics.excludedVisibleCount
-    )
-    let (excludedDetailCount, excludedDetailCountOverflow) =
-      metrics.excludedPhotosWithLocation.addingReportingOverflow(metrics.excludedSkippedAssets)
     guard
       metrics.libraryTotalCount >= 0,
       metrics.unknownVisibleCount >= 0,
       metrics.excludedVisibleCount >= 0,
       metrics.excludedPhotosWithLocation >= 0,
       metrics.excludedSkippedAssets >= 0,
-      !visibleCountOverflow,
-      visibleCount == metrics.libraryTotalCount,
-      !excludedDetailCountOverflow,
-      excludedDetailCount <= metrics.excludedVisibleCount,
-      selectedScanImplementation.scanKind != .legacy
-        || (metrics.unknownVisibleCount == metrics.libraryTotalCount
-          && metrics.excludedVisibleCount == 0
-          && metrics.excludedPhotosWithLocation == 0
-          && metrics.excludedSkippedAssets == 0)
+      metrics.unknownVisibleCount == metrics.libraryTotalCount - metrics.excludedVisibleCount,
+      metrics.excludedPhotosWithLocation <= metrics.excludedVisibleCount - metrics.excludedSkippedAssets,
+      selectedScanImplementation != .legacy || metrics.excludedVisibleCount == 0
     else {
       throw ValidationError.invalidMetrics
     }

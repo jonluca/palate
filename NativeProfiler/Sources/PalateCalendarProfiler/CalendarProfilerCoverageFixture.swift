@@ -70,7 +70,7 @@ struct CalendarProfilerCoverageFixture: Sendable {
         events: [
           event(
             id: "coverage-normalized-exact-event",
-            title: "🍽 Dinner at Café D’Angelo & Sons (4 guests)",
+            title: "🍽️ Dinner at Café D’Angelo & Sons ‑ 4 guests",
             visit: normalizedVisit
           ),
           event(id: "coverage-normalized-fallback", title: "Team Sync", visit: normalizedVisit),
@@ -184,8 +184,8 @@ struct CalendarProfilerCoverageFixture: Sendable {
         name: "stable-score-time-ties",
         visit: stableTieVisit,
         events: [
-          event(id: "coverage-stable-first", title: "Planning Session", visit: stableTieVisit),
           event(id: "coverage-stable-second", title: "Planning Session", visit: stableTieVisit),
+          event(id: "coverage-stable-first", title: "Planning Session", visit: stableTieVisit),
         ]
       ),
       CalendarProfilerCoverageFixture(

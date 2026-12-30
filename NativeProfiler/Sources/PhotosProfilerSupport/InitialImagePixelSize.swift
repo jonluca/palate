@@ -13,18 +13,18 @@ enum InitialImagePixelSize {
         return (cgImage.width, cgImage.height)
       }
       return (
-        max(1, Int((image.size.width * image.scale).rounded(.up))),
-        max(1, Int((image.size.height * image.scale).rounded(.up)))
+        Int(exactly: (image.size.width * image.scale).rounded(.up)) ?? 0,
+        Int(exactly: (image.size.height * image.scale).rounded(.up)) ?? 0
       )
     #elseif canImport(AppKit)
       if let representation = image.representations.max(by: {
-        $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh
+        Double($0.pixelsWide) * Double($0.pixelsHigh) < Double($1.pixelsWide) * Double($1.pixelsHigh)
       }) {
-        return (max(1, representation.pixelsWide), max(1, representation.pixelsHigh))
+        return (representation.pixelsWide, representation.pixelsHigh)
       }
       return (
-        max(1, Int(image.size.width.rounded(.up))),
-        max(1, Int(image.size.height.rounded(.up)))
+        Int(exactly: image.size.width.rounded(.up)) ?? 0,
+        Int(exactly: image.size.height.rounded(.up)) ?? 0
       )
     #endif
   }

@@ -317,8 +317,8 @@ struct ProviderReviewView: View {
             if !missing.isEmpty {
               let retry = try await ReservationHistory.review(
                 missing, in: store.database, guide: guide)
-              let resolved = Dictionary(uniqueKeysWithValues: retry.rows.map { ($0.id, $0) })
-              candidates = rows.map { resolved[$0.id] ?? $0 }
+              let resolved = Dictionary(retry.rows.map { ($0.sourceEventId, $0) }, uniquingKeysWith: { first, _ in first })
+              candidates = rows.map { resolved[$0.sourceEventId] ?? $0 }
             }
           }
           let completed = try await ReservationImport.apply(
@@ -333,7 +333,9 @@ struct ProviderReviewView: View {
           message =
             "\(completed.count) processed. Location unavailable for \(unavailable). Try approving again later."
         }
-      } catch { self.error = error.localizedDescription }
+      } catch {
+        if !Task.isCancelled { self.error = error.localizedDescription }
+      }
     }
   }
 }

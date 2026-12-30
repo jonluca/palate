@@ -25,32 +25,30 @@ extension PalateCalendar {
 
   private func readCandidates(store: PalateStore) async throws -> [CalendarCandidate] {
     let now = Date.now.timeIntervalSince1970 * 1000
-    let recent = records(start: now - 1000 * 86_400_000, end: now + 86_400_000)
+    let recent = records(start: now - 1000 * 86_400_000, end: now)
+    guard !recent.isEmpty else { return [] }
     let excluded = try await store.database.read { db in
-      Set(
-        try db.rows(
-          "SELECT calendarEventId id FROM dismissed_calendar_events UNION SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL"
-        ).compactMap { $0.string("id") })
+      var ids = Set<String>()
+      try db.forEach(
+        """
+        SELECT calendarEventId id FROM dismissed_calendar_events
+        UNION ALL SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL
+        """
+      ) { if let id = $0.string("id") { ids.insert(id) } }
+      return ids
     }
-    let events = Self.deduplicate(recent.filter { !excluded.contains($0.id) })
-    let prepared = events.compactMap { event -> (CalendarMatchingEvent, String)? in
-      let cleaned = CalendarTitleCleaner.stripComparisonAffixes(
-        CalendarTitleCleaner.cleanEventTitle(event.title))
-      guard cleaned.count >= 3 else { return nil }
-      let name = CalendarNameNormalizer.normalize(cleaned)
-      return name.isEmpty ? nil : (event, name)
-    }
+    let prepared = try Self.deduplicate(recent.filter { $0.startDateMs <= now && !excluded.contains($0.id) })
     guard !prepared.isEmpty else { return [] }
     let names = Set(prepared.map { $0.1 })
     let version = try await store.database.catalogVersion()
     let index = try await guideNames(store: store, version: version)
     let requested = names.flatMap { index[$0] ?? [] }
-    let identifiers = String(decoding: try JSONEncoder().encode(requested), as: UTF8.self)
-    let result = try await store.database.read { db -> [CalendarCandidate] in
+    guard !requested.isEmpty else { return [] }
+    return try await store.database.read { db -> [CalendarCandidate] in
       var guide: [String: [CalendarCandidate.Restaurant]] = [:]
       try db.forEach(
         "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value WHERE m.datasetVersion IN (?,?) ORDER BY m.rowid",
-        [.text(identifiers), .text(version), .text("historical-" + version)]
+        [.json(requested), .text(version), .text("historical-" + version)]
       ) { row in
         guard let id = row.string("id"), let name = row.string("name") else { return }
         let normalized = CalendarNameNormalizer.normalize(
@@ -66,19 +64,17 @@ extension PalateCalendar {
       var lastByRestaurant: [String: CalendarMatchingEvent] = [:]
       var results: [CalendarCandidate] = []
       for (event, name) in prepared {
+        try Task.checkCancellation()
         guard let matches = guide[name] else { continue }
         let restaurants = try Self.matchingRestaurants(db, event: event, restaurants: matches)
         guard let best = restaurants.first,
           lastByRestaurant[best.id].map({ !Self.overlaps($0, event) }) ?? true
         else { continue }
         lastByRestaurant[best.id] = event
-        if event.startDateMs <= now {
-          results.append(.init(event: event, restaurants: restaurants))
-        }
+        results.append(.init(event: event, restaurants: restaurants))
       }
       return results.sorted { $0.event.startDateMs > $1.event.startDateMs }
     }
-    return result
   }
 
   private struct SavedGuideNames: Codable {
@@ -92,13 +88,13 @@ extension PalateCalendar {
     // membership without changing the edition. Calendar events and saved places stay out.
     let source = try await store.database.read { db in
       let json =
-        try db.rows(
+        try db.first(
           """
           SELECT json_group_array(json_array(id,name)) pairs FROM (
             SELECT id,name FROM michelin_restaurants WHERE datasetVersion IN (?,?)
             AND typeof(id)='text' AND typeof(name)='text' ORDER BY rowid)
           """, [.text(version), .text("historical-" + version)]
-        ).first?.string("pairs") ?? "[]"
+        )?.string("pairs") ?? "[]"
       return Data(json.utf8)
     }
     // Bump the format tag if normalization changes between developer builds.
@@ -150,29 +146,35 @@ extension PalateCalendar {
     return a.startDateMs <= b.endDateMs + buffer && a.endDateMs >= b.startDateMs - buffer
   }
 
-  private static func deduplicate(_ events: [CalendarMatchingEvent]) -> [CalendarMatchingEvent] {
-    var best: [String: CalendarMatchingEvent] = [:]
-    var distinct: [CalendarMatchingEvent] = []
+  static func deduplicate(_ events: [CalendarMatchingEvent]) throws -> [(CalendarMatchingEvent, String)] {
+    typealias Candidate = (event: CalendarMatchingEvent, name: CalendarMatchName)
+    var best: [String: Candidate] = [:]
+    var distinct: [Candidate] = []
     func completeness(_ event: CalendarMatchingEvent) -> Int {
       (event.location?.isEmpty == false ? 1 : 0) + (event.notes?.isEmpty == false ? 1 : 0)
     }
     for event in events.sorted(by: { $0.startDateMs < $1.startDateMs }) {
-      let name = CalendarNameNormalizer.normalize(CalendarTitleCleaner.cleanEventTitle(event.title))
-      guard name.count >= 3 else {
-        distinct.append(event)
+      try Task.checkCancellation()
+      let name = CalendarMatchName(eventTitle: event.title)
+      guard name.fuzzy.count >= 3 else {
+        distinct.append((event, name))
         continue
       }
-      if let previous = best[name] {
-        if overlaps(previous, event) {
-          if completeness(event) > completeness(previous) { best[name] = event }
+      if let previous = best[name.fuzzy] {
+        if overlaps(previous.event, event) {
+          if completeness(event) > completeness(previous.event) { best[name.fuzzy] = (event, name) }
           continue
         }
         distinct.append(previous)
       }
-      best[name] = event
+      best[name.fuzzy] = (event, name)
     }
     distinct.append(contentsOf: best.values)
-    return distinct.sorted { ($0.startDateMs, $0.id) < ($1.startDateMs, $1.id) }
+    distinct.sort { ($0.event.startDateMs, $0.event.id) < ($1.event.startDateMs, $1.event.id) }
+    return distinct.compactMap { event, name in
+      guard name.stripped.count >= 3, !name.exact.isEmpty else { return nil }
+      return (event, name.exact)
+    }
   }
 
   static func matchingRestaurants(
@@ -205,15 +207,15 @@ extension PalateCalendar {
     -> Bool
   {
     // Manual visits have no suggestion rows. A confirmed choice supersedes nearby alternatives.
-    try !db.rows(
+    try db.hasRow(
       """
       SELECT 1 FROM visits v WHERE v.status='confirmed' AND v.startTime BETWEEN ?1 AND ?2
       AND (v.restaurantId=?3 OR (v.restaurantId IS NULL AND EXISTS (
         SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?3
-      ))) LIMIT 1
+      )))
       """,
       [.real(time - 86_400_000), .real(time + 86_400_000), .text(restaurant)]
-    ).isEmpty
+    )
   }
 
   func accept(_ candidates: [CalendarCandidate], selections: [String: String], store: PalateStore)
@@ -222,23 +224,26 @@ extension PalateCalendar {
     let count = try await store.database.write { db in
       var count = 0
       for candidate in candidates {
+        try Task.checkCancellation()
         let e = candidate.event
-        guard let selection = candidate.selectedRestaurantID(in: selections),
+        guard CalendarMatchingTimestamp.isSupported(e.startDateMs),
+          CalendarMatchingTimestamp.isSupported(e.endDateMs), e.endDateMs >= e.startDateMs,
+          let selection = candidate.selectedRestaurantID(in: selections),
           try !Self.hasVisit(db, restaurant: selection, time: e.startDateMs),
-          try db.rows(
-            "SELECT calendarEventId FROM visits WHERE calendarEventId=? UNION SELECT calendarEventId FROM dismissed_calendar_events WHERE calendarEventId=?",
-            [.text(e.id), .text(e.id)]
-          ).isEmpty,
-          let row = try db.rows("SELECT * FROM michelin_restaurants WHERE id=?", [.text(selection)]).first
+          try !db.hasRow(
+            "SELECT 1 FROM visits WHERE calendarEventId=?1 UNION ALL SELECT 1 FROM dismissed_calendar_events WHERE calendarEventId=?1",
+            [.text(e.id)]
+          ),
+          let row = try db.first("SELECT * FROM michelin_restaurants WHERE id=?", [.text(selection)])
         else { continue }
         let place = JournalPlace(row)
         try JournalWrite.register(db, place)
         let date = Date(timeIntervalSince1970: e.startDateMs / 1_000)
         let id = "cal-\(e.id)-\(Int(e.startDateMs / 3_600_000))"
-        let inserted = try db.rows(
+        try db.execute(
           """
           INSERT OR IGNORE INTO visits(id,restaurantId,suggestedRestaurantId,status,startTime,endTime,centerLat,centerLon,calendarEventId,calendarEventTitle,calendarEventLocation,calendarEventIsAllDay,updatedAt,awardAtVisit)
-          VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?,?,?,?) RETURNING id
+          VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?,?,?,?)
           """,
           [
             .text(id), .text(selection), .text(selection), .real(e.startDateMs), .real(e.endDateMs),
@@ -246,7 +251,7 @@ extension PalateCalendar {
             e.location.map(SQLValue.text) ?? .null, .integer(e.isAllDay ? 1 : 0),
             JournalWrite.now, JournalWrite.award(db, place: place, date: date),
           ])
-        if !inserted.isEmpty {
+        if db.changes == 1 {
           try db.execute(
             "INSERT OR REPLACE INTO visit_suggested_restaurants(visitId,restaurantId,distance) VALUES (?,?,0)",
             [.text(id), .text(selection)])
@@ -255,16 +260,17 @@ extension PalateCalendar {
       }
       return count
     }
-    await store.changed()
+    if count > 0 { await store.changed() }
     return count
   }
 
   func dismiss(_ id: String, store: PalateStore) async throws {
-    try await store.database.write { db in
+    let changed = try await store.database.write { db in
       try db.execute(
         "INSERT OR IGNORE INTO dismissed_calendar_events VALUES (?,?)",
         [.text(id), .real(Date.now.timeIntervalSince1970 * 1000)])
+      return db.changes > 0
     }
-    await store.changed()
+    if changed { await store.changed() }
   }
 }

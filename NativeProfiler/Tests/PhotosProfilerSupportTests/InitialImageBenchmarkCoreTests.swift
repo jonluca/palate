@@ -6,7 +6,7 @@ import Testing
 struct InitialImageBenchmarkCoreTests {
   @Test("Accumulator records degraded, final, failure, dimensions, and latency")
   func accumulatorMetrics() {
-    var accumulator = InitialImageMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requestedIdentifiers: ["a", "b", "c"],
       displayDegradedImages: true
     )
@@ -59,7 +59,7 @@ struct InitialImageBenchmarkCoreTests {
 
   @Test("Baseline degraded callbacks are not counted as renderable")
   func baselineIgnoresDegradedForDisplay() {
-    var accumulator = InitialImageMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requestedIdentifiers: ["a"],
       displayDegradedImages: false
     )
@@ -87,7 +87,7 @@ struct InitialImageBenchmarkCoreTests {
 
   @Test("Timeout marks only outstanding identifiers")
   func timeoutAccounting() {
-    var accumulator = InitialImageMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requestedIdentifiers: ["a", "b"],
       displayDegradedImages: true
     )
@@ -95,7 +95,7 @@ struct InitialImageBenchmarkCoreTests {
       .image(identifier: "a", pixelWidth: 100, pixelHeight: 100, isDegraded: false),
       elapsedMilliseconds: 2
     )
-    accumulator.recordTimeouts(elapsedMilliseconds: 30)
+    accumulator.finishOutstanding(cancelled: false)
 
     let measurement = accumulator.makeMeasurement(
       strategy: .batchedThumbnailStore,
@@ -110,6 +110,36 @@ struct InitialImageBenchmarkCoreTests {
     #expect(measurement.failureCodeCounts == ["TIMEOUT": 1])
   }
 
+  @Test("Invalid image windows fail before allocating samples")
+  func invalidWindows() {
+    for counts in [[], [0], [-1], [1, -2]] {
+      #expect(throws: InitialImageBenchmarkError.invalidSampleSize) {
+        try InitialImageSamplePlan(identifiers: [], imageCounts: counts, iterations: 2)
+      }
+    }
+    #expect(throws: InitialImageBenchmarkError.sampleSizeOverflow) {
+      try InitialImageSamplePlan.requiredIdentifierCount(imageCounts: [1, 2], iterations: Int.max)
+    }
+  }
+
+  @Test("Both runners report control first, independent of execution and sample recency")
+  func trialOrder() async throws {
+    let identifiers = (0..<48).map(String.init)
+    for preheat in [false, true] {
+      let plan = try InitialImageSamplePlan(
+        preheat: preheat, identifiers: identifiers, imageCounts: [2, 1], iterations: 4)
+      var executed = [Bool]()
+      let rows = try await plan.measurements { trial in
+        executed.append(trial.isCandidate)
+        return "\(trial.assignment.targetIdentifiers.count).\(trial.pair.iteration).\(trial.isCandidate)"
+      }
+      #expect(executed == plan.pairs.flatMap { [$0.executeCandidateFirst, !$0.executeCandidateFirst] })
+      #expect(rows == [1, 2].flatMap { count in
+        (1...4).flatMap { ["\(count).\($0).false", "\(count).\($0).true"] }
+      })
+    }
+  }
+
   @Test("Sample plan is globally disjoint and counterbalanced")
   func samplePlan() throws {
     let identifiers = (0..<16).map { "asset-\($0)" }
@@ -121,10 +151,10 @@ struct InitialImageBenchmarkCoreTests {
 
     #expect(plan.sampledIdentifierCount == 16)
     #expect(plan.pairs.count == 4)
-    #expect(plan.pairs.map(\.baseline.position) == [.earlier, .later, .earlier, .later])
+    #expect(plan.pairs.map(\.control.position) == [.earlier, .later, .earlier, .later])
     #expect(plan.pairs.map(\.candidate.position) == [.later, .earlier, .later, .earlier])
     #expect(plan.pairs.map(\.executeCandidateFirst) == [false, true, false, true])
-    let used = plan.pairs.flatMap { $0.baseline.identifiers + $0.candidate.identifiers }
+    let used = plan.pairs.flatMap { $0.control.targetIdentifiers + $0.candidate.targetIdentifiers }
     #expect(Set(used).count == used.count)
   }
 }

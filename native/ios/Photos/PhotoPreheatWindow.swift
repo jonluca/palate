@@ -8,8 +8,7 @@ struct PhotoPreheatWindow: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .onAppear { window.appear(scope: scope, scale: scale) }
-      .onChange(of: scale) { window.appear(scope: scope, scale: scale) }
+      .onChange(of: scale, initial: true) { window.appear(scope: scope, scale: scale) }
       .onReceive(
         NotificationCenter.default.publisher(
           for: PhotoAssetThumbnailStore.cacheInvalidatedNotification)

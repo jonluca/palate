@@ -1,3 +1,4 @@
+import CalendarMutationTestSupport
 import Testing
 
 @testable import CalendarBatchMutationCore
@@ -7,11 +8,7 @@ struct CalendarBatchMutationExecutorTests {
   @Test("Duplicate request IDs fail before backend construction or preflight")
   func duplicateRequestIDsFailBeforeBackendAccess() {
     let backend = FakeCalendarBatchMutationBackend()
-    var backendFactoryCallCount = 0
-    let executor = CalendarBatchMutationExecutor {
-      backendFactoryCallCount += 1
-      return backend
-    }
+    let executor = backend.executor()
     let duplicateCreates = [
       Self.exportRequest(id: "duplicate"),
       Self.exportRequest(id: "duplicate", startMs: 3_000, endMs: 4_000),
@@ -35,7 +32,7 @@ struct CalendarBatchMutationExecutorTests {
     ) {
       try executor.deleteEvents(requests: duplicateDeletes)
     }
-    #expect(backendFactoryCallCount == 0)
+    #expect(backend.factoryCallCount == 0)
     #expect(backend.prepareCreateCallCount == 0)
     #expect(backend.prepareDeleteCallCount == 0)
   }
@@ -49,11 +46,7 @@ struct CalendarBatchMutationExecutorTests {
       }
       return "event-\(request.requestID)"
     }
-    var backendFactoryCallCount = 0
-    let executor = CalendarBatchMutationExecutor {
-      backendFactoryCallCount += 1
-      return backend
-    }
+    let executor = backend.executor()
     let requests = [
       Self.exportRequest(
         id: "雪's-table",
@@ -71,24 +64,18 @@ struct CalendarBatchMutationExecutorTests {
       requests: requests
     )
 
-    #expect(backendFactoryCallCount == 1)
+    #expect(backend.factoryCallCount == 1)
     #expect(backend.prepareCreateCallCount == 1)
     #expect(backend.preparedCalendarID == "writable-calendar")
     #expect(backend.preparedTimeZoneID == "America/Los_Angeles")
-    #expect(backend.createCallCount == 3)
+    #expect(backend.createdRequests.count == 3)
     #expect(backend.commitCallCount == 1)
     #expect(backend.discardCallCount == 0)
     #expect(backend.createdRequests == requests)
-    #expect(results.map { $0.inputIndex } == [0, 1, 2])
-    #expect(results.map { $0.requestID } == ["雪's-table", "fails", "after"])
-    #expect(
-      results.map { $0.status }
-        == [
-          CalendarMutationStatus.created, CalendarMutationStatus.failed,
-          CalendarMutationStatus.created,
-        ]
-    )
-    #expect(results.map { $0.eventID } == ["event-雪's-table", nil, "event-after"])
+    #expect(results.map(\.inputIndex) == [0, 1, 2])
+    #expect(results.map(\.requestID) == ["雪's-table", "fails", "after"])
+    #expect(results.map(\.status) == [.created, .failed, .created])
+    #expect(results.map(\.eventID) == ["event-雪's-table", nil, "event-after"])
     #expect(results[1].errorCode == "TEST_OPERATION_FAILED")
     #expect(backend.createdRequests[0].location == nil)
     #expect(backend.createdRequests[1].location == "")
@@ -109,7 +96,7 @@ struct CalendarBatchMutationExecutorTests {
         return .deleted
       }
     }
-    let executor = CalendarBatchMutationExecutor { backend }
+    let executor = backend.executor()
     let requests = [
       Self.deleteRequest(id: "before", eventID: "event-before"),
       Self.deleteRequest(id: "fails", eventID: "event-fails", futureEvents: true),
@@ -120,24 +107,13 @@ struct CalendarBatchMutationExecutorTests {
     let results = try executor.deleteEvents(requests: requests)
 
     #expect(backend.prepareDeleteCallCount == 1)
-    #expect(backend.deleteCallCount == 4)
+    #expect(backend.deletedRequests.count == 4)
     #expect(backend.commitCallCount == 1)
     #expect(backend.discardCallCount == 0)
     #expect(backend.deletedRequests == requests)
-    #expect(results.map { $0.inputIndex } == [0, 1, 2, 3])
-    #expect(
-      results.map { $0.status }
-        == [
-          CalendarMutationStatus.deleted,
-          CalendarMutationStatus.failed,
-          CalendarMutationStatus.alreadyAbsent,
-          CalendarMutationStatus.deleted,
-        ]
-    )
-    #expect(results[0].eventID == "event-before")
-    #expect(results[1].eventID == nil)
-    #expect(results[2].eventID == "event-missing")
-    #expect(results[3].eventID == "event-after")
+    #expect(results.map(\.inputIndex) == [0, 1, 2, 3])
+    #expect(results.map(\.status) == [.deleted, .failed, .alreadyAbsent, .deleted])
+    #expect(results.map(\.eventID) == ["event-before", nil, "event-missing", "event-after"])
     #expect(results[1].errorCode == "TEST_OPERATION_FAILED")
     #expect(backend.deletedRequests[1].futureEvents)
     #expect(backend.deletedRequests[3].instanceStartMs == 42_000)
@@ -146,11 +122,7 @@ struct CalendarBatchMutationExecutorTests {
   @Test("Malformed items are isolated before the backend and all-invalid batches stay pure")
   func invalidItemsDoNotReachBackend() throws {
     let mixedBackend = FakeCalendarBatchMutationBackend()
-    var mixedFactoryCallCount = 0
-    let mixedExecutor = CalendarBatchMutationExecutor {
-      mixedFactoryCallCount += 1
-      return mixedBackend
-    }
+    let mixedExecutor = mixedBackend.executor()
     let mixedResults = try mixedExecutor.createExportEvents(
       calendarID: "calendar",
       timeZoneID: "UTC",
@@ -161,27 +133,17 @@ struct CalendarBatchMutationExecutorTests {
       ]
     )
 
-    #expect(mixedFactoryCallCount == 1)
+    #expect(mixedBackend.factoryCallCount == 1)
     #expect(mixedBackend.prepareCreateCallCount == 1)
-    #expect(mixedBackend.createCallCount == 1)
+    #expect(mixedBackend.createdRequests.count == 1)
     #expect(mixedBackend.commitCallCount == 1)
-    #expect(mixedBackend.createdRequests.map { $0.requestID } == ["valid"])
-    #expect(
-      mixedResults.map { $0.status }
-        == [
-          CalendarMutationStatus.failed, CalendarMutationStatus.created,
-          CalendarMutationStatus.failed,
-        ]
-    )
+    #expect(mixedBackend.createdRequests.map(\.requestID) == ["valid"])
+    #expect(mixedResults.map(\.status) == [.failed, .created, .failed])
     #expect(mixedResults[0].errorCode == "ERR_CALENDAR_INVALID_DATE_RANGE")
     #expect(mixedResults[2].errorCode == "ERR_CALENDAR_INVALID_DATE_RANGE")
 
     let invalidBackend = FakeCalendarBatchMutationBackend()
-    var invalidFactoryCallCount = 0
-    let invalidExecutor = CalendarBatchMutationExecutor {
-      invalidFactoryCallCount += 1
-      return invalidBackend
-    }
+    let invalidExecutor = invalidBackend.executor()
     let invalidCreateResults = try invalidExecutor.createExportEvents(
       calendarID: "calendar",
       timeZoneID: "UTC",
@@ -195,19 +157,13 @@ struct CalendarBatchMutationExecutorTests {
       Self.deleteRequest(id: "infinite", eventID: "event", instanceStartMs: .infinity),
     ])
 
-    #expect(invalidFactoryCallCount == 0)
+    #expect(invalidBackend.factoryCallCount == 0)
     #expect(invalidBackend.prepareCreateCallCount == 0)
     #expect(invalidBackend.prepareDeleteCallCount == 0)
-    #expect(invalidBackend.createCallCount == 0)
-    #expect(invalidBackend.deleteCallCount == 0)
-    #expect(
-      invalidCreateResults.map { $0.status }
-        == [CalendarMutationStatus.failed, CalendarMutationStatus.failed]
-    )
-    #expect(
-      invalidDeleteResults.map { $0.status }
-        == [CalendarMutationStatus.failed, CalendarMutationStatus.failed]
-    )
+    #expect(invalidBackend.createdRequests.count == 0)
+    #expect(invalidBackend.deletedRequests.count == 0)
+    #expect(invalidCreateResults.map(\.status) == [.failed, .failed])
+    #expect(invalidDeleteResults.map(\.status) == [.failed, .failed])
     #expect(invalidDeleteResults[0].errorCode == "ERR_CALENDAR_EVENT_ID_REQUIRED")
     #expect(invalidDeleteResults[1].errorCode == "ERR_CALENDAR_INVALID_INSTANCE_DATE")
   }
@@ -216,7 +172,7 @@ struct CalendarBatchMutationExecutorTests {
   func globalPreflightErrors() throws {
     let createBackend = FakeCalendarBatchMutationBackend()
     createBackend.prepareCreateError = CalendarBatchMutationTestError.invalidTimeZone
-    let createExecutor = CalendarBatchMutationExecutor { createBackend }
+    let createExecutor = createBackend.executor()
     let createResults = try createExecutor.createExportEvents(
       calendarID: "calendar",
       timeZoneID: "Not/AZone",
@@ -224,26 +180,43 @@ struct CalendarBatchMutationExecutorTests {
     )
 
     #expect(createBackend.prepareCreateCallCount == 1)
-    #expect(createBackend.createCallCount == 0)
+    #expect(createBackend.createdRequests.count == 0)
     #expect(createBackend.commitCallCount == 0)
-    #expect(createResults.map { $0.requestID } == ["one", "two"])
-    #expect(createResults.allSatisfy { $0.status == CalendarMutationStatus.failed })
+    #expect(createResults.map(\.requestID) == ["one", "two"])
+    #expect(createResults.allSatisfy { $0.status == .failed })
     #expect(createResults.allSatisfy { $0.errorCode == "TEST_INVALID_TIME_ZONE" })
 
     let deleteBackend = FakeCalendarBatchMutationBackend()
     deleteBackend.prepareDeleteError = CalendarBatchMutationTestError.denied
-    let deleteExecutor = CalendarBatchMutationExecutor { deleteBackend }
+    let deleteExecutor = deleteBackend.executor()
     let deleteResults = try deleteExecutor.deleteEvents(requests: [
       Self.deleteRequest(id: "one", eventID: "event-one"),
       Self.deleteRequest(id: "two", eventID: "event-two"),
     ])
 
     #expect(deleteBackend.prepareDeleteCallCount == 1)
-    #expect(deleteBackend.deleteCallCount == 0)
+    #expect(deleteBackend.deletedRequests.count == 0)
     #expect(deleteBackend.commitCallCount == 0)
-    #expect(deleteResults.map { $0.requestID } == ["one", "two"])
-    #expect(deleteResults.allSatisfy { $0.status == CalendarMutationStatus.failed })
+    #expect(deleteResults.map(\.requestID) == ["one", "two"])
+    #expect(deleteResults.allSatisfy { $0.status == .failed })
     #expect(deleteResults.allSatisfy { $0.errorCode == "TEST_ACCESS_DENIED" })
+  }
+
+  @Test("Invalid items retain their error when other items fail preflight")
+  func mixedPreflightFailures() throws {
+    let backend = FakeCalendarBatchMutationBackend()
+    backend.prepareDeleteError = CalendarBatchMutationTestError.denied
+    let results = try backend.executor().deleteEvents(requests: [
+      Self.deleteRequest(id: "first", eventID: "one"),
+      Self.deleteRequest(id: "invalid", eventID: ""),
+      Self.deleteRequest(id: "last", eventID: "two"),
+    ])
+    #expect(results.map(\.errorCode) == [
+      "TEST_ACCESS_DENIED", "ERR_CALENDAR_EVENT_ID_REQUIRED", "TEST_ACCESS_DENIED",
+    ])
+    #expect(backend.factoryCallCount == 1)
+    #expect(backend.prepareDeleteCallCount == 1)
+    #expect(backend.deletedRequests.isEmpty)
   }
 
   @Test("A failed batch commit invalidates only staged successes and discards pending state")
@@ -256,7 +229,7 @@ struct CalendarBatchMutationExecutorTests {
       }
       return "event-\(request.requestID)"
     }
-    let createResults = try CalendarBatchMutationExecutor { createBackend }
+    let createResults = try createBackend.executor()
       .createExportEvents(
         calendarID: "calendar",
         timeZoneID: "UTC",
@@ -269,17 +242,10 @@ struct CalendarBatchMutationExecutorTests {
 
     #expect(createBackend.commitCallCount == 1)
     #expect(createBackend.discardCallCount == 1)
+    #expect(createResults.map(\.status) == [.failed, .failed, .failed])
+    #expect(createResults.map(\.eventID) == [nil, nil, nil])
     #expect(
-      createResults.map { $0.status }
-        == [
-          CalendarMutationStatus.failed,
-          CalendarMutationStatus.failed,
-          CalendarMutationStatus.failed,
-        ]
-    )
-    #expect(createResults.map { $0.eventID } == [nil, nil, nil])
-    #expect(
-      createResults.map { $0.errorCode } == [
+      createResults.map(\.errorCode) == [
         "TEST_COMMIT_FAILED", "TEST_OPERATION_FAILED", "TEST_COMMIT_FAILED",
       ])
 
@@ -295,7 +261,7 @@ struct CalendarBatchMutationExecutorTests {
         return .deleted
       }
     }
-    let deleteResults = try CalendarBatchMutationExecutor { deleteBackend }
+    let deleteResults = try deleteBackend.executor()
       .deleteEvents(requests: [
         Self.deleteRequest(id: "deleted", eventID: "event-deleted"),
         Self.deleteRequest(id: "missing", eventID: "event-missing"),
@@ -304,17 +270,10 @@ struct CalendarBatchMutationExecutorTests {
 
     #expect(deleteBackend.commitCallCount == 1)
     #expect(deleteBackend.discardCallCount == 1)
+    #expect(deleteResults.map(\.status) == [.failed, .alreadyAbsent, .failed])
+    #expect(deleteResults.map(\.eventID) == [nil, "event-missing", nil])
     #expect(
-      deleteResults.map { $0.status }
-        == [
-          CalendarMutationStatus.failed,
-          CalendarMutationStatus.alreadyAbsent,
-          CalendarMutationStatus.failed,
-        ]
-    )
-    #expect(deleteResults.map { $0.eventID } == [nil, "event-missing", nil])
-    #expect(
-      deleteResults.map { $0.errorCode } == [
+      deleteResults.map(\.errorCode) == [
         "TEST_COMMIT_FAILED", nil, "TEST_OPERATION_FAILED",
       ])
   }
@@ -325,14 +284,14 @@ struct CalendarBatchMutationExecutorTests {
     createBackend.createHandler = { _ in
       throw CalendarBatchMutationTestError.operationFailed
     }
-    let createResults = try CalendarBatchMutationExecutor { createBackend }
+    let createResults = try createBackend.executor()
       .createExportEvents(
         calendarID: "calendar",
         timeZoneID: "UTC",
         requests: [Self.exportRequest(id: "fails")]
       )
 
-    #expect(createResults.map { $0.status } == [CalendarMutationStatus.failed])
+    #expect(createResults.map(\.status) == [.failed])
     #expect(createBackend.commitCallCount == 0)
     #expect(createBackend.discardCallCount == 0)
 
@@ -343,16 +302,13 @@ struct CalendarBatchMutationExecutorTests {
       }
       return .alreadyAbsent
     }
-    let deleteResults = try CalendarBatchMutationExecutor { deleteBackend }
+    let deleteResults = try deleteBackend.executor()
       .deleteEvents(requests: [
         Self.deleteRequest(id: "missing", eventID: "event-missing"),
         Self.deleteRequest(id: "fails", eventID: "event-fails"),
       ])
 
-    #expect(
-      deleteResults.map { $0.status }
-        == [CalendarMutationStatus.alreadyAbsent, CalendarMutationStatus.failed]
-    )
+    #expect(deleteResults.map(\.status) == [.alreadyAbsent, .failed])
     #expect(deleteBackend.commitCallCount == 0)
     #expect(deleteBackend.discardCallCount == 0)
   }
@@ -360,11 +316,7 @@ struct CalendarBatchMutationExecutorTests {
   @Test("Empty batches do not construct or preflight a backend")
   func emptyBatchesAreNoOps() throws {
     let backend = FakeCalendarBatchMutationBackend()
-    var backendFactoryCallCount = 0
-    let executor = CalendarBatchMutationExecutor {
-      backendFactoryCallCount += 1
-      return backend
-    }
+    let executor = backend.executor()
 
     let createResults = try executor.createExportEvents(
       calendarID: "calendar",
@@ -375,7 +327,7 @@ struct CalendarBatchMutationExecutorTests {
 
     #expect(createResults.isEmpty)
     #expect(deleteResults.isEmpty)
-    #expect(backendFactoryCallCount == 0)
+    #expect(backend.factoryCallCount == 0)
     #expect(backend.prepareCreateCallCount == 0)
     #expect(backend.prepareDeleteCallCount == 0)
     #expect(backend.commitCallCount == 0)

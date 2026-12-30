@@ -44,6 +44,25 @@ struct ProfilerArgumentsTests {
     #expect(arguments.previewCardRssSampleIntervalMilliseconds == 5)
   }
 
+  @Test("Caller values override defaults supplied by the Photos scripts")
+  func overrides() throws {
+    let args = try ProfilerArguments(commandLineArguments: [
+      "--mode", "thumbnail-scroll", "--scroll-iterations", "4", "--scroll-iterations", "8",
+    ])
+    #expect(args.thumbnailScrollIterations == 8)
+  }
+
+  @Test("Unrepresentable work and excessive decoded pixel counts fail before access")
+  func excessiveWork() {
+    for options in [
+      ["--iterations", "2", "--warmup", String(Int.max)],
+      ["--image-width", "4096", "--image-height", "4096"],
+      ["--scroll-width", "8192", "--scroll-height", "8192"],
+    ] {
+      #expect(throws: ProfilerArgumentsError.self) { try ProfilerArguments(commandLineArguments: options) }
+    }
+  }
+
   @Test("Preview-card mode and production-shaped card values parse")
   func previewCardValues() throws {
     let arguments = try ProfilerArguments(commandLineArguments: [

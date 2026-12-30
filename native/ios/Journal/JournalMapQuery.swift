@@ -24,8 +24,8 @@ enum JournalMapQuery {
     if fromVisits {
       // The restaurant-first covering index supplies both the grouping and confirmed count.
       source = """
-        (SELECT restaurantId,count(*) FILTER(WHERE status='confirmed') n
-         FROM visits WHERE restaurantId IS NOT NULL GROUP BY restaurantId HAVING n>0) v
+        (SELECT restaurantId,count(*) n FROM visits INDEXED BY idx_visits_restaurant_status_time
+         WHERE restaurantId IS NOT NULL AND status='confirmed' GROUP BY restaurantId) v
         CROSS JOIN michelin_restaurants m ON m.id=v.restaurantId
         """
     } else if width >= 270 && height >= 120 {
@@ -67,7 +67,8 @@ enum JournalMapQuery {
       ? ", cutoff AS MATERIALIZED (SELECT max(d) far FROM (SELECT dx*dx+dy*dy d FROM hits ORDER BY d LIMIT ?9))"
       : ""
     let nearest = prune ? "WHERE h.dx*h.dx+h.dy*h.dy<=(SELECT far FROM cutoff)" : ""
-    let rows = try db.rows(
+    var total = 0
+    let places = try db.rows(
       """
       WITH hits AS MATERIALIZED (
         SELECT m.rowid rid,min(abs(m.longitude-?5),360-abs(m.longitude-?5)) dx,
@@ -77,7 +78,7 @@ enum JournalMapQuery {
         WHERE \(JournalRead.active) AND m.latitude BETWEEN max(-90,?1) AND min(90,?2)
           AND m.longitude BETWEEN -180 AND 180 AND \(preciseLongitude)
           AND (m.datasetVersion GLOB 'catalog-v1-*' OR m.latestAwardYear>=?7)
-          AND m.award LIKE ?8 \(membership)
+          \(award == "All Awards" ? "" : "AND m.award LIKE ?8") \(membership)
       )\(cutoff)
       SELECT m.*,\(visitCount) visitCount,(SELECT count(*) FROM hits) total
       FROM hits h CROSS JOIN michelin_restaurants m ON m.rowid=h.rid
@@ -92,8 +93,12 @@ enum JournalMapQuery {
       [
         .real(south), .real(north), .real(west), .real(east), .real(longitude), .real(centerY),
         .integer(Int64(minimumYear)), .text(awardFilter), .integer(Int64(limit)),
-      ])
+      ]
+    ) { row in
+      if total == 0 { total = row.int("total") ?? 0 }
+      return JournalPlace(row)
+    }
     try Task.checkCancellation()
-    return (rows.map(JournalPlace.init), rows.first?.int("total") ?? 0)
+    return (places, total)
   }
 }

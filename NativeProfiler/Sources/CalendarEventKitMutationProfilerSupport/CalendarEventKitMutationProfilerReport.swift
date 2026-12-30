@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarEventKitMutationProfilerReport: Codable, Sendable {
   public struct Configuration: Codable, Sendable {
     public let eventCounts: [Int]

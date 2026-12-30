@@ -3,30 +3,38 @@ import SwiftUI
 
 extension JournalPlace {
   var websiteURL: URL? {
-    guard !website.isEmpty else { return nil }
-    let url = URL(string: website.contains("://") ? website : "https://" + website)
-    return ["https", "http"].contains(url?.scheme?.lowercased()) ? url : nil
+    let value = website.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: value.contains("://") ? value : "https://" + value),
+      url.host?.isEmpty == false, ["https", "http"].contains(url.scheme?.lowercased())
+    else { return nil }
+    return url
   }
   var phoneURL: URL? {
-    phone.isEmpty ? nil : URL(string: "tel:" + phone.filter { $0.isNumber || $0 == "+" })
+    let number = phone.filter { $0.isNumber || $0 == "+" }
+    return number.contains(where: \.isNumber) ? URL(string: "tel:" + number) : nil
   }
   func openInMaps() {
-    let item = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+    let item: MKMapItem
+    if #available(iOS 26, *) {
+      item = MKMapItem(location: mapLocation, address: nil)
+    } else {
+      item = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+    }
     item.name = name
     item.openInMaps()
   }
 }
 
 struct RestaurantInfoCard: View {
-  var place: JournalPlace
+  let place: JournalPlace
   let edit: () -> Void
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       VStack(alignment: .leading, spacing: 4) {
         Text(place.name).font(.largeTitle.bold())
-        if !place.cuisine.isEmpty {
-          let price = String(repeating: "$", count: max(0, min(place.price ?? 0, 5)))
-          Text(place.cuisine + (price.isEmpty ? "" : "   ·  " + price)).font(.subheadline)
+        let price = String(repeating: "$", count: max(0, min(place.price ?? 0, 5)))
+        if !place.cuisine.isEmpty || !price.isEmpty {
+          Text([place.cuisine, price].filter { !$0.isEmpty }.joined(separator: "   ·  ")).font(.subheadline)
             .foregroundStyle(PalateStyle.secondaryText)
         }
       }

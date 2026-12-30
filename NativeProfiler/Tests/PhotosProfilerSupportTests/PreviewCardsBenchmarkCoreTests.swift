@@ -77,10 +77,10 @@ struct PreviewCardsBenchmarkCoreTests {
 
   @Test("Mixed-media selection uses one video in each eight-asset stride")
   func mixedMediaSelection() {
-    let assets = PreviewCardsBenchmarkRunner.interleave(
-      imageIdentifiers: (0..<30).map { "image-\($0)" },
-      videoIdentifiers: (0..<4).map { "video-\($0)" },
-      limit: 24
+    let assets = RecentPhotoSample.interleave(
+      images: (0..<30).map { "image-\($0)" },
+      videos: (0..<4).map { "video-\($0)" },
+      limit: 24, videoStride: PreviewCardsBenchmarkRunner.targetVideoStride, firstVideo: 0
     )
 
     #expect(assets.count == 24)
@@ -88,6 +88,35 @@ struct PreviewCardsBenchmarkCoreTests {
     #expect(assets[0].mediaType == .video)
     #expect(assets[8].mediaType == .video)
     #expect(assets[16].mediaType == .video)
+  }
+
+  @Test("Scroll samples place videos last in a stride and fill missing media from the other list")
+  func sparseMixedMedia() {
+    func order(_ imageCount: Int, _ videoCount: Int, _ limit: Int) -> [ProfileAsset.MediaType] {
+      RecentPhotoSample.interleave(
+        images: (0..<imageCount).map { "image-\($0)" },
+        videos: (0..<videoCount).map { "video-\($0)" },
+        limit: limit, videoStride: 6, firstVideo: 5).map(\.mediaType)
+    }
+    #expect(order(9, 2, 7) == [.image, .image, .image, .image, .image, .video, .image])
+    #expect(order(1, 2, 7) == [.image, .video, .video])
+    #expect(order(0, 2, 1) == [.video])
+    #expect(order(2, 0, Int.max) == [.image, .image])
+  }
+
+  @Test("Card counts handle partial rotations and reject arithmetic overflow")
+  func requiredCounts() throws {
+    for count in 1...14 {
+      let total = (0..<12).reduce(0) { total, index in
+        total + PreviewCardsSamplePlan.arities(visibleCardCount: count, rotation: index % 3).reduce(0, +) * 2
+      }
+      #expect(try PreviewCardsSamplePlan.requiredIdentifierCount(visibleCardCount: count, iterations: 12) == total)
+    }
+    for (count, iterations) in [(Int.max, 12), (1, Int.max - Int.max % 12)] {
+      #expect(throws: PreviewCardsBenchmarkError.sampleSizeOverflow) {
+        try PreviewCardsSamplePlan.requiredIdentifierCount(visibleCardCount: count, iterations: iterations)
+      }
+    }
   }
 
   @Test("Planning rejects incomplete, duplicate, and imbalanced samples")
@@ -127,10 +156,10 @@ struct PreviewCardsBenchmarkCoreTests {
   @Test("Accumulator retains historical degraded-display timing semantics")
   func allStripRenderableTiming() throws {
     let target = try PhotoAssetThumbnailTarget(pixelWidth: 600, pixelHeight: 320)
-    let requests = ["one", "two"].map {
-      PreviewCardsAssetRequest(identifier: $0, target: target)
+    let requests = try ["one", "two"].map {
+      try PhotoAssetThumbnailRequestKey(assetIdentifier: $0, target: target)
     }
-    var accumulator = PreviewCardsMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requests: requests,
       cardCount: 1,
       displayDegradedImages: true
@@ -166,10 +195,10 @@ struct PreviewCardsBenchmarkCoreTests {
     let plan = try Self.plan()
     let run = try #require(plan.runs.first)
     let target = try PhotoAssetThumbnailTarget(pixelWidth: 400, pixelHeight: 320)
-    let requests = run.assignment.assets.map {
-      PreviewCardsAssetRequest(identifier: $0.identifier, target: target)
+    let requests = try run.assignment.assets.map {
+      try PhotoAssetThumbnailRequestKey(assetIdentifier: $0.identifier, target: target)
     }
-    var accumulator = PreviewCardsMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requests: requests,
       cardCount: run.assignment.cards.count,
       displayDegradedImages: true
@@ -177,7 +206,7 @@ struct PreviewCardsBenchmarkCoreTests {
     for (index, request) in requests.enumerated() {
       accumulator.record(
         .image(
-          identifier: request.identifier,
+          identifier: request.assetIdentifier,
           pixelWidth: 400,
           pixelHeight: 320,
           isDegraded: false
@@ -187,7 +216,7 @@ struct PreviewCardsBenchmarkCoreTests {
       if index == 0 {
         accumulator.record(
           .image(
-            identifier: request.identifier,
+            identifier: request.assetIdentifier,
             pixelWidth: 400,
             pixelHeight: 320,
             isDegraded: false
@@ -209,10 +238,10 @@ struct PreviewCardsBenchmarkCoreTests {
     let plan = try Self.plan()
     let run = try #require(plan.runs.first { $0.strategy == .photoAssetThumbnailStore })
     let target = try PhotoAssetThumbnailTarget(pixelWidth: 400, pixelHeight: 320)
-    let requests = run.assignment.assets.map {
-      PreviewCardsAssetRequest(identifier: $0.identifier, target: target)
+    let requests = try run.assignment.assets.map {
+      try PhotoAssetThumbnailRequestKey(assetIdentifier: $0.identifier, target: target)
     }
-    var accumulator = PreviewCardsMeasurementAccumulator(
+    var accumulator = ImageMeasurementAccumulator(
       requests: requests,
       cardCount: run.assignment.cards.count,
       displayDegradedImages: false
@@ -221,7 +250,7 @@ struct PreviewCardsBenchmarkCoreTests {
       if index == 0 {
         accumulator.record(
           .image(
-            identifier: request.identifier,
+            identifier: request.assetIdentifier,
             pixelWidth: 200,
             pixelHeight: 160,
             isDegraded: true
@@ -231,7 +260,7 @@ struct PreviewCardsBenchmarkCoreTests {
       }
       accumulator.record(
         .image(
-          identifier: request.identifier,
+          identifier: request.assetIdentifier,
           pixelWidth: 400,
           pixelHeight: 320,
           isDegraded: false
@@ -403,11 +432,10 @@ struct PreviewCardsBenchmarkCoreTests {
       storeMetricsAtTerminal: nil,
       storeMetricsAfterCleanup: nil,
       memory: .init(
-        PreviewCardsResidentMemorySampler.Snapshot(
+        ResidentMemorySampler.Snapshot(
           baselineBytes: 10_000,
-          allStripRenderableBytes: 10_100,
-          allFinalBytes: 10_200,
-          afterTeardownBytes: 10_050,
+          readings: [.allStripRenderable: 10_100, .allFinal: 10_200, .afterTeardown: 10_050],
+          nextVisibleTerminalSampledPeakBytes: nil,
           sampledPeakBytes: 10_300,
           sampleCount: 5
         )

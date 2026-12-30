@@ -4,18 +4,19 @@ struct JournalVisitsView: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(PalateStore.self) private var store
   @Environment(PhotoScanCoordinator.self) private var scan
-  @AppStorage("visitsFilter") private var filter = "all"
+  private typealias Filter = JournalRead.HistoryFilter
+  @AppStorage("visitsFilter") private var filter = Filter.all
   @State private var visits: [JournalVisitSummary] = []
-  @State private var counts: [String: Int] = [:]
-  @State private var pages = JournalPageWindow<String>()
+  @State private var counts: [Filter: Int] = [:]
+  @State private var pages = JournalPageWindow<Filter>()
   @State private var ahead = JournalPreviewWindow()
   @State private var detail: JournalReviewRoute?
   @State private var rescan = false
 
-  private var request: JournalPageWindow<String>.Request {
+  private var request: JournalPageWindow<Filter>.Request {
     pages.request(filter: filter, revision: store.revision)
   }
-  private var displayedFilter: String { pages.displayed?.filter ?? filter }
+  private var displayedFilter: Filter { pages.displayed?.filter ?? filter }
   private var more: Bool { visits.count < counts[displayedFilter, default: 0] }
 
   var body: some View {
@@ -35,10 +36,9 @@ struct JournalVisitsView: View {
             }.buttonStyle(.plain).accessibilityLabel("Go back")
             Text("All Visits").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
           }
-          if counts["all", default: 0] > 0 {
-            let options = ["all", "confirmed", "pending", "rejected", "food"]
+          if counts[.all, default: 0] > 0 {
             PalateFilterPills(
-              options: options,
+              options: Filter.allCases,
               selection: Binding(
                 get: { filter },
                 set: { value in
@@ -46,18 +46,18 @@ struct JournalVisitsView: View {
                   filter = value
                 }),
               label: { value in
-                "\(value == "food" ? "🍽️ Food" : value.capitalized) (\(counts[value, default: 0].formatted()))"
+                "\(value == .food ? "🍽️ Food" : value.rawValue.capitalized) (\(counts[value, default: 0].formatted()))"
               })
           }
           if let n = counts[displayedFilter], n > 0 {
-            Text("\(displayedFilter.uppercased()) VISITS (\(n.formatted()))")
+            Text("\(displayedFilter.rawValue.uppercased()) VISITS (\(n.formatted()))")
               .font(.footnote.weight(.semibold)).foregroundStyle(PalateStyle.muted)
               .accessibilityAddTraits(.isHeader)
           }
           if placeholder {
             HStack(spacing: 8) {
               ProgressView().controlSize(.small)
-              Text("Loading \(filter) visits…").font(.footnote).foregroundStyle(
+              Text("Loading \(filter.rawValue) visits…").font(.footnote).foregroundStyle(
                 PalateStyle.secondaryText)
             }
           }
@@ -114,15 +114,15 @@ struct JournalVisitsView: View {
                 requestNextPage(near: visits.count)
               }
           }
-        } else if visits.isEmpty && displayedFilter != "all" && counts["all", default: 0] > 0 {
+        } else if visits.isEmpty && displayedFilter != .all && counts[.all, default: 0] > 0 {
           ContentUnavailableView {
-            Text("No \(displayedFilter) visits")
+            Text("No \(displayedFilter.rawValue) visits")
           } description: {
             Text("Choose another filter to see more of your visit history.")
           } actions: {
-            Button("Show all visits") { filter = "all" }.buttonStyle(.bordered)
+            Button("Show all visits") { filter = .all }.buttonStyle(.bordered)
           }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-        } else if counts["all", default: 0] == 0 {
+        } else if counts[.all, default: 0] == 0 {
           ContentUnavailableView {
             Label("No Visits Found", systemImage: "photo.stack")
           } description: {
@@ -150,7 +150,7 @@ struct JournalVisitsView: View {
     pages.advance(near: index, loadedCount: visits.count, request: request)
   }
 
-  private func load(_ key: JournalPageWindow<String>.Request, refresh: Bool = false) async {
+  private func load(_ key: JournalPageWindow<Filter>.Request, refresh: Bool = false) async {
     guard !Task.isCancelled, key == request, let token = pages.begin(key, refresh: refresh) else {
       return
     }
@@ -163,7 +163,7 @@ struct JournalVisitsView: View {
         try Task.checkCancellation()
         let counts = needsCounts ? try JournalRead.historyCounts(db) : nil
         let rows = try JournalRead.history(
-          db, filter: key.filter.capitalized, after: after, limit: limit)
+          db, filter: key.filter, after: after, limit: limit)
         return (rows, counts)
       }
       try Task.checkCancellation()

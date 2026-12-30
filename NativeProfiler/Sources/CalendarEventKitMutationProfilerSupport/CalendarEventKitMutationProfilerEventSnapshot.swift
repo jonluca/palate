@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarEventKitMutationProfilerEventSnapshot: Equatable, Sendable {
   public let eventIdentifier: String
   public let semanticEvent: CalendarEventKitMutationProfilerSemanticEvent

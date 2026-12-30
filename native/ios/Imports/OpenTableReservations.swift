@@ -14,6 +14,13 @@ enum OpenTableReservations {
   private static let month =
     #"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"#
 
+  private static let dateSpan = try? NSRegularExpression(
+    pattern: #"^(\d+)\s*("# + month + #".+)$"#, options: .caseInsensitive)
+  private static let dayPattern = try? NSRegularExpression(
+    pattern: #"\b"# + month + #"\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b"#, options: .caseInsensitive)
+  private static let timePattern = try? NSRegularExpression(
+    pattern: #"\b(\d{1,2})(?::(\d{2}))?\s*([AP])\.?M\.?"#, options: .caseInsensitive)
+
   private static func dashboard(_ data: Data, firstPage: Bool) throws -> Page {
     let doc = try ReservationHTML(data)
     var result: [Card] = []
@@ -38,9 +45,7 @@ enum OpenTableReservations {
         let spans = doc.nodes(".//span", at: link).compactMap(doc.text)
         let name =
           doc.attribute("alt", on: doc.nodes(".//img[@alt]", at: link).first) ?? spans.first
-        let date = spans.lazy.compactMap {
-          ReservationFields.captures(#"^(\d+)\s*("# + month + #".+)$"#, $0)
-        }.first
+        let date = spans.lazy.compactMap { ReservationFields.captures(dateSpan, $0) }.first
         result.append(
           .init(
             detail: url, sourceID: id, restaurantID: item("rid"), name: name, dateText: date?[2],
@@ -83,13 +88,9 @@ enum OpenTableReservations {
       !name.isEmpty
     else { return nil }
     let dateText = card.dateText ?? detail ?? ""
-    guard
-      let day = ReservationFields.captures(
-        #"\b"# + month + #"\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b"#, dateText)
-    else { return nil }
-    let year = day[3].isEmpty ? String(Calendar.current.component(.year, from: .now)) : day[3]
-    let time = ReservationFields.captures(
-      #"\b(\d{1,2})(?::(\d{2}))?\s*([AP])\.?M\.?"#, detail ?? dateText)
+    guard let day = ReservationFields.captures(dayPattern, dateText) else { return nil }
+    let year = day[3].isEmpty ? String(Calendar(identifier: .gregorian).component(.year, from: .now)) : day[3]
+    let time = ReservationFields.captures(timePattern, detail ?? dateText)
     let clock =
       time.map { $0[1] + ":" + ($0[2].isEmpty ? "00" : $0[2]) + " " + $0[3].uppercased() + "M" }
       ?? "12:00 AM"
@@ -97,10 +98,7 @@ enum OpenTableReservations {
     guard let (date, local) = ReservationFields.wallDate(dayText, patterns: ["MMM d yyyy h:mm a"]),
       date <= .now.addingTimeInterval(86400)
     else { return nil }
-    let seats =
-      field("reservation-party-size").flatMap {
-        ReservationFields.captures(#"^(\d+)"#, $0).flatMap { Int($0[1]) }
-      } ?? card.seats
+    let seats = field("reservation-party-size").flatMap { Int($0.prefix(while: \.isNumber)) } ?? card.seats
     let restaurant = card.restaurantID ?? ReservationFields.hash(name + ":null:null")
     let profile = doc.flatMap { doc in
       doc.nodes("//a[@href]").lazy.compactMap { doc.attribute("href", on: $0) }
@@ -122,6 +120,7 @@ enum OpenTableReservations {
       let url = ReservationProvider.openTable.account.appending(queryItems: [
         .init(name: "page", value: String(count)), .init(name: "pageSize", value: "200"),
       ])
+      try Task.checkCancellation()
       let (data, status) = try await http.data(URLRequest(url: url))
       guard (200..<300).contains(status) else {
         throw StorageError("OpenTable could not load the dining dashboard.")

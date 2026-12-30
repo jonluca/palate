@@ -2,14 +2,17 @@ import Foundation
 
 enum InitialImagePreheatPlannerBenchmark {
   struct Configuration: Encodable {
-    let assetCount: Int
-    let windowSize: Int
-    let windowStep: Int
-    let windowCount: Int
-    let pixelWidth: Int
-    let pixelHeight: Int
-    let samples: Int
-    let warmupSamples: Int
+    var assetCount = 4_096
+    var windowSize = 48
+    var windowStep = 12
+    var windowCount = 128
+    var pixelWidth = 384
+    var pixelHeight = 480
+    var samples = 15
+    var warmupSamples = 3
+
+    // Safe after validation bounds the entry count and step.
+    var requiredAssets: Int { windowSize + (windowCount - 1) * windowStep }
   }
 
   struct TimingSummary: Encodable {
@@ -64,16 +67,7 @@ enum InitialImagePreheatPlannerBenchmark {
     }
   }
 
-  static let defaultConfiguration = Configuration(
-    assetCount: 4_096,
-    windowSize: 48,
-    windowStep: 12,
-    windowCount: 128,
-    pixelWidth: 384,
-    pixelHeight: 480,
-    samples: 15,
-    warmupSamples: 3
-  )
+  static let defaultConfiguration = Configuration()
 
   static let maximumAssetCount = 1_000_000
   static let maximumWindowEntries = 5_000_000
@@ -90,7 +84,7 @@ enum InitialImagePreheatPlannerBenchmark {
       pixelWidth: configuration.pixelWidth,
       pixelHeight: configuration.pixelHeight
     )
-    let keys = try (0..<configuration.assetCount).map { index in
+    let keys = try (0..<configuration.requiredAssets).map { index in
       try PhotoAssetThumbnailRequestKey(
         assetIdentifier: "synthetic-asset-\(index)",
         target: target,
@@ -108,7 +102,7 @@ enum InitialImagePreheatPlannerBenchmark {
       maximumEstimatedByteCount:
         maximumPixelCount * PhotoAssetThumbnailPreheatBudget.estimatedBytesPerPixel
     )
-    try validatePlannerModel(windows: windows, budget: budget)
+    try validatePlannerModel(windows: windows, step: configuration.windowStep, budget: budget)
 
     var fullMeasurements: [Double] = []
     var preheatMeasurements: [Double] = []
@@ -125,11 +119,7 @@ enum InitialImagePreheatPlannerBenchmark {
         preheat = measure(.overlappingPreheat, windows: windows, budget: budget)
         full = measure(.independentFullWindowStarts, windows: windows, budget: budget)
       }
-      try validate(
-        full: full,
-        preheat: preheat,
-        configuration: configuration
-      )
+      try validate(full: full, preheat: preheat, configuration: configuration)
 
       guard sampleIndex >= configuration.warmupSamples else {
         continue
@@ -164,19 +154,15 @@ enum InitialImagePreheatPlannerBenchmark {
       ),
       startOperationReductionRatio: Double(fullReference.starts) / Double(preheatReference.starts),
       notes: [
-        "This synthetic benchmark measures pure native planner CPU time and derived cache deltas; it does not call PhotoKit or measure image decoding.",
-        "The independent-full-window arm models issuing every requested start with fresh planner state; it does not model a stop-all call, so its zero stops are not comparable to the preheated arm's per-key stops.",
+        "Elapsed time covers the native planner and cache deltas for synthetic keys. PhotoKit and image decoding are excluded.",
+        "The independent arm resets planner state for every window. Its zero stops exclude stop-all calls.",
         "The preheated arm retains overlap and emits ordered per-key start and stop deltas.",
         "Arms are counterbalanced, inputs are identical, and correctness invariants are checked before results are emitted.",
       ]
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let data = try encoder.encode(report)
-    guard let json = String(data: data, encoding: .utf8) else {
-      throw BenchmarkError.invariantFailure("Failed to encode the benchmark report as UTF-8.")
-    }
-    print(json)
+    print(String(decoding: try encoder.encode(report), as: UTF8.self))
   }
 
   static var usage: String {
@@ -195,42 +181,27 @@ enum InitialImagePreheatPlannerBenchmark {
     """
   }
 
-  private static func parseConfiguration<S: Sequence>(_ arguments: S) throws -> Configuration?
-  where S.Element == String {
-    var values: [String: Int] = [:]
-    for argument in arguments {
-      if argument == "--help" || argument == "-h" {
-        return nil
-      }
-      if argument == "--" {
-        continue
-      }
-      let pieces = argument.split(separator: "=", maxSplits: 1).map(String.init)
+  private static func parseConfiguration(_ arguments: some Sequence<String>) throws -> Configuration? {
+    var configuration = defaultConfiguration
+    for argument in arguments where argument != "--" {
+      if argument == "--help" || argument == "-h" { return nil }
+      let pieces = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
       guard pieces.count == 2, pieces[0].hasPrefix("--"), let value = Int(pieces[1]) else {
         throw BenchmarkError.invalidArgument("Unknown or invalid argument: \(argument)")
       }
-      let name = String(pieces[0].dropFirst(2))
-      guard
-        [
-          "asset-count", "window-size", "window-step", "window-count", "pixel-width",
-          "pixel-height", "samples", "warmup",
-        ].contains(name)
-      else {
-        throw BenchmarkError.invalidArgument("Unknown option: --\(name)")
+      switch pieces[0] {
+      case "--asset-count": configuration.assetCount = value
+      case "--window-size": configuration.windowSize = value
+      case "--window-step": configuration.windowStep = value
+      case "--window-count": configuration.windowCount = value
+      case "--pixel-width": configuration.pixelWidth = value
+      case "--pixel-height": configuration.pixelHeight = value
+      case "--samples": configuration.samples = value
+      case "--warmup": configuration.warmupSamples = value
+      default: throw BenchmarkError.invalidArgument("Unknown option: \(pieces[0])")
       }
-      values[name] = value
     }
-
-    return Configuration(
-      assetCount: values["asset-count"] ?? defaultConfiguration.assetCount,
-      windowSize: values["window-size"] ?? defaultConfiguration.windowSize,
-      windowStep: values["window-step"] ?? defaultConfiguration.windowStep,
-      windowCount: values["window-count"] ?? defaultConfiguration.windowCount,
-      pixelWidth: values["pixel-width"] ?? defaultConfiguration.pixelWidth,
-      pixelHeight: values["pixel-height"] ?? defaultConfiguration.pixelHeight,
-      samples: values["samples"] ?? defaultConfiguration.samples,
-      warmupSamples: values["warmup"] ?? defaultConfiguration.warmupSamples
-    )
+    return configuration
   }
 
   private static func validate(_ configuration: Configuration) throws {
@@ -245,7 +216,7 @@ enum InitialImagePreheatPlannerBenchmark {
       configuration.warmupSamples >= 0
     else {
       throw BenchmarkError.invalidArgument(
-        "Counts and dimensions must be positive, warmup must be non-negative, and window step must not exceed window size."
+        "Use positive dimensions and counts, at least two windows, a nonnegative warmup, and a step within the window size."
       )
     }
     let (totalSamples, sampleOverflow) = configuration.samples.addingReportingOverflow(
@@ -274,14 +245,9 @@ enum InitialImagePreheatPlannerBenchmark {
         "Synthetic planner work per arm exceeds the bounded maximum of \(maximumTimedPlannerItemsPerArm) items."
       )
     }
-    let (shiftedCount, shiftOverflow) = (configuration.windowCount - 1)
-      .multipliedReportingOverflow(by: configuration.windowStep)
-    let (requiredAssetCount, assetOverflow) = configuration.windowSize.addingReportingOverflow(
-      shiftedCount
-    )
-    guard !shiftOverflow, !assetOverflow, requiredAssetCount <= configuration.assetCount else {
+    guard configuration.requiredAssets <= configuration.assetCount else {
       throw BenchmarkError.invalidArgument(
-        "Asset count must cover every non-wrapping shifted window (required: \(assetOverflow ? Int.max : requiredAssetCount))."
+        "Asset count must cover every non-wrapping shifted window (required: \(configuration.requiredAssets))."
       )
     }
   }
@@ -296,23 +262,13 @@ enum InitialImagePreheatPlannerBenchmark {
     var stops = 0
     var retained = 0
 
-    switch strategy {
-    case .independentFullWindowStarts:
-      for window in windows {
-        var planner = PhotoAssetThumbnailPreheatPlanner()
-        let delta = planner.transition(to: window, budget: budget, generation: 0)
-        starts += delta.starts.count
-        stops += delta.stops.count
-        retained += delta.retained.count
-      }
-    case .overlappingPreheat:
-      var planner = PhotoAssetThumbnailPreheatPlanner()
-      for window in windows {
-        let delta = planner.transition(to: window, budget: budget, generation: 0)
-        starts += delta.starts.count
-        stops += delta.stops.count
-        retained += delta.retained.count
-      }
+    var planner = PhotoAssetThumbnailPreheatPlanner()
+    for window in windows {
+      if strategy == .independentFullWindowStarts { planner = PhotoAssetThumbnailPreheatPlanner() }
+      let delta = planner.transition(to: window, budget: budget, generation: 0)
+      starts += delta.starts.count
+      stops += delta.stops.count
+      retained += delta.retained.count
     }
 
     let end = DispatchTime.now().uptimeNanoseconds
@@ -325,7 +281,7 @@ enum InitialImagePreheatPlannerBenchmark {
   }
 
   private static func validatePlannerModel(
-    windows: [[PhotoAssetThumbnailRequestKey]],
+    windows: [[PhotoAssetThumbnailRequestKey]], step: Int,
     budget: PhotoAssetThumbnailPreheatBudget
   ) throws {
     var preheatPlanner = PhotoAssetThumbnailPreheatPlanner()
@@ -345,14 +301,10 @@ enum InitialImagePreheatPlannerBenchmark {
       }
 
       let preheat = preheatPlanner.transition(to: window, budget: budget, generation: 0)
-      let previousKeySet = Set(previousWindow ?? [])
-      let currentKeySet = Set(window)
-      let expectedStarts = window.filter { !previousKeySet.contains($0) }
-      let expectedStops = (previousWindow ?? []).filter { !currentKeySet.contains($0) }
-      let expectedRetained = window.filter { previousKeySet.contains($0) }
-      guard preheat.starts == expectedStarts,
-        preheat.stops == expectedStops,
-        preheat.retained == expectedRetained,
+      let retained = previousWindow == nil ? 0 : window.count - step
+      guard preheat.starts.elementsEqual(window.dropFirst(retained)),
+        preheat.stops.elementsEqual((previousWindow ?? []).prefix(step)),
+        preheat.retained.elementsEqual(window.prefix(retained)),
         preheat.activeKeys == window
       else {
         throw BenchmarkError.invariantFailure(
@@ -388,19 +340,10 @@ enum InitialImagePreheatPlannerBenchmark {
   }
 
   private static func summarize(_ values: [Double]) -> TimingSummary {
-    let sorted = values.sorted()
+    let stats = SampleStatistics(values)
     return TimingSummary(
-      samplesMilliseconds: values,
-      minimumMilliseconds: sorted[0],
-      medianMilliseconds: percentile(sorted, fraction: 0.5),
-      p95Milliseconds: percentile(sorted, fraction: 0.95),
-      maximumMilliseconds: sorted[sorted.count - 1]
-    )
-  }
-
-  private static func percentile(_ sortedValues: [Double], fraction: Double) -> Double {
-    let rank = Int((Double(sortedValues.count - 1) * fraction).rounded(.up))
-    return sortedValues[rank]
+      samplesMilliseconds: values, minimumMilliseconds: stats.minimum,
+      medianMilliseconds: stats.median, p95Milliseconds: stats.p95, maximumMilliseconds: stats.maximum)
   }
 }
 

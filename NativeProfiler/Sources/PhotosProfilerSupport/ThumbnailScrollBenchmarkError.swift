@@ -1,6 +1,7 @@
 import Foundation
 
 public enum ThumbnailScrollBenchmarkError: Error, Equatable, Sendable {
+  case identifierInReport
   case invalidGrid
   case iterationsMustBeMultipleOfFour
   case sampleSizeOverflow
@@ -13,6 +14,8 @@ public enum ThumbnailScrollBenchmarkError: Error, Equatable, Sendable {
 extension ThumbnailScrollBenchmarkError: LocalizedError {
   public var errorDescription: String? {
     switch self {
+    case .identifierInReport:
+      return "A raw Photos identifier appeared in a thumbnail-scroll measurement. Report withheld."
     case .invalidGrid:
       return "Thumbnail-scroll grid dimensions and window counts must be positive."
     case .iterationsMustBeMultipleOfFour:

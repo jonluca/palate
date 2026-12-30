@@ -1,15 +1,12 @@
 import AppKit
 import Foundation
+import ProfilerCore
 import PhotosProfilerSupport
 
 @main
 struct PalatePhotosProfilerMain {
+  @MainActor
   static func main() async {
-    await MainActor.run {
-      _ = NSApplication.shared
-      NSApp.setActivationPolicy(.accessory)
-    }
-
     do {
       let commandLineArguments = Array(CommandLine.arguments.dropFirst())
       if commandLineArguments.count == 1,
@@ -17,16 +14,21 @@ struct PalatePhotosProfilerMain {
         argument.hasPrefix("--change-scan-database=")
       {
         let databasePath = String(argument.dropFirst("--change-scan-database=".count))
+        guard !databasePath.isEmpty else {
+          throw ProfilerArgumentsError.missingValue(option: "--change-scan-database")
+        }
+        NSApplication.shared.setActivationPolicy(.accessory)
         let report = try await PhotoLibraryChangeBenchmarkRunner().run(databasePath: databasePath)
         print(try ProfilerJSONEncoder.string(for: report))
         return
       }
-      let arguments = try ProfilerArguments(commandLineArguments: Array(CommandLine.arguments.dropFirst()))
+      let arguments = try ProfilerArguments(commandLineArguments: commandLineArguments)
       if arguments.showHelp {
         print(ProfilerArguments.usage)
         return
       }
 
+      NSApplication.shared.setActivationPolicy(.accessory)
       let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.jonluca.palate.photos-profiler"
       let report = try await PhotosProfilerRunner().run(
         arguments: arguments,
@@ -34,24 +36,11 @@ struct PalatePhotosProfilerMain {
       )
       print(try ProfilerJSONEncoder.string(for: report))
     } catch {
-      let authorizationStatus: String?
+      var authorizationStatus: String?
       if case PhotosProfilerError.photoLibraryAccessUnavailable(let status) = error {
         authorizationStatus = status
-      } else {
-        authorizationStatus = nil
       }
-
-      let failure = ProfilerFailureReport(
-        errorType: String(reflecting: type(of: error)),
-        message: error.localizedDescription,
-        authorizationStatus: authorizationStatus
-      )
-      if let json = try? ProfilerJSONEncoder.string(for: failure) {
-        print(json)
-      } else {
-        print("{\"schemaVersion\":1,\"status\":\"error\",\"message\":\"Failed to encode profiler error\"}")
-      }
-      Foundation.exit(EXIT_FAILURE)
+      ReportJSON.fail(ProfilerFailure(error, authorizationStatus: authorizationStatus))
     }
   }
 }

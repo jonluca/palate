@@ -4,6 +4,7 @@ import Foundation
 /// Small read-only wrapper over the system HTML parser. XPath expressions are constants.
 final class ReservationHTML {
   private let document: htmlDocPtr
+  private let context: xmlXPathContextPtr
 
   init(_ data: Data) throws {
     guard data.count <= Int(Int32.max),
@@ -15,15 +16,21 @@ final class ReservationHTML {
               | HTML_PARSE_COMPACT.rawValue))
       })
     else { throw StorageError("The reservation page could not be read.") }
+    guard let context = xmlXPathNewContext(doc) else {
+      xmlFreeDoc(doc)
+      throw StorageError("The reservation page could not be read.")
+    }
     document = doc
+    self.context = context
   }
 
-  deinit { xmlFreeDoc(document) }
+  deinit {
+    xmlXPathFreeContext(context)
+    xmlFreeDoc(document)
+  }
 
   func nodes(_ expression: String, at node: xmlNodePtr? = nil) -> [xmlNodePtr] {
-    guard let context = xmlXPathNewContext(document) else { return [] }
-    defer { xmlXPathFreeContext(context) }
-    if let node { context.pointee.node = node }
+    context.pointee.node = node
     guard let result = xmlXPathEvalExpression(expression, context) else { return [] }
     defer { xmlXPathFreeObject(result) }
     guard let set = result.pointee.nodesetval, let nodes = set.pointee.nodeTab else { return [] }

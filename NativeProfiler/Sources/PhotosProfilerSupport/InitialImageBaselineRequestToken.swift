@@ -4,49 +4,29 @@ import Foundation
 final class InitialImageBaselineRequestToken: @unchecked Sendable {
   private let lock = NSLock()
   private let imageManager: PHImageManager
-  private var requestId: PHImageRequestID?
+  private var requestID: PHImageRequestID?
   private var cancelled = false
 
   init(imageManager: PHImageManager) {
     self.imageManager = imageManager
   }
 
-  func assign(requestId: PHImageRequestID) {
-    let shouldCancel: Bool
-    lock.lock()
-    if cancelled {
-      shouldCancel = true
-    } else {
-      self.requestId = requestId
-      shouldCancel = false
-    }
-    lock.unlock()
+  var isCancelled: Bool { lock.withLock { cancelled } }
 
-    if shouldCancel {
-      imageManager.cancelImageRequest(requestId)
+  func assign(_ id: PHImageRequestID) {
+    let cancel = lock.withLock {
+      if !cancelled { requestID = id }
+      return cancelled
     }
+    if cancel { imageManager.cancelImageRequest(id) }
   }
 
   func cancel() {
-    let requestId: PHImageRequestID?
-    lock.lock()
-    if cancelled {
-      requestId = nil
-    } else {
+    let id = lock.withLock {
       cancelled = true
-      requestId = self.requestId
-      self.requestId = nil
+      defer { requestID = nil }
+      return requestID
     }
-    lock.unlock()
-
-    if let requestId {
-      imageManager.cancelImageRequest(requestId)
-    }
-  }
-
-  var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return cancelled
+    if let id { imageManager.cancelImageRequest(id) }
   }
 }

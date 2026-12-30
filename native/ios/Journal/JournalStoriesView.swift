@@ -2,20 +2,22 @@ import SwiftUI
 
 struct JournalStoriesView: View {
   enum Kind { case overview, michelin, places, habits, deepDive }
-  struct Story: Identifiable {
+  struct Story {
     let kind: Kind
     let title: String
     let icon: String
     let color: Color
-    var id: String { title }
   }
   @Environment(\.dismiss) private var dismiss
   @Environment(\.colorScheme) private var scheme
   let stats: JournalStats
   let year: Int
   @State private var index = 0
-  @State private var sharedImage: UIImage?
-  @State private var sharing = false
+  private struct SharedImage: Identifiable {
+    let id = UUID()
+    let image: UIImage
+  }
+  @State private var sharedImage: SharedImage?
   @State private var error: String?
   private var slides: [Story] {
     var result = [
@@ -76,11 +78,8 @@ struct JournalStoriesView: View {
           }.accessibilityLabel(stories[i].title)
         }
       }
-    }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error)).sheet(
-      isPresented: $sharing
-    ) {
-      if let sharedImage { JournalShareView(image: sharedImage) }
-    }
+    }.padding(.vertical, 8).modifier(JournalErrorModifier(message: $error))
+      .sheet(item: $sharedImage) { JournalShareView(item: $0.image) }
   }
 
   private func share(_ story: Story) {
@@ -88,8 +87,10 @@ struct JournalStoriesView: View {
       .fixedSize(horizontal: false, vertical: true).environment(\.colorScheme, scheme)
     let renderer = ImageRenderer(content: poster)
     renderer.scale = 3
-    sharedImage = renderer.uiImage
-    sharing = sharedImage != nil
-    if !sharing { error = "Could not generate this story image. Please try again." }
+    if let image = renderer.uiImage {
+      sharedImage = SharedImage(image: image)
+    } else {
+      error = "Could not generate this story image. Please try again."
+    }
   }
 }

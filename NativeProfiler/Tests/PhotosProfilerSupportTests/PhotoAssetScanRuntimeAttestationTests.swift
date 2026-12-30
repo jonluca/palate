@@ -25,7 +25,7 @@ struct PhotoAssetScanRuntimeAttestationTests {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
     try Data("stale".utf8).write(to: temporary.fileURL)
-    let environment = temporary.environment(
+    let environment = temporary.scanEnvironment(
       runID: "photo-run-incremental",
       configuredStrategy: "incremental"
     )
@@ -64,7 +64,7 @@ struct PhotoAssetScanRuntimeAttestationTests {
   func fullFallbackOverwritesIncrementalSelection() throws {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
-    let environment = temporary.environment(
+    let environment = temporary.scanEnvironment(
       runID: "photo-run-fallback",
       configuredStrategy: "incremental"
     )
@@ -118,7 +118,7 @@ struct PhotoAssetScanRuntimeAttestationTests {
   func recordsNativeDefault() throws {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
-    let environment = temporary.environment(runID: "photo-run-default")
+    let environment = temporary.scanEnvironment(runID: "photo-run-default")
 
     try PhotoAssetScanRuntimeAttestation.writeIfRequested(
       selectedScanImplementation: .databaseBacked,
@@ -180,7 +180,7 @@ struct PhotoAssetScanRuntimeAttestationTests {
   func rejectsInvalidMetrics() throws {
     let temporary = try TemporaryAttestationFile()
     defer { temporary.remove() }
-    let environment = temporary.environment(runID: "invalid-counts")
+    let environment = temporary.scanEnvironment(runID: "invalid-counts")
 
     #expect(throws: PhotoAssetScanRuntimeAttestation.ValidationError.invalidMetrics) {
       try PhotoAssetScanRuntimeAttestation.writeIfRequested(
@@ -233,38 +233,5 @@ struct PhotoAssetScanRuntimeAttestationTests {
 
   private func decodePayload(at url: URL) throws -> Payload {
     try JSONDecoder().decode(Payload.self, from: Data(contentsOf: url))
-  }
-
-  private struct TemporaryAttestationFile {
-    let directoryURL: URL
-    let fileURL: URL
-
-    init() throws {
-      directoryURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent(UUID().uuidString, isDirectory: true)
-      fileURL = directoryURL.appendingPathComponent("attestation.json")
-      try FileManager.default.createDirectory(
-        at: directoryURL,
-        withIntermediateDirectories: false
-      )
-    }
-
-    func environment(
-      runID: String,
-      configuredStrategy: String? = nil
-    ) -> [String: String] {
-      var environment = [
-        PhotoAssetScanRuntimeAttestation.validationRunIDEnvironmentKey: runID,
-        PhotoAssetScanRuntimeAttestation.validationAttestationPathEnvironmentKey: fileURL.path,
-      ]
-      if let configuredStrategy {
-        environment[PhotoAssetScanStrategy.environmentKey] = configuredStrategy
-      }
-      return environment
-    }
-
-    func remove() {
-      try? FileManager.default.removeItem(at: directoryURL)
-    }
   }
 }

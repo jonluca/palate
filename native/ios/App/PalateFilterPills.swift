@@ -1,9 +1,9 @@
 import SwiftUI
 
-struct PalateFilterPills: View {
-  let options: [String]
-  @Binding var selection: String
-  var label: (String) -> String = { $0 }
+struct PalateFilterPills<Option: Hashable>: View {
+  let options: [Option]
+  @Binding var selection: Option
+  var label: (Option) -> String = { String(describing: $0) }
 
   var body: some View {
     ScrollView(.horizontal) {

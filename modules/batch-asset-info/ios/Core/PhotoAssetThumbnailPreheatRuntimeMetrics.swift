@@ -1,25 +1,14 @@
-public struct PhotoAssetThumbnailPreheatRuntimeMetrics: Equatable, Sendable {
-  public static let zero = PhotoAssetThumbnailPreheatRuntimeMetrics(
-    updateCount: 0,
-    startedKeyCount: 0,
-    stoppedKeyCount: 0,
-    retainedKeyCount: 0,
-    fetchIdentifierCount: 0,
-    cacheStartCallCount: 0,
-    cacheStopCallCount: 0,
-    cacheStopAllCount: 0,
-    activeKeyCount: 0,
-    pendingKeyCount: 0
-  )
+public struct PhotoAssetThumbnailPreheatRuntimeMetrics: Encodable, Equatable, Sendable {
+  public static let zero = Self()
 
-  public let updateCount: Int
-  public let startedKeyCount: Int
-  public let stoppedKeyCount: Int
-  public let retainedKeyCount: Int
-  public let fetchIdentifierCount: Int
-  public let cacheStartCallCount: Int
-  public let cacheStopCallCount: Int
-  public let cacheStopAllCount: Int
-  public let activeKeyCount: Int
-  public let pendingKeyCount: Int
+  public internal(set) var updateCount = 0
+  public internal(set) var startedKeyCount = 0
+  public internal(set) var stoppedKeyCount = 0
+  public internal(set) var retainedKeyCount = 0
+  public internal(set) var fetchIdentifierCount = 0
+  public internal(set) var cacheStartCallCount = 0
+  public internal(set) var cacheStopCallCount = 0
+  public internal(set) var cacheStopAllCount = 0
+  public internal(set) var activeKeyCount = 0
+  public internal(set) var pendingKeyCount = 0
 }

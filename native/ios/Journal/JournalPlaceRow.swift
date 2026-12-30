@@ -2,10 +2,9 @@ import SwiftUI
 
 struct JournalPlaceRow: View {
   let place: JournalPlace
-  var visible: ((CGSize) -> Void)? = nil
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      JournalPhotoStrip(ids: place.preview, height: 128, visible: visible)
+      JournalPhotoStrip(ids: place.preview, height: 128)
       HStack(alignment: .firstTextBaseline) {
         Text(place.name).font(.headline)
         if !place.award.isEmpty {
@@ -20,9 +19,9 @@ struct JournalPlaceRow: View {
             .padding(.vertical, 4).background(.quaternary, in: .capsule)
         }
       }
-      if let date = place.lastVisit {
+      if let date = place.lastVisitLabel {
         HStack {
-          Text("Last visit \(date.formatted(date:.abbreviated,time:.omitted))")
+          Text("Last visit \(date)")
           if let badge = place.visitedAwardBadge { Text("· Visited at \(badge)") }
         }.font(.footnote).foregroundStyle(.secondary)
       } else if !place.cuisine.isEmpty || !place.location.isEmpty {

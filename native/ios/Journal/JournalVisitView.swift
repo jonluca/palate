@@ -34,8 +34,8 @@ private struct JournalVisitContent: View {
   @Environment(PalateStore.self) private var store
   @Environment(\.dismiss) private var dismiss
   let id: String
-  var initialPhotoIndex: Int? = nil
-  var initialAssetID: String? = nil
+  let initialPhotoIndex: Int?
+  let initialAssetID: String?
   @State private var details: JournalVisitDetails?
   private var visit: JournalVisit? { details?.visit }
   private var ids: [String] { details?.ids ?? [] }
@@ -54,7 +54,7 @@ private struct JournalVisitContent: View {
   @State private var loadedRevision: Int?
   @State private var loadFailed = false
   @State private var saving = false
-  @State private var editingNotes = false
+  @State private var originalNotes: String?
   @State private var locality: String?
   @FocusState private var notesFocused: Bool
   @State private var error: String?
@@ -111,7 +111,7 @@ private struct JournalVisitContent: View {
             HStack(spacing: 20) {
               Button {
                 mutate(success: "Visit returned to review") {
-                  try JournalWrite.status($0, v.id, "pending")
+                  try JournalWrite.reset($0, visit: v)
                 }
               } label: {
                 Label("Reset to Pending", systemImage: "arrow.clockwise")
@@ -137,7 +137,7 @@ private struct JournalVisitContent: View {
               if details.unscanned > 0 {
                 VStack(alignment: .leading, spacing: 8) {
                   Label("Food Detection", systemImage: "viewfinder").font(.subheadline)
-                  PhotoVisitAnalysisButton(visitID: v.id)
+                  PhotoVisitAnalysisButton(visitID: v.id, canScan: details.canScan)
                   Text("\(details.unscanned) of \(ids.count) photos haven't been scanned for food")
                     .font(
                       .caption
@@ -203,17 +203,8 @@ private struct JournalVisitContent: View {
           locality = cached as String
           return
         }
-        guard
-          let mark = try? await CLGeocoder().reverseGeocodeLocation(
-            .init(latitude: v.latitude, longitude: v.longitude)
-          ).first, !Task.isCancelled
-        else { return }
-        let parts = [
-          mark.subAdministrativeArea ?? mark.thoroughfare ?? mark.subLocality,
-          mark.locality ?? mark.administrativeArea,
-        ].compactMap { $0 }.filter { !$0.isEmpty }
-        let name = parts.isEmpty ? mark.country : parts.joined(separator: ", ")
-        if let name {
+        let location = CLLocation(latitude: v.latitude, longitude: v.longitude)
+        if let name = await JournalNearby.locality(location), !Task.isCancelled {
           Self.locationNames.setObject(name as NSString, forKey: key)
           locality = name
         }
@@ -223,7 +214,7 @@ private struct JournalVisitContent: View {
         PalateReporting.screen("visit")
         PalateReporting.event("visit_viewed")
       }
-      .task(id: [String(labelDetails), String(store.revision)]) {
+      .task(id: labelDetails ? store.revision : nil) {
         if labelDetails { await loadLabels() }
       }
       .task(id: visit.flatMap { $0.status == "pending" ? [$0.start, $0.end] : nil }) {
@@ -287,7 +278,7 @@ private struct JournalVisitContent: View {
       .modifier(JournalErrorModifier(message: $error))
   }
   private func mutate(
-    leave: Bool = false, event: String? = nil, success: String? = nil,
+    leave: Bool = false, event: String? = nil, success: String? = nil, onSave: (() -> Void)? = nil,
     _ body: @escaping @Sendable (SQLiteConnection) throws -> Void
   ) {
     guard !saving else { return }
@@ -296,6 +287,7 @@ private struct JournalVisitContent: View {
       defer { saving = false }
       do {
         try await store.database.write(body)
+        onSave?()
         store.changed()
         if let event { PalateReporting.event(event) }
         if let success { feedback = success }
@@ -312,7 +304,6 @@ private struct JournalVisitContent: View {
       let loaded = try await store.database.read { try JournalVisitDetails.load($0, id: id) }
       try Task.checkCancellation()
       guard revision == store.revision else { return }
-      if visit == nil || notes == visit?.notes { notes = loaded?.visit.notes ?? "" }
       details = loaded
       loadedRevision = revision
     } catch {
@@ -342,9 +333,10 @@ private struct JournalVisitContent: View {
           """, [.text(visitID)]
         ) { row in
           try Task.checkCancellation()
+          let detected = row.int("foodDetected") == 1
           for item in decode(row, "foodLabels") {
             foodNames.insert(item.label.lowercased())
-            if row.int("foodDetected") == 1 {
+            if detected {
               if food[item.label] == nil { foodOrder.append(item.label) }
               food[item.label] = max(food[item.label] ?? item.confidence, item.confidence)
             }
@@ -356,7 +348,7 @@ private struct JournalVisitContent: View {
         }
         func formatted(_ order: [String], _ values: [String: Double], limit: Int) -> [String] {
           order.sorted { (values[$0] ?? 0) > (values[$1] ?? 0) }.prefix(limit).map {
-            "\($0) \(Int(((values[$0] ?? 0)*100).rounded()))%"
+            "\($0) \(Int((min(1, max(0, values[$0] ?? 0)) * 100).rounded()))%"
           }
         }
         return (
@@ -380,6 +372,7 @@ private struct JournalVisitContent: View {
     if count > 0 { return "\(count) Michelin \(count == 1 ? "Star" : "Stars")" }
     if text.localizedCaseInsensitiveContains("bib") { return "Bib Gourmand" }
     if text.localizedCaseInsensitiveContains("selected") { return "Michelin Selected" }
+    if text.localizedCaseInsensitiveContains("green star") { return "Michelin Green Star" }
     return nil
   }
   private func dateLabel(_ v: JournalVisit) -> String {
@@ -389,7 +382,10 @@ private struct JournalVisitContent: View {
       date.timeZone = zone
       hour.timeZone = zone
     }
-    return "\(v.start.formatted(date)) · \(v.start.formatted(hour)) – \(v.end.formatted(hour))"
+    let day = v.start.formatted(date)
+    guard !v.allDay else { return day }
+    let start = day + " · " + v.start.formatted(hour)
+    return v.start == v.end ? start : start + " – " + v.end.formatted(hour)
   }
   private func calendarCard(_ v: JournalVisit) -> some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -464,7 +460,7 @@ private struct JournalVisitContent: View {
       HStack(spacing: 12) {
         Button {
           mutate(leave: true, event: "visit_rejected") {
-            try JournalWrite.status($0, v.id, "rejected")
+            try JournalWrite.reject($0, id: v.id)
           }
         } label: {
           Text("Not a Visit").frame(maxWidth: .infinity)
@@ -494,39 +490,25 @@ private struct JournalVisitContent: View {
   }
   private func notesCard(_ v: JournalVisit) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if editingNotes {
+      if let original = originalNotes {
+        let value = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         Label("Notes", systemImage: "note.text").font(.footnote).foregroundStyle(.orange)
         TextField("Add notes about this visit...", text: $notes, axis: .vertical).lineLimit(4...12)
           .disabled(saving).focused($notesFocused).padding(8).background(
             .secondary.opacity(0.1), in: .rect(cornerRadius: 8))
         HStack {
-          Button("Cancel") {
-            notes = v.notes
-            editingNotes = false
-          }.disabled(saving)
+          Button("Cancel") { originalNotes = nil }.disabled(saving)
           Spacer()
           Button(saving ? "Saving..." : "Save") {
-            let value = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            saving = true
-            Task {
-              defer { saving = false }
-              do {
-                try await store.database.write {
-                  try $0.execute(
-                    "UPDATE visits SET notes=?,updatedAt=? WHERE id=?",
-                    [JournalWrite.optional(value), JournalWrite.now, .text(v.id)])
-                }
-                notes = value
-                editingNotes = false
-                store.changed()
-              } catch { self.error = error.localizedDescription }
+            mutate(onSave: { originalNotes = nil }) {
+              try JournalWrite.saveNotes($0, visitID: v.id, original: original, value: value)
             }
-          }.disabled(saving || notes.trimmingCharacters(in: .whitespacesAndNewlines) == v.notes)
+          }.disabled(saving || value == original)
         }.buttonStyle(.bordered)
       } else {
         Button {
           notes = v.notes
-          editingNotes = true
+          originalNotes = v.notes
           notesFocused = true
         } label: {
           VStack(alignment: .leading, spacing: 7) {

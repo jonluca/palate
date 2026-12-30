@@ -8,35 +8,23 @@ actor GuideUpdates {
   private var lastCheck = Date.distantPast
   private var lastAttempt = Date.distantPast
 
-  private struct Manifest: Decodable {
-    struct Artifact: Decodable {
-      let byteLength: Int
-      let sha256, url: String
-    }
-    let schemaVersion: Int
-    let version, publishedAt: String
-    let artifact: Artifact
-  }
   private struct Plan: Decodable {
     let schemaVersion: Int
     let fromVersion, toVersion, mode: String
     let patches: [GuideDelta.Step]
   }
 
-  private func isHash(_ value: String) -> Bool {
-    value.utf8.count == 64
-      && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-  }
   private func download(_ path: String) async throws -> URL {
     let (location, response) = try await URLSession.shared.download(
       from: origin.appendingPathComponent(path))
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      try? FileManager.default.removeItem(at: location)
       throw URLError(.badServerResponse)
     }
     return location
   }
 
-  private func patched(from: String, base: URL, target: Manifest, staging: URL) async throws -> URL
+  private func patched(from: String, base: URL, target: GuideRelease, staging: URL) async throws -> URL
   {
     var parts = URLComponents(
       url: origin.appendingPathComponent("v1/catalog/updates"), resolvingAgainstBaseURL: false)!
@@ -55,8 +43,8 @@ actor GuideUpdates {
     var seen: Set<String> = [from]
     var budget = target.artifact.byteLength
     for step in plan.patches {
-      guard step.format == "palate-delta-v1", step.fromVersion == hash, isHash(step.toVersion),
-        isHash(step.sha256),
+      guard step.format == "palate-delta-v1", step.fromVersion == hash, GuideRelease.isHash(step.toVersion),
+        GuideRelease.isHash(step.sha256),
         seen.insert(step.toVersion).inserted, step.byteLength > 76, step.byteLength < budget,
         (1...Int(UInt32.max)).contains(step.targetByteLength),
         step.url == "/v1/catalog/patches/\(hash)/\(step.toVersion)/\(step.sha256).bin"
@@ -92,11 +80,8 @@ actor GuideUpdates {
     guard fm.fileExists(atPath: dir.path) else { return }
     for file in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
       let name = file.lastPathComponent
-      let otherEdition =
-        name.hasPrefix("catalog-v1-") && file.pathExtension == "sqlite"
-        && isHash(
-          String(file.deletingPathExtension().lastPathComponent.dropFirst("catalog-v1-".count)))
-        && name != version + ".sqlite"
+      let otherEdition = file.pathExtension == "sqlite" && name != version + ".sqlite"
+        && GuideRelease.isDataset(file.deletingPathExtension().lastPathComponent)
       if otherEdition || UUID(uuidString: name) != nil { try? fm.removeItem(at: file) }
     }
   }
@@ -110,14 +95,13 @@ actor GuideUpdates {
 
   private func update(_ store: PalateStore) async throws {
     let active = try await store.database.catalogVersion()
-    let directory = URL.documentsDirectory.appending(
-      path: "michelin-catalog", directoryHint: .isDirectory)
+    let directory = await store.database.catalogDirectory
     if !cleaned {
       excludeGuideFromBackup(directory)
       try cleanDirectory(directory, keeping: active)
       cleaned = true
     }
-    let oldHash = String(active.dropFirst("catalog-v1-".count))
+    let oldHash = String(active.dropFirst(GuideRelease.prefix.count))
     let defaults = UserDefaults.standard
     var request = URLRequest(
       url: origin.appendingPathComponent("v1/catalog/manifest"),
@@ -134,31 +118,19 @@ actor GuideUpdates {
       return
     }
     guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
-    let next = try JSONDecoder().decode(Manifest.self, from: data)
-    guard next.schemaVersion == 1, isHash(next.version), next.artifact.sha256 == next.version,
-      next.artifact.url == "/v1/catalog/releases/\(next.version).sqlite",
-      (1...Int(UInt32.max)).contains(next.artifact.byteLength)
-    else { throw GuideDelta.Failure.invalidRelease }
-    let format = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-    guard let published = try? Date(next.publishedAt, strategy: format) else {
-      throw GuideDelta.Failure.invalidRelease
-    }
-    let priorDate = try await store.database.read { db in
-      try db.rows(
-        "SELECT json_extract(value,'$.publishedAt') AS day FROM app_metadata WHERE key='michelin_catalog_receipt'"
-      ).first?.string("day")
-    }
-    if let priorDate, let prior = try? Date(priorDate, strategy: format), published < prior {
+    let next = try GuideRelease.decode(data)
+    let receipt = next.receipt(etag: http.value(forHTTPHeaderField: "ETag"))
+    let prior = try await store.database.read { try PalateDatabase.receipt($0, version: active)?.publication }
+    if let prior, let published = receipt.publication, published < prior {
       lastCheck = .now
       return
     }
-    let version = "catalog-v1-" + next.version
+    let version = next.datasetVersion
     if version != active {
       let fm = FileManager.default
-      let dir = directory
-      let staging = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      let staging = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
       try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-      excludeGuideFromBackup(dir)
+      excludeGuideFromBackup(directory)
       defer { try? fm.removeItem(at: staging) }
       let file: URL
       do {
@@ -172,23 +144,17 @@ actor GuideUpdates {
         file = staging.appendingPathComponent("snapshot.sqlite")
         try fm.moveItem(at: full, to: file)
       }
-      let destination = dir.appendingPathComponent(version + ".sqlite")
+      let catalog = try SQLiteConnection(url: file, readOnly: true)
+      guard try catalog.first("PRAGMA quick_check")?.string("quick_check") == "ok" else {
+        throw GuideDelta.Failure.invalidRelease
+      }
+      let destination = directory.appendingPathComponent(version + ".sqlite")
       if fm.fileExists(atPath: destination.path) {
         _ = try fm.replaceItemAt(destination, withItemAt: file)
       } else {
         try fm.moveItem(at: file, to: destination)
       }
-      let receipt: [String: Any] = [
-        "version": version, "publishedAt": next.publishedAt, "byteLength": next.artifact.byteLength,
-        "etag": http.value(forHTTPHeaderField: "ETag") as Any? ?? NSNull(),
-      ]
-      let encoded = String(
-        decoding: try JSONSerialization.data(withJSONObject: receipt), as: UTF8.self)
-      let catalog = try SQLiteConnection(url: destination, readOnly: true)
-      guard try catalog.rows("PRAGMA quick_check").first?.string("quick_check") == "ok" else {
-        throw GuideDelta.Failure.invalidRelease
-      }
-      try await store.database.installCatalog(url: destination, version: version, receipt: encoded)
+      try await store.database.installCatalog(url: destination, receipt: receipt)
       await store.changed()
       try cleanDirectory(directory, keeping: version)
     }

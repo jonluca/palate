@@ -1,10 +1,5 @@
 public enum CalendarVisitEventQueryWindowPlanner {
-  private struct BufferedVisitInterval {
-    let visitID: String
-    let inputIndex: Int
-    let startDateMs: Double
-    var endDateMs: Double
-  }
+  private typealias PlanningError = CalendarVisitEventQueryWindowPlannerError
 
   public static func windows(
     visits: [CalendarMatchingVisit],
@@ -12,127 +7,51 @@ public enum CalendarVisitEventQueryWindowPlanner {
     coalescingGapMilliseconds: Double
   ) throws -> [CalendarEventQueryWindow] {
     guard bufferMilliseconds.isFinite, bufferMilliseconds >= 0 else {
-      throw CalendarVisitEventQueryWindowPlannerError.invalidBufferMilliseconds(
-        bufferMilliseconds
-      )
+      throw PlanningError.invalidBufferMilliseconds(bufferMilliseconds)
     }
     guard coalescingGapMilliseconds.isFinite, coalescingGapMilliseconds >= 0 else {
-      throw CalendarVisitEventQueryWindowPlannerError.invalidCoalescingGapMilliseconds(
-        coalescingGapMilliseconds
-      )
+      throw PlanningError.invalidCoalescingGapMilliseconds(coalescingGapMilliseconds)
     }
 
-    let sortedIntervals = try visits.enumerated().map { inputIndex, visit in
-      try bufferedInterval(
-        for: visit,
-        inputIndex: inputIndex,
-        bufferMilliseconds: bufferMilliseconds
-      )
-    }.sorted(by: intervalPrecedes)
-    guard var currentInterval = sortedIntervals.first else {
-      return []
-    }
-
-    var mergedIntervals: [BufferedVisitInterval] = []
-    mergedIntervals.reserveCapacity(sortedIntervals.count)
-    for interval in sortedIntervals.dropFirst() {
-      if shouldCoalesce(
-        currentInterval,
-        with: interval,
-        maximumGapMilliseconds: coalescingGapMilliseconds
-      ) {
-        currentInterval.endDateMs = max(currentInterval.endDateMs, interval.endDateMs)
-      } else {
-        mergedIntervals.append(currentInterval)
-        currentInterval = interval
+    var intervals = try visits.map { try bufferedInterval(for: $0, buffer: bufferMilliseconds) }
+    intervals.sort { $0.startDateMs < $1.startDateMs }
+    guard let first = intervals.first else { return [] }
+    var result: [CalendarEventQueryWindow] = []
+    var start = first.startDateMs
+    var end = first.endDateMs
+    for interval in intervals.dropFirst() {
+      // Compare the gap directly, even for thresholds much larger than the date range.
+      if interval.startDateMs - end > coalescingGapMilliseconds {
+        CalendarEventQueryWindowPlanner.append(start: start, end: end, to: &result)
+        start = interval.startDateMs
       }
+      end = max(end, interval.endDateMs)
     }
-    mergedIntervals.append(currentInterval)
-
-    return mergedIntervals.flatMap { interval in
-      CalendarEventQueryWindowPlanner.windows(
-        startDateMs: interval.startDateMs,
-        endDateMs: interval.endDateMs
-      )
-    }
+    CalendarEventQueryWindowPlanner.append(start: start, end: end, to: &result)
+    return result
   }
 
   private static func bufferedInterval(
-    for visit: CalendarMatchingVisit,
-    inputIndex: Int,
-    bufferMilliseconds: Double
-  ) throws -> BufferedVisitInterval {
+    for visit: CalendarMatchingVisit, buffer: Double
+  ) throws -> CalendarEventQueryWindow {
     guard CalendarMatchingTimestamp.isSupported(visit.startTimeMs),
       CalendarMatchingTimestamp.isSupported(visit.endTimeMs),
       visit.endTimeMs >= visit.startTimeMs
     else {
-      throw CalendarVisitEventQueryWindowPlannerError.invalidVisitRange(
-        visitID: visit.id,
-        startTimeMs: visit.startTimeMs,
-        endTimeMs: visit.endTimeMs
-      )
+      throw PlanningError.invalidVisitRange(
+        visitID: visit.id, startTimeMs: visit.startTimeMs, endTimeMs: visit.endTimeMs)
     }
 
-    let maximumTimestamp = CalendarMatchingTimestamp.maximumAbsoluteMilliseconds
-    let lowerTimeClipHeadroom = visit.startTimeMs + maximumTimestamp
-    guard bufferMilliseconds <= lowerTimeClipHeadroom else {
-      throw CalendarVisitEventQueryWindowPlannerError.bufferedStartOutsideSupportedRange(
-        visitID: visit.id
-      )
+    // Check headroom too. Fractional buffers can round back to the TimeClip boundary.
+    let limit = CalendarMatchingTimestamp.maximumAbsoluteMilliseconds
+    let start = visit.startTimeMs - buffer
+    let end = visit.endTimeMs + buffer
+    guard buffer <= visit.startTimeMs + limit, CalendarMatchingTimestamp.isSupported(start) else {
+      throw PlanningError.bufferedStartOutsideSupportedRange(visitID: visit.id)
     }
-    let upperTimeClipHeadroom = maximumTimestamp - visit.endTimeMs
-    guard bufferMilliseconds <= upperTimeClipHeadroom else {
-      throw CalendarVisitEventQueryWindowPlannerError.bufferedEndOutsideSupportedRange(
-        visitID: visit.id
-      )
+    guard buffer <= limit - visit.endTimeMs, CalendarMatchingTimestamp.isSupported(end) else {
+      throw PlanningError.bufferedEndOutsideSupportedRange(visitID: visit.id)
     }
-    let bufferedStart = visit.startTimeMs - bufferMilliseconds
-    let bufferedEnd = visit.endTimeMs + bufferMilliseconds
-    guard CalendarMatchingTimestamp.isSupported(bufferedStart) else {
-      throw CalendarVisitEventQueryWindowPlannerError.bufferedStartOutsideSupportedRange(
-        visitID: visit.id
-      )
-    }
-    guard CalendarMatchingTimestamp.isSupported(bufferedEnd) else {
-      throw CalendarVisitEventQueryWindowPlannerError.bufferedEndOutsideSupportedRange(
-        visitID: visit.id
-      )
-    }
-
-    return BufferedVisitInterval(
-      visitID: visit.id,
-      inputIndex: inputIndex,
-      startDateMs: bufferedStart,
-      endDateMs: bufferedEnd
-    )
-  }
-
-  private static func intervalPrecedes(
-    _ first: BufferedVisitInterval,
-    _ second: BufferedVisitInterval
-  ) -> Bool {
-    if first.startDateMs != second.startDateMs {
-      return first.startDateMs < second.startDateMs
-    }
-    if first.endDateMs != second.endDateMs {
-      return first.endDateMs < second.endDateMs
-    }
-    if first.visitID != second.visitID {
-      return first.visitID < second.visitID
-    }
-    return first.inputIndex < second.inputIndex
-  }
-
-  private static func shouldCoalesce(
-    _ first: BufferedVisitInterval,
-    with second: BufferedVisitInterval,
-    maximumGapMilliseconds: Double
-  ) -> Bool {
-    guard second.startDateMs > first.endDateMs else {
-      return true
-    }
-    // Subtracting two supported timestamps cannot overflow. Comparing the gap this way avoids
-    // adding a potentially very large coalescing threshold to a timestamp near TimeClip's edge.
-    return second.startDateMs - first.endDateMs <= maximumGapMilliseconds
+    return CalendarEventQueryWindow(startDateMs: start, endDateMs: end)
   }
 }

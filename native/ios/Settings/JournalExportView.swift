@@ -10,13 +10,6 @@ struct JournalExportView: View {
     let url: URL
     var id: URL { url }
   }
-  private struct Share: UIViewControllerRepresentable {
-    let url: URL
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-      UIActivityViewController(activityItems: [url], applicationActivities: nil)
-    }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-  }
   var body: some View {
     SettingsUI.Card {
       HStack {
@@ -31,27 +24,26 @@ struct JournalExportView: View {
       }
       if let error { Text(error).font(.caption).foregroundStyle(.red) }
     }.alert("Export Data", isPresented: $choose) {
-      Button("JSON (Full Data)") { export("json") }
-      Button("CSV (Spreadsheet)") { export("csv") }
+      Button("JSON (Full Data)") { export(.json) }
+      Button("CSV (Spreadsheet)") { export(.csv) }
       Button("Cancel", role: .cancel) {}
     } message: {
       Text("Choose export format:")
     }
-    .sheet(item: $share) { Share(url: $0.url) }
+    .sheet(item: $share) { JournalShareView(item: $0.url) }
   }
 
-  private func export(_ format: String) {
+  private func export(_ format: ExportWriter.Format) {
     guard !busy else { return }
     busy = true
     error = nil
     Task {
       defer { busy = false }
       do {
-        PalateReporting.event("export_started", fields: ["format": format])
+        PalateReporting.event("export_started", fields: ["format": format.rawValue])
         share = ExportFile(
           url: try await store.withDataOperation {
-            try await store.database.export(
-              format: format, status: "confirmed", includePhotos: format == "json")
+            try await store.database.export(format: format)
           })
       } catch { self.error = error.localizedDescription }
     }

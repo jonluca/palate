@@ -9,12 +9,6 @@ enum PhotoAssetThumbnailPreheatStrategy: String, Equatable, Sendable {
   static func resolve(
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> PhotoAssetThumbnailPreheatStrategy {
-    guard
-      let value = environment[environmentKey],
-      let strategy = PhotoAssetThumbnailPreheatStrategy(rawValue: value)
-    else {
-      return .off
-    }
-    return strategy
+    environment[environmentKey].flatMap(Self.init(rawValue:)) ?? .off
   }
 }

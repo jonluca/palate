@@ -9,12 +9,6 @@ enum PhotoAssetScanStrategy: String, Equatable, Sendable {
   static func resolve(
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> PhotoAssetScanStrategy {
-    guard
-      let value = environment[environmentKey],
-      let strategy = PhotoAssetScanStrategy(rawValue: value)
-    else {
-      return .incremental
-    }
-    return strategy
+    environment[environmentKey].flatMap(Self.init(rawValue:)) ?? .incremental
   }
 }

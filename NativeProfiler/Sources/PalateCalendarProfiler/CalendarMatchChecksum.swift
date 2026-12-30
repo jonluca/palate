@@ -1,36 +1,17 @@
 import CalendarMatchingCore
-import Foundation
+import ProfilerCore
 
-struct CalendarMatchChecksum: Equatable, Sendable {
-  private var hash: UInt64 = 14_695_981_039_346_656_037
-  private(set) var count = 0
-
-  mutating func add(_ match: CalendarVisitMatch) {
-    add(match.visitId)
-    add(match.event.id)
-    add(match.suggestedRestaurantId ?? "")
-    count += 1
-  }
-
-  var signature: String {
-    let hexadecimal = String(hash, radix: 16, uppercase: false)
-    return "\(count):\(String(repeating: "0", count: 16 - hexadecimal.count))\(hexadecimal)"
-  }
-
-  static func calculate(_ matches: [CalendarVisitMatch]) -> CalendarMatchChecksum {
-    var checksum = CalendarMatchChecksum()
+enum CalendarMatchChecksum {
+  static func signature(_ matches: [CalendarVisitMatch]) -> String {
+    var hash = FNV1a.offset
+    func add(_ value: String) {
+      hash = FNV1a.hash([0xff], startingAt: FNV1a.hash(value.utf8, startingAt: hash))
+    }
     for match in matches {
-      checksum.add(match)
+      add(match.visitId)
+      add(match.event.id)
+      add(match.suggestedRestaurantId ?? "")
     }
-    return checksum
-  }
-
-  private mutating func add(_ value: String) {
-    for byte in value.utf8 {
-      hash ^= UInt64(byte)
-      hash &*= 1_099_511_628_211
-    }
-    hash ^= 0xFF
-    hash &*= 1_099_511_628_211
+    return "\(matches.count):\(FNV1a.hex(hash))"
   }
 }

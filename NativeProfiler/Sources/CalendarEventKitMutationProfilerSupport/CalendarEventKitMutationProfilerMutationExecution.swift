@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarEventKitMutationProfilerMutationExecution: Equatable, Sendable {
   public let elapsedMilliseconds: Double
   public let commitCount: Int

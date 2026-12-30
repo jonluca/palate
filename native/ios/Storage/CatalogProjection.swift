@@ -1,84 +1,40 @@
 // This projection preserves the canonical Michelin IDs and historical award tags used by existing visits.
 enum CatalogProjection {
+  // JS parseFloat accepts a numeric prefix after these whitespace characters.
+  // SQLite also maps non-numeric strings to zero, which would add spurious pins.
+  private static let whitespace = """
+    char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,
+         8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)
+    """
+
+  private static func numeric(_ column: String) -> String {
+    """
+    (\(column) GLOB '[0-9]*' OR \(column) GLOB '.[0-9]*'
+      OR \(column) GLOB '[+-][0-9]*' OR \(column) GLOB '[+-].[0-9]*')
+    """
+  }
+
   static let sql = """
-    WITH latest_years AS (
-      SELECT restaurant_id, MAX(year) AS max_year
-      FROM catalog.restaurant_awards
-      GROUP BY restaurant_id
-    ), latest_awards AS (
-      SELECT award.*
-      FROM catalog.restaurant_awards award
-      INNER JOIN latest_years latest
-        ON award.restaurant_id = latest.restaurant_id
-       AND award.year = latest.max_year
-    ), raw_source AS (
-      SELECT
-        r.id,
-        r.name,
-        r.address,
-        r.location,
-        r.cuisine,
+    WITH raw_source AS (
+      SELECT r.id,r.name,r.address,r.location,r.cuisine,
         CASE WHEN current.restaurant_id IS NOT NULL THEN current.distinction ELSE a.distinction END AS latest_distinction,
         a.year AS latest_year,
         CASE WHEN current.restaurant_id IS NOT NULL THEN current.green_star ELSE a.green_star END AS has_green_star,
         current.restaurant_id IS NOT NULL AS is_active,
-        ltrim(CAST(r.latitude AS TEXT), char(9) || char(10) || char(11) || char(12) || char(13) || char(32)
-      || char(160) || char(5760) || char(8192) || char(8193) || char(8194) || char(8195)
-      || char(8196) || char(8197) || char(8198) || char(8199) || char(8200) || char(8201)
-      || char(8202) || char(8232) || char(8233) || char(8239) || char(8287) || char(12288)
-      || char(65279)) AS latitude_text,
-        ltrim(CAST(r.longitude AS TEXT), char(9) || char(10) || char(11) || char(12) || char(13) || char(32)
-      || char(160) || char(5760) || char(8192) || char(8193) || char(8194) || char(8195)
-      || char(8196) || char(8197) || char(8198) || char(8199) || char(8200) || char(8201)
-      || char(8202) || char(8232) || char(8233) || char(8239) || char(8287) || char(12288)
-      || char(65279)) AS longitude_text
+        ltrim(r.latitude, \(whitespace)) AS latitude_text,
+        ltrim(r.longitude, \(whitespace)) AS longitude_text
       FROM catalog.restaurants r
-      LEFT JOIN latest_awards a ON r.id = a.restaurant_id
+      LEFT JOIN catalog.restaurant_awards a ON a.id=(
+        SELECT id FROM catalog.restaurant_awards WHERE restaurant_id=r.id ORDER BY year DESC LIMIT 1
+      )
       LEFT JOIN catalog.current_listings current ON current.restaurant_id = r.id AND r.active = 1
-      WHERE r.latitude IS NOT NULL
-        AND r.longitude IS NOT NULL
-        AND r.latitude != ''
-        AND r.longitude != ''
     ), parsed_source AS (
       SELECT
         *,
         CAST(latitude_text AS REAL) AS parsed_latitude,
         CAST(longitude_text AS REAL) AS parsed_longitude
       FROM raw_source
-      WHERE (
-        substr(latitude_text, 1, 1) BETWEEN '0' AND '9'
-        OR (
-          substr(latitude_text, 1, 1) = '.'
-          AND substr(latitude_text, 2, 1) BETWEEN '0' AND '9'
-        )
-        OR (
-          substr(latitude_text, 1, 1) IN ('+', '-')
-          AND (
-            substr(latitude_text, 2, 1) BETWEEN '0' AND '9'
-            OR (
-              substr(latitude_text, 2, 1) = '.'
-              AND substr(latitude_text, 3, 1) BETWEEN '0' AND '9'
-            )
-          )
-        )
-      )
-        AND (
-        substr(longitude_text, 1, 1) BETWEEN '0' AND '9'
-        OR (
-          substr(longitude_text, 1, 1) = '.'
-          AND substr(longitude_text, 2, 1) BETWEEN '0' AND '9'
-        )
-        OR (
-          substr(longitude_text, 1, 1) IN ('+', '-')
-          AND (
-            substr(longitude_text, 2, 1) BETWEEN '0' AND '9'
-            OR (
-              substr(longitude_text, 2, 1) = '.'
-              AND substr(longitude_text, 3, 1) BETWEEN '0' AND '9'
-            )
-          )
-        )
-      )
+      WHERE \(numeric("latitude_text")) AND \(numeric("longitude_text"))
     ), importable AS (
       SELECT *
       FROM parsed_source
@@ -99,13 +55,11 @@ enum CatalogProjection {
       latest_year,
       CASE
         WHEN CASE typeof(has_green_star)
-      WHEN 'null' THEN 0
-      WHEN 'integer' THEN has_green_star != 0
-      WHEN 'real' THEN has_green_star != 0
-      WHEN 'text' THEN length(has_green_star) != 0
-      WHEN 'blob' THEN 1
-      ELSE 0
-    END THEN
+          WHEN 'null' THEN 0
+          WHEN 'text' THEN length(has_green_star) != 0
+          WHEN 'blob' THEN 1
+          ELSE has_green_star != 0
+        END THEN
           CASE
             WHEN COALESCE(latest_distinction, '') != '' THEN latest_distinction || ', Green Star'
             ELSE 'Green Star'

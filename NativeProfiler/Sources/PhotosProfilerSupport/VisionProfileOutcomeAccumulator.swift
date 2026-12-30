@@ -10,14 +10,10 @@ final class VisionProfileOutcomeAccumulator: @unchecked Sendable {
   }
 
   func record(_ outcome: PhotoAssetClassificationOutcome, at index: Int) {
-    lock.lock()
-    outcomes[index] = outcome
-    lock.unlock()
+    lock.withLock { outcomes[index] = outcome }
   }
 
   func snapshot() -> [PhotoAssetClassificationOutcome] {
-    lock.lock()
-    defer { lock.unlock() }
-    return outcomes.compactMap { $0 }
+    lock.withLock { outcomes }.compactMap { $0 }
   }
 }

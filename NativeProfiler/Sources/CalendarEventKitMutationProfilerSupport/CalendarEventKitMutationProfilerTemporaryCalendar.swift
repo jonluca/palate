@@ -8,180 +8,115 @@ public final class CalendarEventKitMutationProfilerTemporaryCalendar {
   public let sourceType: String
 
   private let eventStore: EKEventStore
+  private let identity: Identity
 
-  private init(eventStore: EKEventStore, calendar: EKCalendar, sourceType: String) {
+  private struct Identity {
+    let sourceID: String
+    let title: String
+
+    func matches(_ calendar: EKCalendar) -> Bool {
+      calendar.title == title && calendar.source?.sourceIdentifier == sourceID
+    }
+  }
+
+  private init(eventStore: EKEventStore, calendar: EKCalendar, identity: Identity, type: EKSourceType) {
     self.eventStore = eventStore
     self.calendar = calendar
+    self.identity = identity
     calendarIdentifier = calendar.calendarIdentifier
-    self.sourceType = sourceType
+    sourceType = Self.sourceTypeName(type)
   }
 
   public static func create(
     eventStore: EKEventStore
   ) throws -> CalendarEventKitMutationProfilerTemporaryCalendar {
-    let candidateIdentifiers = sourceCandidateIdentifiers(eventStore: eventStore)
-    let title = "Palate EventKit Mutation Profiler \(UUID().uuidString)"
+    let candidates = sourceCandidateIdentifiers(eventStore: eventStore)
+    for sourceID in candidates {
+      guard let source = eventStore.source(withIdentifier: sourceID), isEligible(source.sourceType),
+        visibleWritableSourceIdentifiers(eventStore: eventStore).contains(sourceID)
+      else { continue }
 
-    for sourceIdentifier in candidateIdentifiers {
-      guard
-        let source = eventStore.source(withIdentifier: sourceIdentifier),
-        isEligible(source.sourceType),
-        visibleWritableSourceIdentifiers(eventStore: eventStore).contains(sourceIdentifier)
-      else {
-        continue
-      }
+      let identity = Identity(
+        sourceID: sourceID, title: "Palate EventKit Mutation Profiler \(UUID().uuidString)")
       let calendar = EKCalendar(for: .event, eventStore: eventStore)
-      calendar.title = title
+      calendar.title = identity.title
       calendar.source = source
       do {
         try eventStore.saveCalendar(calendar, commit: true)
       } catch {
-        try cleanupAfterFailedSave(calendar: calendar, eventStore: eventStore)
+        try removePersistedCalendar(
+          calendar.calendarIdentifier, identity: identity, in: eventStore, required: false)
         continue
       }
 
       let identifier = calendar.calendarIdentifier
       guard !identifier.isEmpty else {
-        try? eventStore.removeCalendar(calendar, commit: true)
-        eventStore.reset()
-        throw CalendarEventKitMutationProfilerError
-          .temporaryCalendarIdentifierUnavailable
+        try removePersistedCalendar(identifier, identity: identity, in: eventStore)
+        throw CalendarEventKitMutationProfilerError.temporaryCalendarIdentifierUnavailable
       }
-      guard
-        let persistedCalendar = usablePersistedCalendar(
-          identifier: identifier,
-          expectedSourceIdentifier: sourceIdentifier,
-          eventStore: eventStore
-        )
+      guard let persisted = eventStore.calendar(withIdentifier: identifier),
+        persisted.calendarIdentifier == identifier, identity.matches(persisted), writable(persisted),
+        eventStore.calendars(for: .event).contains(where: { $0.calendarIdentifier == identifier })
       else {
-        try removePersistedCalendar(identifier: identifier, eventStore: eventStore)
+        try removePersistedCalendar(identifier, identity: identity, in: eventStore)
         continue
       }
-      return CalendarEventKitMutationProfilerTemporaryCalendar(
-        eventStore: eventStore,
-        calendar: persistedCalendar,
-        sourceType: sourceTypeName(source.sourceType)
-      )
+      return Self(eventStore: eventStore, calendar: persisted, identity: identity, type: source.sourceType)
     }
-
-    throw CalendarEventKitMutationProfilerError.noWritableCalendarSource(
-      attemptedSourceCount: candidateIdentifiers.count
-    )
+    throw CalendarEventKitMutationProfilerError.noWritableCalendarSource(attemptedSourceCount: candidates.count)
   }
 
   public func remove() throws {
-    try Self.removePersistedCalendar(
-      identifier: calendarIdentifier,
-      eventStore: eventStore
-    )
+    try Self.removePersistedCalendar(calendarIdentifier, identity: identity, in: eventStore)
+  }
+
+  private static func writable(_ calendar: EKCalendar) -> Bool {
+    calendar.allowedEntityTypes.contains(.event) && calendar.allowsContentModifications
+      && !calendar.isImmutable && !calendar.isSubscribed
   }
 
   private static func sourceCandidateIdentifiers(eventStore: EKEventStore) -> [String] {
-    let writableSourceIdentifiers = visibleWritableSourceIdentifiers(eventStore: eventStore)
-    let defaultSourceIdentifier: String?
-    if let defaultCalendar = eventStore.defaultCalendarForNewEvents,
-      defaultCalendar.allowsContentModifications,
-      !defaultCalendar.isImmutable,
-      !defaultCalendar.isSubscribed
-    {
-      defaultSourceIdentifier = defaultCalendar.source?.sourceIdentifier
-    } else {
-      defaultSourceIdentifier = nil
-    }
-
-    let plannedSources = eventStore.sources.map { source in
-      CalendarEventKitMutationProfilerSourcePlan.Source(
-        identifier: source.sourceIdentifier,
-        isEligibleType: isEligible(source.sourceType),
-        isLocal: source.sourceType == .local,
-        hasVisibleWritableCalendar: writableSourceIdentifiers.contains(
-          source.sourceIdentifier
-        ),
-        isDefault: source.sourceIdentifier == defaultSourceIdentifier
-      )
+    let visible = visibleWritableSourceIdentifiers(eventStore: eventStore)
+    let defaultID = eventStore.defaultCalendarForNewEvents.flatMap {
+      writable($0) ? $0.source?.sourceIdentifier : nil
     }
     return CalendarEventKitMutationProfilerSourcePlan.orderedIdentifiers(
-      from: plannedSources
-    )
-  }
-
-  private static func visibleWritableSourceIdentifiers(
-    eventStore: EKEventStore
-  ) -> Set<String> {
-    Set(
-      eventStore.calendars(for: .event).compactMap { calendar -> String? in
-        guard calendar.allowsContentModifications,
-          !calendar.isImmutable,
-          !calendar.isSubscribed,
-          let source = calendar.source
-        else {
-          return nil
-        }
-        return source.sourceIdentifier
-      }
-    )
-  }
-
-  private static func usablePersistedCalendar(
-    identifier: String,
-    expectedSourceIdentifier: String,
-    eventStore: EKEventStore
-  ) -> EKCalendar? {
-    guard
-      let persistedCalendar = eventStore.calendar(withIdentifier: identifier),
-      persistedCalendar.calendarIdentifier == identifier,
-      persistedCalendar.source?.sourceIdentifier == expectedSourceIdentifier,
-      !persistedCalendar.allowedEntityTypes.isDisjoint(with: .event),
-      persistedCalendar.allowsContentModifications,
-      !persistedCalendar.isImmutable,
-      !persistedCalendar.isSubscribed,
-      eventStore.calendars(for: .event).contains(where: {
-        $0.calendarIdentifier == identifier
+      from: eventStore.sources.map { source in
+        .init(
+          identifier: source.sourceIdentifier, isEligibleType: isEligible(source.sourceType),
+          isLocal: source.sourceType == .local,
+          hasVisibleWritableCalendar: visible.contains(source.sourceIdentifier),
+          isDefault: source.sourceIdentifier == defaultID)
       })
-    else {
-      return nil
-    }
-    return persistedCalendar
   }
 
-  private static func cleanupAfterFailedSave(
-    calendar: EKCalendar,
-    eventStore: EKEventStore
-  ) throws {
-    let identifier = calendar.calendarIdentifier
-    guard !identifier.isEmpty else {
-      try? eventStore.removeCalendar(calendar, commit: true)
-      eventStore.reset()
-      return
-    }
-    try removePersistedCalendar(
-      identifier: identifier,
-      initialPresenceRequirement: .bestEffort,
-      eventStore: eventStore
-    )
+  private static func visibleWritableSourceIdentifiers(eventStore: EKEventStore) -> Set<String> {
+    Set(eventStore.calendars(for: .event).compactMap {
+      writable($0) ? $0.source?.sourceIdentifier : nil
+    })
   }
 
   private static func removePersistedCalendar(
-    identifier: String,
-    initialPresenceRequirement:
-      CalendarEventKitMutationProfilerVerifiedCalendarCleanup.InitialPresenceRequirement =
-      .required,
-    eventStore: EKEventStore
+    _ identifier: String, identity: Identity, in eventStore: EKEventStore, required: Bool = true
   ) throws {
+    // A failed save can leave a calendar with no identifier. Only the exact source
+    // and unique title from this attempt are eligible for cleanup.
+    func lookup() -> EKCalendar? {
+      if !identifier.isEmpty { return eventStore.calendar(withIdentifier: identifier) }
+      return eventStore.calendars(for: .event).first(where: identity.matches)
+    }
     try CalendarEventKitMutationProfilerVerifiedCalendarCleanup.run(
-      identifier: identifier,
-      initialPresenceRequirement: initialPresenceRequirement,
+      identifier: identifier, initialPresenceRequirement: required ? .required : .bestEffort,
       reset: { eventStore.reset() },
       removePersistedCalendarIfPresent: {
-        guard let persistedCalendar = eventStore.calendar(withIdentifier: identifier) else {
-          return
+        guard let persisted = lookup() else { return }
+        guard identity.matches(persisted) else {
+          throw CalendarEventKitMutationProfilerError.temporaryCalendarCleanupLookupFailed(
+            identifier: identifier)
         }
-        try eventStore.removeCalendar(persistedCalendar, commit: true)
+        try eventStore.removeCalendar(persisted, commit: true)
       },
-      persistedCalendarIsPresent: {
-        eventStore.calendar(withIdentifier: identifier) != nil
-      }
-    )
+      persistedCalendarIsPresent: { lookup() != nil })
   }
 
   private static func isEligible(_ sourceType: EKSourceType) -> Bool {

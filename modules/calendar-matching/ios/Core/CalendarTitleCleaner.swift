@@ -4,7 +4,7 @@ internal enum CalendarTitleCleaner {
   private static let dashPattern = CalendarMatchingRegularExpression(#"[–—−‐‑‒―-]"#)
   private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
 
-  private static let titlePrefixes = Prefixes([
+  private static let title = Affixes(prefixes: [
     #"^resevervation\s+(at|for|@)\s+"#,
     #"^reservation\s+(at|for|@)\s+"#,
     #"^booking\s+appointment\s+(at|for|@)\s+"#,
@@ -48,10 +48,8 @@ internal enum CalendarTitleCleaner {
     #"^(pranzo|almuerzo|déjeuner|mittagessen|almoço)\s+(at|@|a|à|en|bei|em)?\s*"#,
     #"^(cena|comida|dîner|abendessen|jantar)\s+(at|@|a|à|en|bei|em)?\s*"#,
     #"^(colazione|desayuno|petit\s*déjeuner|frühstück|café\s*da\s*manhã)\s+(at|@|a|à|en|bei|em)?\s*"#,
-    #"^[🍴🍕🍔🍣🍜🥘🍝🍲🥗🍛🍱🥡🍷🍺🍸🥂🍾☕🍵🍽]\s*"#,
-  ])
-
-  private static let titleSuffixes = expressions([
+    #"^[🍴🍕🍔🍣🍜🥘🍝🍲🥗🍛🍱🥡🍷🍺🍸🥂🍾☕🍵🍽][\uFE0E\uFE0F]?\s*"#,
+  ], suffixes: [
     #"\s*[–—−‐‑‒―-]\s*[0-9]+\s*(people|guests|pax|persons?)$"#,
     #"\s*[–—−‐‑‒―-]\s*table\s+for\s+[0-9]+$"#,
     #"\s*[–—−‐‑‒―-]\s*party\s+of\s+[0-9]+$"#,
@@ -103,16 +101,16 @@ internal enum CalendarTitleCleaner {
     "club",
   ]
 
-  private static let comparisonSuffixes: [CalendarMatchingRegularExpression] = {
+  private static let comparisonSuffixes: [String] = {
     let descriptors = descriptorTerms.joined(separator: "|")
-    return expressions([
+    return [
       "\\s+(?:\(descriptors))(?:\\s+(?:(?:and|&|/)\\s+)?(?:\(descriptors)))*\\s*$",
       #"\s+(nyc|la|sf|london|dc|atl|chi|bos|sea|pdx|phx|den|mia|dal|hou|austin)\s*$"#,
       #"^the\s+"#,
-    ])
+    ]
   }()
 
-  private static let comparisonPrefixes = Prefixes([
+  private static let comparison = Affixes(prefixes: [
     #"^reservation\s+(at|for|@)\s+"#,
     #"^upcoming reservation (at|for|@)\s+"#,
     #"^reservation\s*:\s+"#,
@@ -145,53 +143,22 @@ internal enum CalendarTitleCleaner {
     #"^tock\s*[-:@]?\s*"#,
     #"^yelp\s*[-:@]?\s*"#,
     #"^via\s+(resy|opentable|tock|yelp)\s*[-:@]?\s*"#,
-  ])
+  ], suffixes: comparisonSuffixes)
 
   internal static func cleanEventTitle(_ title: String) -> String {
-    guard !title.isEmpty else {
-      return ""
-    }
-
-    let withOriginalSeparators = normalizeWhitespace(title)
-    let stripped = stripTitleAffixes(withOriginalSeparators)
+    guard !title.isEmpty else { return "" }
+    let stripped = Self.title.strip(normalizeWhitespace(title))
+    // Keep party-size separators until after the first pass.
     let normalized = normalizeSpacing(stripped)
-    return normalized == stripped ? stripped : stripTitleAffixes(normalized)
-  }
-
-  private static func stripTitleAffixes(_ value: String) -> String {
-    var result = value
-    var previous: String
-    repeat {
-      previous = result
-      result = titlePrefixes.removing(from: result)
-      for expression in titleSuffixes {
-        result = expression.replacingMatches(in: result)
-      }
-      result = CalendarJavaScriptWhitespace.trim(result)
-    } while result != previous
-
-    return result
+    return normalized == stripped ? stripped : Self.title.strip(normalized)
   }
 
   internal static func stripComparisonAffixes(_ value: String) -> String {
-    var result = normalizeSpacing(value)
-    var previous: String
-    repeat {
-      previous = result
-      result = comparisonPrefixes.removing(from: result)
-      for expression in comparisonSuffixes {
-        result = expression.replacingMatches(in: result)
-      }
-      result = CalendarJavaScriptWhitespace.trim(result)
-    } while result != previous
-
-    return result
+    comparison.strip(normalizeSpacing(value))
   }
 
   private static func normalizeSpacing(_ value: String) -> String {
-    let trimmed = CalendarJavaScriptWhitespace.trim(value)
-    let withoutDashes = dashPattern.replacingMatches(in: trimmed, with: " ")
-    return normalizeWhitespace(withoutDashes)
+    normalizeWhitespace(dashPattern.replacingMatches(in: value, with: " "))
   }
 
   private static func normalizeWhitespace(_ value: String) -> String {
@@ -199,25 +166,30 @@ internal enum CalendarTitleCleaner {
     return whitespacePattern.replacingMatches(in: trimmed, with: " ")
   }
 
-  /// Most guide names have no reservation prefix. Check the same alternatives once before
-  /// applying the ordered replacements, which can peel several prefixes in a single pass.
-  private struct Prefixes {
-    let combined: CalendarMatchingRegularExpression
-    let ordered: [CalendarMatchingRegularExpression]
+  private struct Affixes {
+    let anyPrefix: CalendarMatchingRegularExpression
+    let prefixes, suffixes: [CalendarMatchingRegularExpression]
 
-    init(_ patterns: [String]) {
-      combined = CalendarMatchingRegularExpression(
-        "^(?:" + patterns.joined(separator: "|") + ")", options: [.caseInsensitive])
-      ordered = expressions(patterns)
+    init(prefixes: [String], suffixes: [String]) {
+      // The leading anchor keeps ICU from retrying every prefix at every character.
+      anyPrefix = CalendarMatchingRegularExpression(
+        "^(?:" + prefixes.joined(separator: "|") + ")", options: [.caseInsensitive])
+      self.prefixes = prefixes.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
+      self.suffixes = suffixes.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
     }
 
-    func removing(from value: String) -> String {
-      guard combined.matches(value) else { return value }
-      return ordered.reduce(value) { $1.replacingMatches(in: $0) }
+    func strip(_ value: String) -> String {
+      var result = value
+      var previous: String
+      repeat {
+        previous = result
+        if anyPrefix.matches(result) {
+          for expression in prefixes { result = expression.replacingMatches(in: result) }
+        }
+        for expression in suffixes { result = expression.replacingMatches(in: result) }
+        result = CalendarJavaScriptWhitespace.trim(result)
+      } while result != previous
+      return result
     }
-  }
-
-  private static func expressions(_ patterns: [String]) -> [CalendarMatchingRegularExpression] {
-    patterns.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
   }
 }

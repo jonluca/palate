@@ -1,4 +1,4 @@
-import Foundation
+import ProfilerCore
 
 public struct InitialImageBenchmarkReport: Encodable, Sendable {
   public struct Configuration: Encodable, Sendable {
@@ -17,23 +17,10 @@ public struct InitialImageBenchmarkReport: Encodable, Sendable {
     public let maximumMilliseconds: Double
 
     static func calculate(_ values: [Double]) -> LatencySummary? {
-      guard !values.isEmpty else {
-        return nil
-      }
-      let sorted = values.sorted()
-      let p50: Double
-      if sorted.count.isMultiple(of: 2) {
-        let upper = sorted.count / 2
-        p50 = (sorted[upper - 1] + sorted[upper]) / 2
-      } else {
-        p50 = sorted[sorted.count / 2]
-      }
-      let p95Index = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1))
-      return LatencySummary(
-        p50Milliseconds: p50,
-        p95Milliseconds: sorted[p95Index],
-        maximumMilliseconds: sorted[sorted.count - 1]
-      )
+      guard !values.isEmpty else { return nil }
+      let stats = SampleStatistics(values)
+      return Self(
+        p50Milliseconds: stats.median, p95Milliseconds: stats.p95, maximumMilliseconds: stats.maximum)
     }
   }
 
@@ -70,6 +57,21 @@ public struct InitialImageBenchmarkReport: Encodable, Sendable {
     public let allTerminalMilliseconds: Double
     public let finalLatency: LatencySummary?
     public let finalDimensions: DimensionSummary?
+
+    func validationFailure(requireFinalImages: Bool) -> String? {
+      if requestedCount != imageCount { return "requested \(requestedCount) of \(imageCount) images" }
+      if finalCount + failureCount != requestedCount { return "terminal count differs from requested count" }
+      if unexpectedEventCount != 0 { return "\(unexpectedEventCount) events for unrequested identifiers" }
+      if duplicateTerminalEventCount != 0 { return "\(duplicateTerminalEventCount) duplicate terminal events" }
+      if invalidDimensionCount != 0 { return "\(invalidDimensionCount) invalid dimensions" }
+      if requireFinalImages {
+        if timedOutCount != 0 { return "\(timedOutCount) timeouts" }
+        if finalCount != requestedCount { return "did not produce one final image for every request" }
+        if finalIdentifierDigest != requestedIdentifierDigest { return "final identifiers differ from the request" }
+        if finalDimensions == nil { return "missing decoded dimensions" }
+      }
+      return nil
+    }
   }
 
   public struct StrategyAggregate: Encodable, Sendable {

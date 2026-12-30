@@ -1,5 +1,3 @@
-import Foundation
-
 public struct DisabledVisionProfiler: VisionProfiling {
   public init() {}
 
@@ -12,13 +10,6 @@ public struct DisabledVisionProfiler: VisionProfiling {
     iterations: Int,
     warmupIterations: Int
   ) async throws -> ProfilerReport.Vision {
-    _ = (
-      assetIdentifiers,
-      pipelineMaximumInFlight,
-      pipelineFirst,
-      iterations,
-      warmupIterations
-    )
     return ProfilerReport.Vision(
       status: sampleCount == 0 ? "disabled" : "providerNotInstalled",
       requestedSampleCount: sampleCount,

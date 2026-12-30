@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ProfilerCore
 
 public enum CalendarEventKitMutationProfilerStableDigest {
   public static func signature(
@@ -11,6 +12,6 @@ public enum CalendarEventKitMutationProfilerStableDigest {
       .sorted()
       .joined(separator: "\n")
     let digest = SHA256.hash(data: Data(material.utf8))
-    return digest.map { String(format: "%02x", $0) }.joined()
+    return ReportDigest.hex(digest)
   }
 }

@@ -8,7 +8,6 @@ struct JournalVisit: Identifiable, Sendable {
   let name: String?
   let suggestion: String?
   let originalAward: String?
-  let award: String
   let startMilliseconds: Double
   let start: Date
   let end: Date
@@ -31,7 +30,6 @@ struct JournalVisit: Identifiable, Sendable {
     name = row.string("restaurantName")
     suggestion = row.string("suggestedName")
     originalAward = row.string("awardAtVisit")
-    award = row.string("displayAward") ?? ""
     startMilliseconds = row.double("startTime") ?? 0
     start = Date(timeIntervalSince1970: startMilliseconds / 1000)
     end = Date(timeIntervalSince1970: (row.double("endTime") ?? 0) / 1000)
@@ -57,5 +55,4 @@ struct JournalVisit: Identifiable, Sendable {
     name ?? suggestion ?? event.map(CalendarTitleCleaner.cleanEventTitle) ?? "Visit "
       + start.formatted(date: .numeric, time: .omitted)
   }
-  var timestamp: Int64 { Int64((start.timeIntervalSince1970 * 1000).rounded()) }
 }

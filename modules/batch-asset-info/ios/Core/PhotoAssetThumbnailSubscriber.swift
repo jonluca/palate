@@ -1,7 +1,7 @@
 import Foundation
 
-struct PhotoAssetThumbnailSubscriber: @unchecked Sendable {
+struct PhotoAssetThumbnailSubscriber: Sendable {
   let id: UUID
   let token: PhotoAssetThumbnailRequestToken
-  let completion: @Sendable (PhotoAssetThumbnailEvent) -> Void
+  let deliver: @Sendable (PhotoAssetThumbnailEvent) -> Void
 }

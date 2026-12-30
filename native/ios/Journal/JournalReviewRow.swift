@@ -28,7 +28,7 @@ final class JournalReviewRow: Identifiable, Sendable {
     self.visit = visit
     self.guide = guide
     self.exact = exact
-    event = visit.event.map { PreparedReviewName.event($0).display } ?? ""
+    event = visit.event.map { CalendarMatchName.event($0).display } ?? ""
     options =
       exact == nil
       ? JournalNearby.options(guide: guide, maps: [], visit: visit)

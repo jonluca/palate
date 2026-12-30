@@ -1,6 +1,4 @@
-import Foundation
-
-enum CalendarLibraryFetchStrategy: Sendable {
+enum CalendarLibraryFetchStrategy: Equatable, Sendable {
   case production
   case reference(windowDays: Int)
 }

@@ -10,7 +10,7 @@ struct AdvancedSettingsView: View {
   @State private var busy = false
   @State private var message: String?
   @State private var hasConfirmed = false
-  @State private var duplicates: [SettingsMergeCard.Batch] = []
+  @State private var duplicates: [JournalRead.MergeGroup] = []
   @State private var ignored: [Location] = []
   @State private var removing: Location?
   private struct Location: Identifiable, Sendable { let id, name, detail: String }
@@ -122,12 +122,12 @@ struct AdvancedSettingsView: View {
     .task(id: store.revision) {
       do {
         (hasConfirmed, duplicates, ignored) = try await store.database.read { db in
-          let any = try !db.rows("SELECT 1 FROM visits WHERE status='confirmed' LIMIT 1").isEmpty
+          let any = try db.hasRow("SELECT 1 FROM visits WHERE status='confirmed'")
           let rows = try db.rows(
             "SELECT id,name,latitude,longitude,radius FROM ignored_locations ORDER BY createdAt DESC"
           )
           return (
-            any, try SettingsMergeCard.groups(db),
+            any, try JournalRead.duplicateVisits(db),
             rows.compactMap { row -> Location? in
               guard let id = row.string("id") else { return nil }
               let detail = String(
@@ -158,7 +158,8 @@ struct AdvancedSettingsView: View {
       Button("Cancel", role: .cancel) {}
       Button("Recompute") {
         run {
-          let count = try await PhotoVisitGrouper.recomputeSuggestions(store: store)
+          let count = try await store.database.recomputeSuggestions()
+          store.changed()
           return "Updated suggestions for \(count) visits."
         }
       }

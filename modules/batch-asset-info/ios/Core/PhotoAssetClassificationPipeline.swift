@@ -7,9 +7,7 @@ final class PhotoAssetClassificationLifecycleGate: @unchecked Sendable {
   private var activeAdmissionCount = 0
 
   func admit() -> Bool {
-    condition.lock()
-    defer { condition.unlock() }
-    return !isDestroyed
+    condition.withLock { !isDestroyed }
   }
 
   @discardableResult
@@ -25,7 +23,7 @@ final class PhotoAssetClassificationLifecycleGate: @unchecked Sendable {
     defer {
       condition.lock()
       activeAdmissionCount -= 1
-      if activeAdmissionCount == 0 {
+      if isDestroyed, activeAdmissionCount == 0 {
         condition.broadcast()
       }
       condition.unlock()
@@ -73,48 +71,32 @@ struct PhotoAssetClassificationRuntimeConfiguration: Equatable, Sendable {
 
   static func resolve(
     environment: [String: String] = ProcessInfo.processInfo.environment
-  ) -> PhotoAssetClassificationRuntimeConfiguration {
-    PhotoAssetClassificationRuntimeConfiguration(
-      visionConcurrency: positiveBoundedInteger(
-        environment[visionConcurrencyEnvironmentKey],
-        maximum: maximumVisionConcurrency,
-        fallback: PhotoAssetClassifier.recommendedConcurrency
-      ),
-      pipelineMaximumInFlight: positiveBoundedInteger(
-        environment[pipelineDepthEnvironmentKey],
-        maximum: maximumPipelineDepth,
-        fallback: PhotoAssetClassificationPipeline.defaultMaximumInFlight
-      ),
-      resultPageSize: positiveBoundedInteger(
-        environment[resultPageSizeEnvironmentKey],
-        maximum: maximumResultPageSize,
-        fallback: defaultResultPageSize
-      ),
-      resultTransport: ResultTransport(
-        rawValue: environment[resultTransportEnvironmentKey] ?? ""
-      ) ?? .legacy,
-      pageOrchestrationStrategy: PageOrchestrationStrategy(
-        rawValue: environment[pageOrchestrationStrategyEnvironmentKey] ?? ""
-      ) ?? .lookahead
-    )
-  }
-
-  private static func positiveBoundedInteger(
-    _ value: String?,
-    maximum: Int,
-    fallback: Int
-  ) -> Int {
-    guard let value, let parsed = Int(value), (1...maximum).contains(parsed) else {
-      return fallback
+  ) -> Self {
+    func positive(_ key: String, maximum: Int, fallback: Int) -> Int {
+      guard let value = environment[key].flatMap(Int.init), (1...maximum).contains(value) else {
+        return fallback
+      }
+      return value
     }
-    return parsed
+
+    return Self(
+      visionConcurrency: positive(
+        visionConcurrencyEnvironmentKey, maximum: maximumVisionConcurrency,
+        fallback: PhotoAssetClassifier.recommendedConcurrency),
+      pipelineMaximumInFlight: positive(
+        pipelineDepthEnvironmentKey, maximum: maximumPipelineDepth,
+        fallback: PhotoAssetClassificationPipeline.defaultMaximumInFlight),
+      resultPageSize: positive(
+        resultPageSizeEnvironmentKey, maximum: maximumResultPageSize, fallback: defaultResultPageSize),
+      resultTransport: environment[resultTransportEnvironmentKey].flatMap(ResultTransport.init(rawValue:)) ?? .legacy,
+      pageOrchestrationStrategy: environment[pageOrchestrationStrategyEnvironmentKey]
+        .flatMap(PageOrchestrationStrategy.init(rawValue:)) ?? .lookahead)
   }
 }
 
 public final class PhotoAssetClassificationPipeline: @unchecked Sendable {
   public static let defaultMaximumInFlight = 4
 
-  private let ownerID = UUID()
   private let imageManager: PHCachingImageManager
   private let classifier: PhotoAssetClassifier
   private let maximumInFlight: Int
@@ -148,7 +130,7 @@ public final class PhotoAssetClassificationPipeline: @unchecked Sendable {
   ) {
     precondition(maximumInFlight > 0, "Photo classification maximumInFlight must be positive")
     self.imageManager = imageManager
-    classifier = PhotoAssetClassifier()
+    classifier = PhotoAssetClassifier(imageManager: imageManager)
     self.maximumInFlight = maximumInFlight
     self.visionQueue = visionQueue
   }
@@ -163,7 +145,6 @@ public final class PhotoAssetClassificationPipeline: @unchecked Sendable {
     completion: @escaping @Sendable ([PhotoAssetClassificationOutcome]) -> Void
   ) {
     let session = PhotoAssetClassificationPipelineSession(
-      ownerID: ownerID,
       assets: assets,
       options: options,
       imageManager: imageManager,
@@ -177,56 +158,34 @@ public final class PhotoAssetClassificationPipeline: @unchecked Sendable {
       }
     )
 
-    guard register(session) else {
-      completion(Self.cancelledOutcomes(for: assets))
-      return
+    // Enqueue while registering so shutdown cannot overtake the last admission.
+    let registered = lifecycleLock.withLock {
+      guard !isShutdown else { return false }
+      sessions[session.id] = session
+      coordinator.enqueue(session)
+      return true
     }
-    coordinator.enqueue(session)
+    if !registered { completion(Self.cancelledOutcomes(for: assets)) }
   }
 
   public func shutdown() {
-    lifecycleLock.lock()
-    guard !isShutdown else {
-      lifecycleLock.unlock()
-      return
+    let owned = lifecycleLock.withLock {
+      isShutdown = true
+      defer { sessions.removeAll() }
+      return sessions
     }
-    isShutdown = true
-    let sessionsToCancel = Array(sessions.values)
-    sessions.removeAll(keepingCapacity: false)
-    lifecycleLock.unlock()
-
-    for session in sessionsToCancel {
-      session.cancel(suppressCompletion: true)
-    }
-    coordinator.cancelSessions(ownerID: ownerID)
-  }
-
-  private func register(_ session: PhotoAssetClassificationPipelineSession) -> Bool {
-    lifecycleLock.lock()
-    defer { lifecycleLock.unlock() }
-    guard !isShutdown else {
-      return false
-    }
-    sessions[session.id] = session
-    return true
+    guard !owned.isEmpty else { return }
+    for session in owned.values { session.cancel() }
+    coordinator.removePending(sessionIDs: Set(owned.keys))
   }
 
   private func removeSession(id: UUID) {
-    lifecycleLock.lock()
-    sessions.removeValue(forKey: id)
-    lifecycleLock.unlock()
+    _ = lifecycleLock.withLock { sessions.removeValue(forKey: id) }
   }
 
   private static func cancelledOutcomes(for assets: [PHAsset])
     -> [PhotoAssetClassificationOutcome]
   {
-    assets.map { asset in
-      .failure(
-        assetId: asset.localIdentifier,
-        message: PhotoAssetClassificationError.imageRequestCancelled(
-          assetId: asset.localIdentifier
-        ).localizedDescription
-      )
-    }
+    assets.map { .cancelled(assetID: $0.localIdentifier) }
   }
 }

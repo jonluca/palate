@@ -29,10 +29,6 @@ extension JournalStats {
     if streak > 1 { return ("Day Streak", streak.formatted(), "flame.fill") }
     return ("Per Month", averagePerMonth(year: year), "calendar")
   }
-  var topCountries: ArraySlice<Ranked> {
-    Self.ranking(countries).prefix(5)
-  }
-
   var seasonTotals: [Ranked] {
     let calendar = Calendar(identifier: .gregorian)
     let names = ["Winter", "Spring", "Summer", "Fall"]

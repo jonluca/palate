@@ -1,5 +1,3 @@
-import Foundation
-
 public struct CalendarBatchMutationProfilerReport: Encodable, Sendable {
   public struct Configuration: Encodable, Sendable {
     public let itemCountPerPhase: Int

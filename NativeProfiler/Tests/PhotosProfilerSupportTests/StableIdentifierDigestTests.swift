@@ -8,11 +8,25 @@ struct StableIdentifierDigestTests {
     var forward = StableIdentifierDigest()
     var reverse = StableIdentifierDigest()
 
-    ["asset-a", "asset-b", "asset-c"].forEach { forward.add($0) }
-    ["asset-c", "asset-b", "asset-a"].forEach { reverse.add($0) }
+    let identifiers = ["asset-a", "asset-b", "asset-c"]
+    var ordered = ThumbnailScrollOrderedIdentifierDigest()
+    for id in identifiers {
+      forward.add(id)
+      ordered.add(id)
+    }
+    for id in identifiers.reversed() { reverse.add(id) }
 
     #expect(forward == reverse)
-    #expect(forward.signature == reverse.signature)
+    #expect(forward.signature == "3:7e43245925a5160a:7ac96b0b70ef28ec")
+    #expect(ordered.signature == "3:dff2c66000f3aa58")
+  }
+
+  @Test("Report privacy checks nested values and keys after JSON unescaping")
+  func privacy() throws {
+    let assets = [ProfileAsset(identifier: "private/asset+1", mediaType: .image)]
+    #expect(try ProfileAsset.identifiersAbsent(from: ["kind": ["summary"]], assets: assets))
+    #expect(try !ProfileAsset.identifiersAbsent(from: ["kind": ["error private/asset+1"]], assets: assets))
+    #expect(try !ProfileAsset.identifiersAbsent(from: ["private/asset+1": 1], assets: assets))
   }
 
   @Test("Digest changes when an identifier is missing")

@@ -1,99 +1,106 @@
-import Foundation
-
 struct InitialImageSamplePlan: Sendable {
   struct Assignment: Sendable {
-    let identifiers: [String]
+    let leadIdentifiers: [String]
+    let targetIdentifiers: [String]
     let position: InitialImageSamplePosition
   }
 
   struct Pair: Sendable {
     let imageCount: Int
     let iteration: Int
-    let baseline: Assignment
+    let control: Assignment
     let candidate: Assignment
     let executeCandidateFirst: Bool
+  }
+
+  struct Trial: Sendable {
+    let pair: Pair
+    let executedFirst: Bool
+    var isCandidate: Bool { pair.executeCandidateFirst == executedFirst }
+    var assignment: Assignment { isCandidate ? pair.candidate : pair.control }
+  }
+
+  // Run in the requested order, then report by count, iteration and control before candidate.
+  func measurements<T>(_ measure: (Trial) async throws -> T) async throws -> [T] {
+    var byCount = [Int: [T]]()
+    for pair in pairs {
+      try Task.checkCancellation()
+      let first = try await measure(Trial(pair: pair, executedFirst: true))
+      try Task.checkCancellation()
+      let second = try await measure(Trial(pair: pair, executedFirst: false))
+      byCount[pair.imageCount, default: []].append(contentsOf: pair.executeCandidateFirst
+        ? [second, first] : [first, second])
+    }
+    return byCount.keys.sorted().flatMap { byCount[$0, default: []] }
   }
 
   let pairs: [Pair]
   let sampledIdentifierCount: Int
   let sampledIdentifierDigest: String
 
-  init(identifiers: [String], imageCounts: [Int], iterations: Int) throws {
-    let requiredIdentifierCount = try Self.requiredIdentifierCount(
-      imageCounts: imageCounts,
-      iterations: iterations
-    )
-    guard identifiers.count >= requiredIdentifierCount else {
-      throw InitialImageBenchmarkError.insufficientImageAssets(
-        required: requiredIdentifierCount,
-        available: identifiers.count
-      )
+  init(preheat: Bool = false, identifiers: [String], imageCounts: [Int], iterations: Int) throws {
+    let required = try Self.requiredIdentifierCount(
+      preheat: preheat, imageCounts: imageCounts, iterations: iterations)
+    guard identifiers.count >= required else {
+      throw InitialImageBenchmarkError.insufficientImageAssets(required: required, available: identifiers.count)
     }
 
-    let sampledIdentifiers = Array(identifiers.prefix(requiredIdentifierCount))
-    guard Set(sampledIdentifiers).count == sampledIdentifiers.count else {
+    var remaining = identifiers.prefix(required)
+    guard Set(remaining).count == required else {
       throw InitialImageBenchmarkError.duplicateAssetIdentifier
     }
+    var digest = StableIdentifierDigest()
+    for identifier in remaining { digest.add(identifier) }
 
-    var nextIndex = 0
+    func take(_ count: Int) -> [String] {
+      defer { remaining.removeFirst(count) }
+      return Array(remaining.prefix(count))
+    }
+    func assignment(_ count: Int, _ position: InitialImageSamplePosition) -> Assignment {
+      Assignment(
+        leadIdentifiers: preheat ? take(count) : [],
+        targetIdentifiers: take(count),
+        position: position)
+    }
+
     var pairs: [Pair] = []
     pairs.reserveCapacity(imageCounts.count * iterations)
-    for imageCount in imageCounts {
-      for zeroBasedIteration in 0..<iterations {
-        let first = Array(sampledIdentifiers[nextIndex..<(nextIndex + imageCount)])
-        nextIndex += imageCount
-        let second = Array(sampledIdentifiers[nextIndex..<(nextIndex + imageCount)])
-        nextIndex += imageCount
-
-        let baseline: Assignment
-        let candidate: Assignment
-        if zeroBasedIteration.isMultiple(of: 2) {
-          baseline = Assignment(identifiers: first, position: .earlier)
-          candidate = Assignment(identifiers: second, position: .later)
-        } else {
-          baseline = Assignment(identifiers: second, position: .later)
-          candidate = Assignment(identifiers: first, position: .earlier)
-        }
-
-        pairs.append(
-          Pair(
-            imageCount: imageCount,
-            iteration: zeroBasedIteration + 1,
-            baseline: baseline,
-            candidate: candidate,
-            executeCandidateFirst: !zeroBasedIteration.isMultiple(of: 2)
-          )
-        )
+    for count in imageCounts {
+      for index in 0..<iterations {
+        let earlier = assignment(count, .earlier)
+        let later = assignment(count, .later)
+        let candidateEarlier = !index.isMultiple(of: 2)
+        // Preheat crosses recency with execution order across four runs.
+        let candidateFirst = preheat ? (1...2).contains(index % 4) : candidateEarlier
+        pairs.append(Pair(
+          imageCount: count, iteration: index + 1,
+          control: candidateEarlier ? later : earlier,
+          candidate: candidateEarlier ? earlier : later,
+          executeCandidateFirst: candidateFirst))
       }
     }
-
-    var digest = StableIdentifierDigest()
-    for identifier in sampledIdentifiers {
-      digest.add(identifier)
-    }
     self.pairs = pairs
-    sampledIdentifierCount = sampledIdentifiers.count
+    sampledIdentifierCount = required
     sampledIdentifierDigest = digest.signature
   }
 
-  static func requiredIdentifierCount(imageCounts: [Int], iterations: Int) throws -> Int {
-    var imagesPerIteration = 0
+  static func requiredIdentifierCount(
+    preheat: Bool = false, imageCounts: [Int], iterations: Int
+  ) throws -> Int {
+    guard !imageCounts.isEmpty, iterations > 0 else {
+      throw InitialImageBenchmarkError.invalidSampleSize
+    }
+    var total = 0
     for count in imageCounts {
-      let addition = imagesPerIteration.addingReportingOverflow(count)
-      guard !addition.overflow else {
-        throw InitialImageBenchmarkError.sampleSizeOverflow
-      }
-      imagesPerIteration = addition.partialValue
+      guard count > 0 else { throw InitialImageBenchmarkError.invalidSampleSize }
+      let (next, overflow) = total.addingReportingOverflow(count)
+      guard !overflow else { throw InitialImageBenchmarkError.sampleSizeOverflow }
+      total = next
     }
-
-    let iterationProduct = imagesPerIteration.multipliedReportingOverflow(by: iterations)
-    guard !iterationProduct.overflow else {
+    let windowsPerPair = preheat ? 4 : 2
+    guard total <= Int.max / windowsPerPair / iterations else {
       throw InitialImageBenchmarkError.sampleSizeOverflow
     }
-    let strategyProduct = iterationProduct.partialValue.multipliedReportingOverflow(by: 2)
-    guard !strategyProduct.overflow else {
-      throw InitialImageBenchmarkError.sampleSizeOverflow
-    }
-    return strategyProduct.partialValue
+    return total * windowsPerPair * iterations
   }
 }

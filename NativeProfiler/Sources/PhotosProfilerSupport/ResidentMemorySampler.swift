@@ -1,8 +1,11 @@
 import Darwin
 import Foundation
 
-final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
+final class ResidentMemorySampler: @unchecked Sendable {
   enum Checkpoint: Hashable, Sendable {
+    case allStripRenderable
+    case allFinal
+    case afterTeardown
     case currentVisibleTerminal
     case nextVisibleTerminal
     case afterPreheatEnd
@@ -11,36 +14,39 @@ final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
 
   struct Snapshot: Equatable, Sendable {
     let baselineBytes: UInt64
-    let currentVisibleTerminalBytes: UInt64?
-    let nextVisibleTerminalBytes: UInt64?
-    let currentVisibleTerminalSampledPeakBytes: UInt64?
+    let readings: [Checkpoint: UInt64]
     let nextVisibleTerminalSampledPeakBytes: UInt64?
-    let afterPreheatEndBytes: UInt64?
-    let afterCacheCleanupBytes: UInt64?
     let sampledPeakBytes: UInt64
     let sampleCount: Int
+
+    func delta(_ bytes: UInt64) -> Int64 {
+      bytes >= baselineBytes ? Int64(clamping: bytes - baselineBytes) : -Int64(clamping: baselineBytes - bytes)
+    }
   }
 
   typealias Reader = @Sendable () -> UInt64?
 
   private let queue = DispatchQueue(
-    label: "com.jonluca.palate.photos-profiler.thumbnail-scroll.rss",
+    label: "com.jonluca.palate.photos-profiler.rss",
     qos: .utility
   )
   private let sampleIntervalMilliseconds: Int
+  private let unavailable: any Error
   private let reader: Reader
   private var timer: DispatchSourceTimer?
   private var baselineBytes: UInt64?
   private var sampledPeakBytes: UInt64 = 0
   private var sampleCount = 0
   private var checkpointBytes: [Checkpoint: UInt64] = [:]
-  private var checkpointPeakBytes: [Checkpoint: UInt64] = [:]
+  private var peakAtNextVisibleTerminal: UInt64?
 
   init(
     sampleIntervalMilliseconds: Int,
-    reader: @escaping Reader = ThumbnailScrollResidentMemorySampler.readCurrentResidentBytes
+    unavailable: any Error,
+    reader: @escaping Reader = ResidentMemorySampler.readCurrentResidentBytes
   ) {
     self.sampleIntervalMilliseconds = max(1, sampleIntervalMilliseconds)
+    self.unavailable = unavailable
     self.reader = reader
   }
 
@@ -51,11 +57,15 @@ final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
           continuation.resume()
           return
         }
-        guard let baseline = recordSample() else {
-          continuation.resume(throwing: ThumbnailScrollBenchmarkError.residentMemoryUnavailable)
+        sampledPeakBytes = 0
+        sampleCount = 0
+        checkpointBytes.removeAll(keepingCapacity: true)
+        peakAtNextVisibleTerminal = nil
+        baselineBytes = recordSample()
+        guard baselineBytes != nil else {
+          continuation.resume(throwing: unavailable)
           return
         }
-        baselineBytes = baseline
 
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(
@@ -64,7 +74,8 @@ final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
           leeway: .milliseconds(max(1, sampleIntervalMilliseconds / 2))
         )
         source.setEventHandler { [weak self] in
-          _ = self?.recordSample()
+          guard let self, self.timer != nil else { return }
+          _ = self.recordSample()
         }
         timer = source
         source.resume()
@@ -76,10 +87,10 @@ final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
   func capture(_ checkpoint: Checkpoint) {
     let bytes = reader()
     queue.async { [self] in
-      if let bytes {
+      if timer != nil, let bytes {
         recordSample(bytes)
         checkpointBytes[checkpoint] = bytes
-        checkpointPeakBytes[checkpoint] = sampledPeakBytes
+        if checkpoint == .nextVisibleTerminal { peakAtNextVisibleTerminal = sampledPeakBytes }
       }
     }
   }
@@ -87,25 +98,18 @@ final class ThumbnailScrollResidentMemorySampler: @unchecked Sendable {
   func stop() async throws -> Snapshot {
     try await withCheckedThrowingContinuation { continuation in
       queue.async { [self] in
-        _ = recordSample()
-        timer?.setEventHandler {}
+        if timer != nil { _ = recordSample() }
         timer?.cancel()
         timer = nil
         guard let baselineBytes else {
-          continuation.resume(throwing: ThumbnailScrollBenchmarkError.residentMemoryUnavailable)
+          continuation.resume(throwing: unavailable)
           return
         }
         continuation.resume(
           returning: Snapshot(
             baselineBytes: baselineBytes,
-            currentVisibleTerminalBytes: checkpointBytes[.currentVisibleTerminal],
-            nextVisibleTerminalBytes: checkpointBytes[.nextVisibleTerminal],
-            currentVisibleTerminalSampledPeakBytes: checkpointPeakBytes[
-              .currentVisibleTerminal
-            ],
-            nextVisibleTerminalSampledPeakBytes: checkpointPeakBytes[.nextVisibleTerminal],
-            afterPreheatEndBytes: checkpointBytes[.afterPreheatEnd],
-            afterCacheCleanupBytes: checkpointBytes[.afterCacheCleanup],
+            readings: checkpointBytes,
+            nextVisibleTerminalSampledPeakBytes: peakAtNextVisibleTerminal,
             sampledPeakBytes: sampledPeakBytes,
             sampleCount: sampleCount
           )

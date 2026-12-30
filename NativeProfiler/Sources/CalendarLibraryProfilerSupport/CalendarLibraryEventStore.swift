@@ -10,7 +10,7 @@ final class CalendarLibraryEventStore {
   init(eventStore: EKEventStore) {
     self.eventStore = eventStore
     calendars = eventStore.calendars(for: .event).filter { calendar in
-      calendar.type != .birthday && calendar.source.sourceType != .birthdays
+      calendar.type != .birthday && calendar.source?.sourceType != .birthdays
     }
   }
 
@@ -21,7 +21,7 @@ final class CalendarLibraryEventStore {
   func fetch(
     range: CalendarLibraryDateRange,
     strategy: CalendarLibraryFetchStrategy
-  ) -> CalendarLibraryFetchResult {
+  ) throws -> CalendarLibraryFetchResult {
     guard !calendars.isEmpty else {
       return CalendarLibraryFetchResult(
         windowCount: 0,
@@ -34,21 +34,18 @@ final class CalendarLibraryEventStore {
     var rawEventCount = 0
     var identities = Set<CalendarLibraryEventIdentity>()
     for window in windows {
-      let predicate = eventStore.predicateForEvents(
-        withStart: window.start,
-        end: window.end,
-        calendars: calendars
-      )
-      let events = eventStore.events(matching: predicate)
-      rawEventCount += events.count
-      for event in events {
-        identities.insert(
-          CalendarLibraryEventIdentity(
-            calendarItemIdentifier: event.calendarItemIdentifier,
-            startDateMilliseconds: Self.milliseconds(event.startDate),
-            endDateMilliseconds: Self.milliseconds(event.endDate)
-          )
-        )
+      try Task.checkCancellation()
+      try autoreleasepool {
+        let predicate = eventStore.predicateForEvents(
+          withStart: window.start, end: window.end, calendars: calendars)
+        let events = eventStore.events(matching: predicate)
+        rawEventCount += events.count
+        for event in events {
+          guard let identity = CalendarLibraryEventIdentity(
+            identifier: event.calendarItemIdentifier, start: event.startDate, end: event.endDate)
+          else { throw CalendarLibraryProfilerError.invalidEvent }
+          identities.insert(identity)
+        }
       }
     }
 
@@ -81,9 +78,5 @@ final class CalendarLibraryEventStore {
         maximumWindowDays: windowDays
       )
     }
-  }
-
-  private static func milliseconds(_ date: Date) -> Int64 {
-    Int64((date.timeIntervalSince1970 * 1_000).rounded())
   }
 }

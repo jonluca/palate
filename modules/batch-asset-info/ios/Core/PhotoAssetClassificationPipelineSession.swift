@@ -3,7 +3,6 @@ import Foundation
 
 final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
   let id = UUID()
-  let ownerID: UUID
 
   private let assets: [PHAsset]
   private let options: PhotoAssetClassificationOptions
@@ -15,18 +14,19 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
   private let visionQueue: OperationQueue
   private let cancellationLock = NSLock()
   private var cancellationRequested = false
-  private var shouldDeliverCompletion = true
+
+  private struct ImageRequest {
+    let id: PHImageRequestID
+    let deadline: PhotoAssetClassificationImageRequestDeadline
+  }
 
   private var outcomes: [PhotoAssetClassificationOutcome?]
-  private var imageRequestIDs: [Int: PHImageRequestID] = [:]
-  private var imageRequestDeadlines: [Int: PhotoAssetClassificationImageRequestDeadline] = [:]
+  private var imageRequests: [Int: ImageRequest] = [:]
   private var visionOperations: [Int: PhotoAssetClassificationPipelineVisionOperation] = [:]
   private var scheduler: PhotoAssetClassificationPipelineScheduler
   private var didStart = false
-  private var didComplete = false
 
   init(
-    ownerID: UUID,
     assets: [PHAsset],
     options: PhotoAssetClassificationOptions,
     imageManager: PHCachingImageManager,
@@ -40,7 +40,6 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
     completion: @escaping @Sendable ([PhotoAssetClassificationOutcome]) -> Void,
     lifecycleCompletion: @escaping @Sendable (UUID) -> Void
   ) {
-    self.ownerID = ownerID
     self.assets = assets
     self.options = options
     self.imageManager = imageManager
@@ -59,7 +58,7 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
 
   func start() {
     stateQueue.async { [self] in
-      guard !didStart, !didComplete else {
+      guard !didStart, completion != nil else {
         return
       }
       didStart = true
@@ -67,68 +66,46 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
         cancelOnStateQueue()
         return
       }
-      guard !assets.isEmpty else {
-        finishIfNeeded()
-        return
-      }
       fillAvailableSlots()
+      finishIfNeeded()
     }
   }
 
-  func cancel(suppressCompletion: Bool) {
-    cancellationLock.lock()
-    cancellationRequested = true
-    if suppressCompletion {
-      shouldDeliverCompletion = false
+  func cancel() {
+    let first = cancellationLock.withLock {
+      guard !cancellationRequested else { return false }
+      cancellationRequested = true
+      return true
     }
-    cancellationLock.unlock()
-
-    stateQueue.async { [self] in
-      cancelOnStateQueue()
-    }
+    if first { stateQueue.async { [self] in cancelOnStateQueue() } }
   }
 
   private func fillAvailableSlots() {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    guard !isCancellationRequested else {
-      cancelOnStateQueue()
-      return
-    }
     for index in scheduler.fillAvailableSlots() {
+      // Shutdown can arrive while a preceding PhotoKit request is being submitted.
+      guard !isCancellationRequested else { return }
       requestImage(at: index)
     }
   }
 
   private func requestImage(at index: Int) {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    let asset = assets[index]
-    let options = PHImageRequestOptions()
-    options.isNetworkAccessAllowed = true
-    options.isSynchronous = false
-    options.deliveryMode = .highQualityFormat
-    options.resizeMode = .fast
-
     let requestID = imageManager.requestImage(
-      for: asset,
+      for: assets[index],
       targetSize: PhotoAssetClassifier.defaultTargetSize,
       contentMode: .aspectFit,
-      options: options
+      options: PhotoAssetClassifier.imageRequestOptions(synchronous: false)
     ) { [weak self] image, info in
       guard let self else {
         return
       }
-      let result = PhotoAssetClassificationImageResult(
-        image: image,
-        isDegraded: info?[PHImageResultIsDegradedKey] as? Bool ?? false,
-        isCancelled: info?[PHImageCancelledKey] as? Bool ?? false,
-        errorDescription: (info?[PHImageErrorKey] as? Error)?.localizedDescription
-      )
+      let result = PhotoAssetImageResult(image: image, info: info)
       self.stateQueue.async { [self] in
-        self.handleImageResult(result, asset: asset, index: index)
+        self.handleImageResult(result, at: index)
       }
     }
-    imageRequestIDs[index] = requestID
-    imageRequestDeadlines[index] = PhotoAssetClassificationImageRequestDeadline(
+    let deadline = PhotoAssetClassificationImageRequestDeadline(
       schedule: { delay, item in
         self.stateQueue.asyncAfter(deadline: .now() + delay, execute: item)
       },
@@ -136,84 +113,40 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
         self?.handleImageTimeout(at: index)
       }
     )
-    if isCancellationRequested {
-      cancelOnStateQueue()
-    }
+    imageRequests[index] = ImageRequest(id: requestID, deadline: deadline)
   }
 
   private func handleImageTimeout(at index: Int) {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    imageRequestDeadlines.removeValue(forKey: index)
-    guard let requestID = imageRequestIDs.removeValue(forKey: index) else {
-      return
-    }
-    imageManager.cancelImageRequest(requestID)
-    complete(
-      .failure(
-        assetId: assets[index].localIdentifier,
-        message: PhotoAssetClassificationError.imageRequestTimedOut(
-          assetId: assets[index].localIdentifier
-        ).localizedDescription
-      ),
-      at: index
-    )
+    guard let request = imageRequests.removeValue(forKey: index) else { return }
+    imageManager.cancelImageRequest(request.id)
+    let id = assets[index].localIdentifier
+    complete(.failure(
+      assetId: id, message: PhotoAssetClassificationError.imageRequestTimedOut(assetId: id).localizedDescription),
+      at: index)
   }
 
-  private func handleImageResult(
-    _ result: PhotoAssetClassificationImageResult,
-    asset: PHAsset,
-    index: Int
-  ) {
+  private func handleImageResult(_ result: PhotoAssetImageResult, at index: Int) {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    guard outcomes[index] == nil, visionOperations[index] == nil else {
-      return
-    }
-    guard !isCancellationRequested else {
-      cancelOnStateQueue()
-      return
-    }
-    guard imageRequestDeadlines[index]?.receive(result) == true else {
-      return
-    }
-    imageRequestDeadlines.removeValue(forKey: index)
-    if let errorDescription = result.errorDescription {
-      imageRequestIDs.removeValue(forKey: index)
-      complete(
-        .failure(assetId: asset.localIdentifier, message: errorDescription),
-        at: index
-      )
+    guard !isCancellationRequested, imageRequests[index]?.deadline.receive(result) == true else { return }
+    imageRequests.removeValue(forKey: index)
+    let id = assets[index].localIdentifier
+    if let error = result.errorDescription {
+      complete(.failure(assetId: id, message: error), at: index)
       return
     }
     if result.isCancelled {
-      imageRequestIDs.removeValue(forKey: index)
-      complete(
-        .failure(
-          assetId: asset.localIdentifier,
-          message: PhotoAssetClassificationError.imageRequestCancelled(
-            assetId: asset.localIdentifier
-          ).localizedDescription
-        ),
-        at: index
-      )
+      complete(.cancelled(assetID: id), at: index)
       return
     }
-    imageRequestIDs.removeValue(forKey: index)
     guard let image = result.image else {
-      complete(
-        .failure(
-          assetId: asset.localIdentifier,
-          message: PhotoAssetClassificationError.imageUnavailable(
-            assetId: asset.localIdentifier
-          ).localizedDescription
-        ),
-        at: index
-      )
+      complete(unavailable(at: index), at: index)
       return
     }
 
     let operation = PhotoAssetClassificationPipelineVisionOperation(
       image: image,
-      assetID: asset.localIdentifier,
+      assetID: id,
       options: options,
       classifier: classifier
     )
@@ -222,7 +155,7 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
         return
       }
       stateQueue.async { [self] in
-        self.handleVisionOperationCompletion(operation, asset: asset, index: index)
+        self.handleVisionOperationCompletion(operation, at: index)
       }
     }
     visionOperations[index] = operation
@@ -230,39 +163,20 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
   }
 
   private func handleVisionOperationCompletion(
-    _ operation: PhotoAssetClassificationPipelineVisionOperation,
-    asset: PHAsset,
-    index: Int
+    _ operation: PhotoAssetClassificationPipelineVisionOperation, at index: Int
   ) {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    guard visionOperations[index] === operation else {
-      return
-    }
+    guard visionOperations[index] === operation else { return }
     visionOperations.removeValue(forKey: index)
-
-    if isCancellationRequested || operation.isCancelled {
-      complete(cancellationOutcome(for: asset), at: index)
-    } else if let outcome = operation.outcome {
-      complete(outcome, at: index)
-    } else {
-      complete(cancellationOutcome(for: asset), at: index)
-    }
+    let outcome = operation.isCancelled ? nil : operation.outcome
+    complete(outcome ?? .cancelled(assetID: assets[index].localIdentifier), at: index)
   }
 
   private func complete(_ outcome: PhotoAssetClassificationOutcome, at index: Int) {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    guard outcomes[index] == nil else {
-      return
-    }
-    guard scheduler.complete(index: index) else {
-      return
-    }
+    guard scheduler.complete(index: index) else { return }
     outcomes[index] = outcome
-    if isCancellationRequested {
-      cancelOnStateQueue()
-    } else {
-      fillAvailableSlots()
-    }
+    if !isCancellationRequested { fillAvailableSlots() }
     finishIfNeeded()
   }
 
@@ -271,78 +185,41 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
     // A session can be cancelled after its pipeline registers it but before the global
     // coordinator admits it. Defer lifecycle completion until `start()` so the coordinator
     // cannot observe the finish before it has installed the session in its scheduler.
-    guard didStart, !didComplete else {
+    guard didStart, completion != nil else {
       return
     }
 
-    let requests = imageRequestIDs
-    imageRequestIDs.removeAll(keepingCapacity: false)
-    for deadline in imageRequestDeadlines.values {
-      deadline.cancel()
+    for request in imageRequests.values {
+      request.deadline.cancel()
+      imageManager.cancelImageRequest(request.id)
     }
-    imageRequestDeadlines.removeAll(keepingCapacity: false)
-    for requestID in requests.values {
-      imageManager.cancelImageRequest(requestID)
-    }
-
-    for index in scheduler.cancelUnstarted() {
-      outcomes[index] = cancellationOutcome(for: assets[index])
-    }
-
+    imageRequests.removeAll()
+    scheduler.cancelUnstarted()
     for index in scheduler.activeIndices where visionOperations[index] == nil {
-      guard scheduler.complete(index: index) else {
-        continue
-      }
-      outcomes[index] = cancellationOutcome(for: assets[index])
+      scheduler.complete(index: index)
     }
-    for operation in visionOperations.values {
-      operation.cancel()
-    }
+    for operation in visionOperations.values { operation.cancel() }
     finishIfNeeded()
   }
 
   private func finishIfNeeded() {
     dispatchPrecondition(condition: .onQueue(stateQueue))
-    guard !didComplete, scheduler.isComplete else {
-      return
-    }
-    didComplete = true
-    let cancelled = isCancellationRequested
-    let orderedOutcomes = outcomes.enumerated().map { index, outcome in
-      outcome
-        ?? (cancelled
-          ? cancellationOutcome(for: assets[index])
-          : .failure(
-            assetId: assets[index].localIdentifier,
-            message: PhotoAssetClassificationError.imageUnavailable(
-              assetId: assets[index].localIdentifier
-            ).localizedDescription
-          ))
-    }
-    let resultCompletion = shouldDeliverResultCompletion ? completion : nil
-    completion = nil
+    guard scheduler.isComplete, let completion else { return }
+    self.completion = nil
     lifecycleCompletion(id)
-    resultCompletion?(orderedOutcomes)
+    guard !isCancellationRequested else { return }
+    completion(outcomes.enumerated().map { index, outcome in
+      outcome ?? unavailable(at: index)
+    })
   }
 
   private var isCancellationRequested: Bool {
-    cancellationLock.lock()
-    defer { cancellationLock.unlock() }
-    return cancellationRequested
+    cancellationLock.withLock { cancellationRequested }
   }
 
-  private var shouldDeliverResultCompletion: Bool {
-    cancellationLock.lock()
-    defer { cancellationLock.unlock() }
-    return shouldDeliverCompletion
-  }
-
-  private func cancellationOutcome(for asset: PHAsset) -> PhotoAssetClassificationOutcome {
-    .failure(
-      assetId: asset.localIdentifier,
-      message: PhotoAssetClassificationError.imageRequestCancelled(
-        assetId: asset.localIdentifier
-      ).localizedDescription
-    )
+  private func unavailable(at index: Int) -> PhotoAssetClassificationOutcome {
+    let id = assets[index].localIdentifier
+    return .failure(assetId: id, message: PhotoAssetClassificationError.imageUnavailable(
+      assetId: id).localizedDescription)
   }
 }

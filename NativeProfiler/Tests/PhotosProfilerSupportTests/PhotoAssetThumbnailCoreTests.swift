@@ -21,6 +21,11 @@ struct PhotoAssetThumbnailCoreTests {
 
     #expect(target.pixelWidth == 201)
     #expect(target.pixelHeight == 111)
+    for width in [Double(Int.max), Double.greatestFiniteMagnitude] {
+      #expect(throws: PhotoAssetThumbnailError.self) {
+        try PhotoAssetThumbnailTarget(pointWidth: width, pointHeight: 1, scale: 1)
+      }
+    }
     #expect(throws: PhotoAssetThumbnailError.self) {
       try PhotoAssetThumbnailTarget(pointWidth: 0, pointHeight: 10, scale: 2)
     }
@@ -137,7 +142,9 @@ struct PhotoAssetThumbnailCoreTests {
       state.recordDelivery()
     }
     token.cancel()
-    try await Task.sleep(for: .milliseconds(100))
+    await withCheckedContinuation { continuation in
+      store.clearCaches { continuation.resume() }
+    }
 
     #expect(state.deliveryCount == 0)
   }
@@ -169,18 +176,24 @@ struct PhotoAssetThumbnailCoreTests {
 
   @Test("A replacement entry rejects callbacks from the canceled request")
   func staleRequestIdentity() {
-    let currentId = UUID()
-    let staleId = UUID()
-    let entry = PhotoAssetThumbnailRequestEntry(
-      id: currentId,
-      subscribers: [:],
-      phase: .requesting,
-      requestId: nil,
-      latestDegradedImage: nil
-    )
+    let entry = PhotoAssetThumbnailRequestEntry()
+    #expect(entry.acceptsImageResult(from: entry.id))
+    #expect(!entry.acceptsImageResult(from: UUID()))
+  }
 
-    #expect(entry.acceptsImageResult(from: currentId))
-    #expect(!entry.acceptsImageResult(from: staleId))
+  @Test("A degraded PhotoKit error terminates the thumbnail instead of waiting for another result")
+  func degradedError() {
+    let failed = PhotoAssetImageResult(
+      image: nil, isDegraded: true, isCancelled: false, errorDescription: "unavailable")
+    #expect(failed.isTerminal)
+    guard case .failure(let error) = failed.thumbnailEvent(for: "id") else {
+      Issue.record("Expected an error for a degraded failure")
+      return
+    }
+    #expect(error == .photoKitFailure(assetIdentifier: "id", message: "unavailable"))
+    let preview = PhotoAssetImageResult(image: nil, isDegraded: true, isCancelled: false, errorDescription: nil)
+    #expect(!preview.isTerminal)
+    #expect(preview.thumbnailEvent(for: "id") == nil)
   }
 
   @Test("Automatic retry is transient-only and bounded to one attempt")
@@ -209,27 +222,9 @@ private final class CancellationState: @unchecked Sendable {
   private var count = 0
   private var deliveries = 0
 
-  var cancellationCount: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return count
-  }
+  var cancellationCount: Int { lock.withLock { count } }
+  var deliveryCount: Int { lock.withLock { deliveries } }
 
-  var deliveryCount: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return deliveries
-  }
-
-  func recordCancellation() {
-    lock.lock()
-    count += 1
-    lock.unlock()
-  }
-
-  func recordDelivery() {
-    lock.lock()
-    deliveries += 1
-    lock.unlock()
-  }
+  func recordCancellation() { lock.withLock { count += 1 } }
+  func recordDelivery() { lock.withLock { deliveries += 1 } }
 }

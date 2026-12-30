@@ -6,15 +6,16 @@ public enum CalendarLibraryReferenceWindowPlanner {
     endDate: Date,
     maximumWindowDays: Int
   ) -> [DateInterval] {
-    precondition(endDate > startDate)
-    precondition(maximumWindowDays > 0)
+    guard maximumWindowDays > 0, endDate > startDate,
+      startDate.timeIntervalSince1970.isFinite, endDate.timeIntervalSince1970.isFinite
+    else { return [] }
 
     let maximumWindowSeconds = Double(maximumWindowDays) * CalendarLibraryDateRange.secondsPerDay
     var windows: [DateInterval] = []
     var windowStart = startDate
     while windowStart < endDate {
       let proposedEnd = windowStart.addingTimeInterval(maximumWindowSeconds)
-      precondition(proposedEnd > windowStart)
+      guard proposedEnd > windowStart else { return [] }
       let windowEnd = min(proposedEnd, endDate)
       windows.append(DateInterval(start: windowStart, end: windowEnd))
       windowStart = windowEnd

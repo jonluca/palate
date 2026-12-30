@@ -1,5 +1,6 @@
 import BatchAssetInfoCore
 import Foundation
+import ProfilerCore
 
 public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
   public struct Configuration: Encodable, Sendable {
@@ -69,31 +70,7 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
     }
   }
 
-  public struct PreheatMetrics: Encodable, Equatable, Sendable {
-    public let updateCount: Int
-    public let startedKeyCount: Int
-    public let stoppedKeyCount: Int
-    public let retainedKeyCount: Int
-    public let fetchIdentifierCount: Int
-    public let cacheStartCallCount: Int
-    public let cacheStopCallCount: Int
-    public let cacheStopAllCount: Int
-    public let activeKeyCount: Int
-    public let pendingKeyCount: Int
-
-    init(_ metrics: PhotoAssetThumbnailPreheatRuntimeMetrics) {
-      updateCount = metrics.updateCount
-      startedKeyCount = metrics.startedKeyCount
-      stoppedKeyCount = metrics.stoppedKeyCount
-      retainedKeyCount = metrics.retainedKeyCount
-      fetchIdentifierCount = metrics.fetchIdentifierCount
-      cacheStartCallCount = metrics.cacheStartCallCount
-      cacheStopCallCount = metrics.cacheStopCallCount
-      cacheStopAllCount = metrics.cacheStopAllCount
-      activeKeyCount = metrics.activeKeyCount
-      pendingKeyCount = metrics.pendingKeyCount
-    }
-  }
+  public typealias PreheatMetrics = PhotoAssetThumbnailPreheatRuntimeMetrics
 
   public struct StoreMetrics: Encodable, Equatable, Sendable {
     public let assetFetchBatchCount: Int
@@ -107,7 +84,7 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
       assetFetchIdentifierCount = metrics.assetFetchIdentifierCount
       imageRequestCount = metrics.imageRequestCount
       assetFetchScheduler = AssetFetchSchedulerMetrics(metrics.assetFetchScheduler)
-      preheat = PreheatMetrics(metrics.preheat)
+      preheat = metrics.preheat
     }
   }
 
@@ -157,51 +134,25 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
     public let sampledPeakThroughNextVisibleTerminalDeltaBytes: Int64?
     public let sampleCount: Int
 
-    init(_ snapshot: ThumbnailScrollResidentMemorySampler.Snapshot) {
+    init(_ snapshot: ResidentMemorySampler.Snapshot) {
       source = "mach_task_basic_info.resident_size"
       units = "bytes"
       sameProcessAllocatorAndPhotoKitCachesMayCarryAcrossArms = true
       baselineRssBytes = snapshot.baselineBytes
-      currentVisibleTerminalRssBytes = snapshot.currentVisibleTerminalBytes
-      nextVisibleTerminalRssBytes = snapshot.nextVisibleTerminalBytes
-      afterPreheatEndRssBytes = snapshot.afterPreheatEndBytes
-      afterCacheCleanupRssBytes = snapshot.afterCacheCleanupBytes
+      currentVisibleTerminalRssBytes = snapshot.readings[.currentVisibleTerminal]
+      nextVisibleTerminalRssBytes = snapshot.readings[.nextVisibleTerminal]
+      afterPreheatEndRssBytes = snapshot.readings[.afterPreheatEnd]
+      afterCacheCleanupRssBytes = snapshot.readings[.afterCacheCleanup]
       sampledPeakRssBytes = snapshot.sampledPeakBytes
       sampledPeakThroughNextVisibleTerminalRssBytes =
         snapshot.nextVisibleTerminalSampledPeakBytes
-      currentVisibleTerminalDeltaBytes = Self.delta(
-        snapshot.currentVisibleTerminalBytes,
-        from: snapshot.baselineBytes
-      )
-      nextVisibleTerminalDeltaBytes = Self.delta(
-        snapshot.nextVisibleTerminalBytes,
-        from: snapshot.baselineBytes
-      )
-      afterPreheatEndDeltaBytes = Self.delta(
-        snapshot.afterPreheatEndBytes,
-        from: snapshot.baselineBytes
-      )
-      afterCacheCleanupDeltaBytes = Self.delta(
-        snapshot.afterCacheCleanupBytes,
-        from: snapshot.baselineBytes
-      )
-      sampledPeakDeltaBytes = Self.delta(snapshot.sampledPeakBytes, from: snapshot.baselineBytes)
-      sampledPeakThroughNextVisibleTerminalDeltaBytes = Self.delta(
-        snapshot.nextVisibleTerminalSampledPeakBytes,
-        from: snapshot.baselineBytes
-      )
+      currentVisibleTerminalDeltaBytes = snapshot.readings[.currentVisibleTerminal].map(snapshot.delta)
+      nextVisibleTerminalDeltaBytes = snapshot.readings[.nextVisibleTerminal].map(snapshot.delta)
+      afterPreheatEndDeltaBytes = snapshot.readings[.afterPreheatEnd].map(snapshot.delta)
+      afterCacheCleanupDeltaBytes = snapshot.readings[.afterCacheCleanup].map(snapshot.delta)
+      sampledPeakDeltaBytes = snapshot.delta(snapshot.sampledPeakBytes)
+      sampledPeakThroughNextVisibleTerminalDeltaBytes = snapshot.nextVisibleTerminalSampledPeakBytes.map(snapshot.delta)
       sampleCount = snapshot.sampleCount
-    }
-
-    private static func delta(_ value: UInt64?, from baseline: UInt64) -> Int64? {
-      value.map { delta($0, from: baseline) }
-    }
-
-    private static func delta(_ value: UInt64, from baseline: UInt64) -> Int64 {
-      if value >= baseline {
-        return Int64(min(value - baseline, UInt64(Int64.max)))
-      }
-      return -Int64(min(baseline - value, UInt64(Int64.max)))
     }
   }
 
@@ -275,26 +226,15 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
   static func comparisons(_ measurements: [Measurement]) -> [ArmComparison] {
     let control = aggregate(measurements.filter { $0.arm == .control })
     return ThumbnailScrollBenchmarkArm.allCases.map { arm in
-      let aggregate = aggregate(measurements.filter { $0.arm == arm })
+      let aggregate = arm == .control ? control : aggregate(measurements.filter { $0.arm == arm })
+      let speedup = SampleStatistics.speedups(from: control, to: aggregate)
       return ArmComparison(
         arm: arm,
         aggregate: aggregate,
-        currentVisibleSpeedupVersusControl: speedup(
-          control.medianCurrentVisibleAllTerminalMilliseconds,
-          aggregate.medianCurrentVisibleAllTerminalMilliseconds
-        ),
-        nextVisibleSpeedupVersusControl: speedup(
-          control.medianNextVisibleAllTerminalMilliseconds,
-          aggregate.medianNextVisibleAllTerminalMilliseconds
-        ),
-        destinationCycleSpeedupVersusControl: speedup(
-          control.medianDestinationCycleMilliseconds,
-          aggregate.medianDestinationCycleMilliseconds
-        ),
-        allIssuedVisibleTerminalsSpeedupVersusControl: speedup(
-          control.medianAllIssuedVisibleTerminalsMilliseconds,
-          aggregate.medianAllIssuedVisibleTerminalsMilliseconds
-        )
+        currentVisibleSpeedupVersusControl: speedup(\.medianCurrentVisibleAllTerminalMilliseconds),
+        nextVisibleSpeedupVersusControl: speedup(\.medianNextVisibleAllTerminalMilliseconds),
+        destinationCycleSpeedupVersusControl: speedup(\.medianDestinationCycleMilliseconds),
+        allIssuedVisibleTerminalsSpeedupVersusControl: speedup(\.medianAllIssuedVisibleTerminalsMilliseconds)
       )
     }
   }
@@ -310,21 +250,21 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
       timedOutCount: measurements.reduce(0) {
         $0 + $1.currentVisible.timedOutCount + $1.nextVisible.timedOutCount
       },
-      medianCurrentVisibleAllTerminalMilliseconds: median(
+      medianCurrentVisibleAllTerminalMilliseconds: SampleStatistics.median(
         measurements.map(\.currentVisible.allTerminalMilliseconds)
       ),
-      medianNextVisibleAllTerminalMilliseconds: median(
+      medianNextVisibleAllTerminalMilliseconds: SampleStatistics.median(
         measurements.map(\.nextVisible.allTerminalMilliseconds)
       ),
-      medianDestinationCycleMilliseconds: median(
+      medianDestinationCycleMilliseconds: SampleStatistics.median(
         measurements.map(\.continuousTiming.elapsedThroughNextVisibleTerminalMilliseconds)
       ),
-      medianAllIssuedVisibleTerminalsMilliseconds: median(
+      medianAllIssuedVisibleTerminalsMilliseconds: SampleStatistics.median(
         measurements.map(
           \.continuousTiming.elapsedThroughAllIssuedVisibleTerminalsMilliseconds
         )
       ),
-      medianSampledPeakRssDeltaBytes: median(
+      medianSampledPeakRssDeltaBytes: SampleStatistics.median(
         measurements.compactMap {
           $0.memory.sampledPeakThroughNextVisibleTerminalDeltaBytes.map(Double.init)
         }
@@ -332,42 +272,23 @@ public struct ThumbnailScrollBenchmarkReport: Encodable, Sendable {
       maximumSampledPeakRssDeltaBytes: measurements.compactMap(
         \.memory.sampledPeakThroughNextVisibleTerminalDeltaBytes
       ).max(),
-      medianStartedKeyCount: median(
+      medianStartedKeyCount: SampleStatistics.median(
         measurements.map { Double($0.metricsAfterVisibleWindows.preheat.startedKeyCount) }
       ),
-      medianStoppedKeyCountAfterEnd: median(
+      medianStoppedKeyCountAfterEnd: SampleStatistics.median(
         measurements.map { Double($0.metricsAfterPreheatEnd.preheat.stoppedKeyCount) }
       ),
-      medianSupersededPreheatIdentifierCount: median(
+      medianSupersededPreheatIdentifierCount: SampleStatistics.median(
         measurements.map {
           Double(
             $0.metricsAfterVisibleWindows.assetFetchScheduler.supersededPreheatIdentifierCount)
         }
       ),
-      medianVisiblePromotionIdentifierCount: median(
+      medianVisiblePromotionIdentifierCount: SampleStatistics.median(
         measurements.map {
           Double($0.metricsAfterVisibleWindows.assetFetchScheduler.visiblePromotionIdentifierCount)
         }
       )
     )
-  }
-
-  private static func median(_ values: [Double]) -> Double? {
-    guard !values.isEmpty else {
-      return nil
-    }
-    let sorted = values.sorted()
-    if sorted.count.isMultiple(of: 2) {
-      let upper = sorted.count / 2
-      return (sorted[upper - 1] + sorted[upper]) / 2
-    }
-    return sorted[sorted.count / 2]
-  }
-
-  private static func speedup(_ control: Double?, _ candidate: Double?) -> Double? {
-    guard let control, let candidate, control.isFinite, candidate.isFinite, candidate > 0 else {
-      return nil
-    }
-    return control / candidate
   }
 }

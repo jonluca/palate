@@ -2,7 +2,7 @@ struct PhotoAssetClassificationPipelineScheduler: Sendable {
   let itemCount: Int
   let maximumInFlight: Int
 
-  private(set) var completedCount = 0
+  var completedCount: Int { nextIndex - activeIndices.count }
   private(set) var activeIndices: Set<Int> = []
   private var nextIndex = 0
 
@@ -17,33 +17,22 @@ struct PhotoAssetClassificationPipelineScheduler: Sendable {
     completedCount == itemCount
   }
 
-  mutating func fillAvailableSlots() -> [Int] {
-    var started: [Int] = []
-    started.reserveCapacity(maximumInFlight - activeIndices.count)
-    while activeIndices.count < maximumInFlight, nextIndex < itemCount {
-      let index = nextIndex
-      nextIndex += 1
-      activeIndices.insert(index)
-      started.append(index)
-    }
-    return started
+  mutating func fillAvailableSlots() -> Range<Int> {
+    let count = min(maximumInFlight - activeIndices.count, itemCount - nextIndex)
+    let indices = nextIndex..<(nextIndex + count)
+    nextIndex += count
+    activeIndices.formUnion(indices)
+    return indices
   }
 
+  @discardableResult
   mutating func complete(index: Int) -> Bool {
-    guard activeIndices.remove(index) != nil else {
-      return false
-    }
-    completedCount += 1
-    return true
+    activeIndices.remove(index) != nil
   }
 
-  mutating func cancelUnstarted() -> [Int] {
-    guard nextIndex < itemCount else {
-      return []
-    }
-    let cancelledIndices = Array(nextIndex..<itemCount)
-    nextIndex = itemCount
-    completedCount += cancelledIndices.count
-    return cancelledIndices
+  @discardableResult
+  mutating func cancelUnstarted() -> Range<Int> {
+    defer { nextIndex = itemCount }
+    return nextIndex..<itemCount
   }
 }
