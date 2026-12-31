@@ -1,5 +1,6 @@
 import BatchAssetInfoCore
 import Foundation
+import Photos
 
 /// Only read-only operations cross this boundary. A slow synchronous PhotoKit
 /// request can return after the caller pauses without reaching any journal writes.
@@ -13,14 +14,29 @@ actor PhotoLibraryReader: PhotoLibraryReading {
     let token: String?
   }
 
-  private var source: (PhotoAssetScanSession, SQLiteConnection)?
+  private var source: (PhotoAssetScanSession, SQLiteConnection?)?
+
+  static func libraryCount() async throws -> Int {
+    try await read {
+      let options = PHFetchOptions()
+      options.includeAssetSourceTypes = .typeUserLibrary
+      options.predicate = NSPredicate(format: "mediaType IN %@", [1, 2])
+      return PHAsset.fetchAssets(with: options).count
+    }
+  }
 
   func open(path: String, token: String?) throws -> Snapshot {
     try Task.checkCancellation()
     let scan = try PhotoAssetScanSession(serializedToken: token)
     try Task.checkCancellation()
     let count = scan.totalCount
-    source = count > 0 ? (scan, try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true)) : nil
+    source = nil
+    if count > 0 {
+      let journal = try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true)
+      // A fresh import has no previous assets to exclude. Each page covers a
+      // disjoint slice of the same snapshot, and the writer still ignores conflicts.
+      source = (scan, try journal.hasRow("SELECT 1 FROM photos LIMIT 1") ? journal : nil)
+    }
     return Snapshot(count: count, token: scan.changeToken)
   }
 
@@ -28,14 +44,25 @@ actor PhotoLibraryReader: PhotoLibraryReading {
     try Task.checkCancellation()
     guard let (session, journal) = source else { throw PhotoScanError.invalidCheckpoint }
     return try session.page(offset: offset, limit: limit) { ids in
-      guard !ids.isEmpty else { return [] }
-      let placeholders = "?" + String(repeating: ",?", count: ids.count - 1)
-      var saved = Set<String>(minimumCapacity: ids.count)
-      try journal.forEach("SELECT id FROM photos WHERE id IN (\(placeholders))", ids.map(SQLValue.text)) {
-        if let id = $0.string("id") { saved.insert(id) }
-      }
-      return saved
+      try Self.knownIdentifiers(ids, in: journal)
     }
+  }
+
+  // During reconciliation most identifiers are already saved. Return only
+  // misses across the SQLite boundary so known pages decode zero rows.
+  static func knownIdentifiers(_ ids: [String], in journal: SQLiteConnection?) throws -> Set<String> {
+    guard let journal, !ids.isEmpty else { return [] }
+    let values = "(?)" + String(repeating: ",(?)", count: ids.count - 1)
+    var saved = Set(ids)
+    try journal.forEach(
+      """
+      WITH batch(id) AS (VALUES \(values))
+      SELECT id FROM batch WHERE NOT EXISTS (SELECT 1 FROM photos p WHERE p.id=batch.id)
+      """, ids.map(SQLValue.text)
+    ) {
+      if let id = $0.string("id") { saved.remove(id) }
+    }
+    return saved
   }
 
   /// PhotoKit's synchronous reads have no cancellation handle. Bound each

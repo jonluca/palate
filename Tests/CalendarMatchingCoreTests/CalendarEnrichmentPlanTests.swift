@@ -35,6 +35,56 @@ struct CalendarEnrichmentPlanTests {
     #expect(ranges.last?.endDateMs == 1_500 * day + CalendarEnrichmentPlan.buffer)
     #expect(ranges.allSatisfy { $0.endDateMs - $0.startDateMs <= 90 * day })
     #expect(zip(ranges, ranges.dropFirst()).allSatisfy { $0.endDateMs == $1.startDateMs })
+    let first = try #require(plan.batches.first)
+    // The first page may return a long event that matches only on the next page.
+    #expect(first.coverage.overlaps(start: 89.5 * day, end: 90 * day))
+  }
+
+  @Test("Details are limited to actual overlap, with the same rounding and buffer as CalendarMatcher")
+  func exactCoverage() throws {
+    let plan = try CalendarEnrichmentPlan(visits: [visit(0), visit(1)])
+    let batch = try #require(plan.batches.first)
+    #expect(batch.windows.count == 1)
+    #expect(!batch.coverage.overlaps(start: day / 2, end: day / 2))
+    let edge = day - CalendarEnrichmentPlan.buffer
+    #expect(!batch.coverage.overlaps(start: day / 2, end: edge + 0.4))
+    #expect(batch.coverage.overlaps(start: day / 2, end: edge + 0.6))
+    let other = CalendarEnrichmentPlan.buffer
+    #expect(!batch.coverage.overlaps(start: other - 0.4, end: day / 2))
+    #expect(batch.coverage.overlaps(start: other - 0.6, end: day / 2))
+  }
+
+  @Test("Coverage agrees with exhaustive search for unsorted, nested and disjoint visits")
+  func nestedCoverage() {
+    var visits = stride(from: -30, through: 30, by: 2).map(visit)
+    visits.append(.init(id: "long", startTimeMs: -10 * day, endTimeMs: day))
+    visits.append(.init(id: "inside", startTimeMs: -9 * day, endTimeMs: -7 * day))
+    visits.append(.init(id: "longer", startTimeMs: -10 * day, endTimeMs: day * 1.5))
+    let coverage = CalendarEnrichmentPlan.Coverage(visits.reversed())
+    let buffer = CalendarEnrichmentPlan.buffer
+    for i in -1_000...1_000 {
+      let start = Double(i) * day / 30 + 0.5
+      let end = start + Double(abs(i % 11)) * day / 12
+      let expected = visits.contains {
+        end.rounded() + buffer > $0.startTimeMs && start.rounded() - buffer < $0.endTimeMs
+      }
+      #expect(coverage.overlaps(start: start, end: end) == expected)
+    }
+  }
+
+  @Test("Only earlier or same-page gap occurrences can shadow candidate IDs")
+  func duplicateResolution() {
+    typealias Page = CalendarEnrichmentPlan.Page
+    let event = CalendarMatchingEvent(
+      id: "shared", title: "Dinner", notes: nil, location: nil, startDateMs: day,
+      endDateMs: day, isAllDay: false, calendarTitle: nil)
+    let pages = [
+      Page(skippedIDs: ["shared"]), Page(skippedIDs: ["other"]),
+      Page(events: [event], skippedIDs: ["shared"]), Page(skippedIDs: ["shared"]),
+    ]
+    #expect(Page.needingDetails(pages).sorted() == [0, 2])
+    #expect(Page.needingDetails([Page(), Page(events: [event])]).isEmpty)
+    #expect(Page.needingDetails([]).isEmpty)
   }
 
   @Test("A long sparse history takes fewer calls without losing the original windows")

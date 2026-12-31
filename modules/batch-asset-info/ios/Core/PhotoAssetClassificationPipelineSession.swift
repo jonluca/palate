@@ -10,6 +10,15 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
     case finished(Outcome)
   }
 
+  // PHImageRequestOptions is mutable, so keep both configurations private and
+  // never modify either after construction. Initializing one can block admission
+  // for longer than the actual inference. Reuse it across pages of the scan.
+  private struct ImageOptions: @unchecked Sendable {
+    let value: PHImageRequestOptions
+    static let offline = Self(value: PhotoAssetClassifier.imageRequestOptions(localOnly: true))
+    static let online = Self(value: PhotoAssetClassifier.imageRequestOptions(localOnly: false))
+  }
+
   let id = UUID()
   private let assets: [PHAsset]
   private let options: PhotoAssetClassificationOptions
@@ -105,10 +114,10 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
   }
 
   private func requestImage(at index: Int) {
-    let localOnly = options.mode == .background
+    let localOnly = !options.allowsNetworkAccess
     let requestID = imageManager.requestImage(
       for: assets[index], targetSize: PhotoAssetClassifier.defaultTargetSize,
-      contentMode: .aspectFit, options: PhotoAssetClassifier.imageRequestOptions(localOnly: localOnly)
+      contentMode: .aspectFit, options: localOnly ? ImageOptions.offline.value : ImageOptions.online.value
     ) { [weak self] image, info in
       // PhotoKit may deliver just a degraded preview for an iCloud-only asset.
       let cloudOnly = localOnly && info?[PHImageResultIsInCloudKey] as? Bool == true

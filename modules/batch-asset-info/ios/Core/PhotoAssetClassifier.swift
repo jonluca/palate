@@ -53,13 +53,24 @@ enum PhotoAssetClassifier {
         return .failure(PhotoAssetClassificationError.noClassificationResults(assetId: assetId))
       }
 
-      let labels = observations.lazy
-        .filter { $0.confidence >= options.confidenceThreshold }
-        .prefix(options.maximumLabelCount)
-        .map { PhotoAssetClassificationLabel(identifier: $0.identifier, confidence: $0.confidence) }
-      return .success(PhotoAssetClassification(assetId: assetId, labels: Array(labels)))
+      return .success(.init(assetId: assetId, labels: labels(from: observations, options: options)))
     } catch {
       return .failure(error)
     }
+  }
+
+  static func labels(
+    from observations: [VNClassificationObservation], options: PhotoAssetClassificationOptions
+  ) -> [PhotoAssetClassificationLabel] {
+    // Lazy filter + prefix traverses the bridged observations again to materialize its array.
+    guard options.maximumLabelCount > 0 else { return [] }
+    var labels: [PhotoAssetClassificationLabel] = []
+    for observation in observations {
+      let confidence = observation.confidence
+      guard confidence >= options.confidenceThreshold else { continue }
+      labels.append(.init(identifier: observation.identifier, confidence: confidence))
+      if labels.count == options.maximumLabelCount { break }
+    }
+    return labels
   }
 }

@@ -65,12 +65,7 @@ final class PhotoScanCoordinator {
     authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     if hasAccess {
       let access = authorization
-      let count = try? await PhotoLibraryReader.read {
-        let options = PHFetchOptions()
-        options.includeAssetSourceTypes = .typeUserLibrary
-        options.predicate = NSPredicate(format: "mediaType IN %@", [1, 2])
-        return PHAsset.fetchAssets(with: options).count
-      }
+      let count = try? await PhotoLibraryReader.libraryCount()
       if !Task.isCancelled, authorization == access { libraryCount = count }
     }
   }

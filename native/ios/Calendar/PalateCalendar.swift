@@ -1,7 +1,9 @@
 import EventKit
 import Foundation
-import UIKit
 import os
+#if canImport(UIKit)
+  import UIKit
+#endif
 
 actor PalateCalendar {
   static let shared = PalateCalendar()
@@ -27,21 +29,23 @@ actor PalateCalendar {
 
   func request() async throws -> Bool { try await events.requestFullAccessToEvents() }
 
-  func choices() -> [Choice] {
-    guard Self.authorized else { return [] }
-    let primary = events.defaultCalendarForNewEvents?.calendarIdentifier
-    return available.map { calendar in
-      var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
-      if let color = calendar.cgColor {
-        UIColor(cgColor: color).getRed(&red, green: &green, blue: &blue, alpha: nil)
+  #if canImport(UIKit)
+    func choices() -> [Choice] {
+      guard Self.authorized else { return [] }
+      let primary = events.defaultCalendarForNewEvents?.calendarIdentifier
+      return available.map { calendar in
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+        if let color = calendar.cgColor {
+          UIColor(cgColor: color).getRed(&red, green: &green, blue: &blue, alpha: nil)
+        }
+        return Choice(
+          id: calendar.calendarIdentifier, title: calendar.title, source: calendar.source?.title ?? "",
+          writable: calendar.allowsContentModifications,
+          primary: calendar.calendarIdentifier == primary,
+          red: red, green: green, blue: blue)
       }
-      return Choice(
-        id: calendar.calendarIdentifier, title: calendar.title, source: calendar.source?.title ?? "",
-        writable: calendar.allowsContentModifications,
-        primary: calendar.calendarIdentifier == primary,
-        red: red, green: green, blue: blue)
     }
-  }
+  #endif
 
   func resetJournal(store: PalateStore) async throws {
     guard !mutationInProgress else { throw StorageError("Wait for the calendar update to finish.") }

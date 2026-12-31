@@ -6,13 +6,17 @@ import Testing
 
 @Suite("Photo classification pipeline session")
 struct PhotoAssetClassificationPipelineSessionTests {
-  @Test("Background classification defers iCloud-only previews without downloading")
-  func localOnlyRequests() throws {
+  @Test(
+    "Offline foreground and all background scans defer cloud-only previews",
+    arguments: [PhotoAssetClassificationOptions.Mode.foreground, .background])
+  func localOnlyRequests(_ mode: PhotoAssetClassificationOptions.Mode) throws {
     let manager = PausingImageManager()
     let finished = DispatchSemaphore(value: 0)
     let session = PhotoAssetClassificationPipelineSession(
       assets: [LocalAsset()],
-      options: try .init(confidenceThreshold: 0.1, maximumLabelCount: 1, mode: .background),
+      options: try .init(
+        confidenceThreshold: 0.1, maximumLabelCount: 1, mode: mode,
+        allowsNetworkAccess: mode == .background),
       imageManager: manager, maximumInFlight: 1, visionQueue: OperationQueue(),
       completion: { results in
         defer { finished.signal() }
@@ -112,6 +116,10 @@ struct PhotoAssetClassificationPipelineSessionTests {
     #expect(finished.wait(timeout: .now() + 2) == .success)
     #expect(manager.requested == 2)
     #expect(manager.allowsNetwork == true)
+    #expect(manager.options.count == 2)
+    #expect(manager.options.first === manager.options.last)
+    #expect(manager.options.first?.deliveryMode == .highQualityFormat)
+    #expect(manager.options.first?.resizeMode == .fast)
     #expect(manager.cancelled.isEmpty)
   }
 
@@ -122,7 +130,8 @@ struct PhotoAssetClassificationPipelineSessionTests {
   private final class PausingImageManager: PHCachingImageManager, @unchecked Sendable {
     weak var session: PhotoAssetClassificationPipelineSession?
     var requested: PHImageRequestID = 0
-    var allowsNetwork: Bool?
+    var options: [PHImageRequestOptions] = []
+    var allowsNetwork: Bool? { options.last?.isNetworkAccessAllowed }
     var cancelled: [PHImageRequestID] = []
 
     override func requestImage(
@@ -131,7 +140,7 @@ struct PhotoAssetClassificationPipelineSessionTests {
       resultHandler: @escaping (PhotoAssetThumbnailImage?, [AnyHashable: Any]?) -> Void
     ) -> PHImageRequestID {
       requested += 1
-      allowsNetwork = options?.isNetworkAccessAllowed
+      if let options { self.options.append(options) }
       if let session {
         session.cancel()
       } else if allowsNetwork == false {

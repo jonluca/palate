@@ -7,6 +7,7 @@ struct PhotoRefreshTests {
     await BackgroundPhotoRefreshTests.run()
     let dir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let db = try PalateDatabase(url: dir.appendingPathComponent("fixture.db"))
+    try await PhotoMetadataScannerTests.run(db)
     let scanner = PhotoMetadataScanner()
     let known = KnownLibrary(count: 513)
     let result = try await scanner.ingest(database: db, reader: known) {
@@ -23,9 +24,11 @@ struct PhotoRefreshTests {
 
     let failure = KnownLibrary(count: 600, failAt: 256)
     do {
-      _ = try await scanner.ingest(database: db, reader: failure) { _, _ in }
+      _ = try await scanner.ingest(database: db, reader: failure) { await failure.record($0, $1) }
       preconditionFailure("A failed page must not advance the checkpoint")
     } catch PhotoScanError.libraryUnresponsive {}
+    let partial = await failure.progress
+    precondition(partial == [0, 256])
     let interrupted = try await db.checkpoint()
     precondition(interrupted == checkpoint)
 
@@ -120,6 +123,8 @@ struct PhotoRefreshTests {
     print("Passed cancellation during food analysis, late result isolation and retry")
     try await checkAnalysis(db, analyzer)
     try await checkLargeLibrary(db, analyzer)
+    try await checkDeferredRetries(db, analyzer)
+    try await checkLocalLibrary(db, analyzer)
     try await checkInterruptedAnalysis(db, analyzer)
     try await checkBackground(db, analyzer)
     try await checkBufferedQueue(db, analyzer)
@@ -214,6 +219,33 @@ struct PhotoRefreshTests {
     print("Passed full analysis of 10,001 photos including late matches and an ungrouped photo")
   }
 
+  private static func checkDeferredRetries(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.script("""
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<129)
+        INSERT INTO photos(id,uri,creationTime)
+          SELECT printf('retry%03d',i),'file',1000.5 FROM n;
+        """)
+    }
+    let order = (0..<130).map { String(format: "retry%03d", $0) }
+    var pages: [[String]] = []
+    let result = try await analyzer.analyze(database: db, scope: .all, progress: { _, _ in }) { ids in
+      pages.append(ids)
+      return ids.compactMap { id in
+        if id == "retry063" || (pages.count <= 3 && (id == "retry064" || id == "retry129")) { return nil }
+        return .success(.init(assetId: id, labels: []))
+      }
+    }
+    precondition(pages.count == 5 && pages.prefix(3).flatMap { $0 } == order)
+    precondition(pages[3] == ["retry063", "retry064", "retry129"] && pages[4] == ["retry063"])
+    precondition(result.analyzed == 129 && result.failed == 1)
+    let failures = try await db.read {
+      try $0.rows("SELECT foodDetectionFailureCount n FROM photos WHERE id LIKE 'retry%' ORDER BY id")
+    }
+    precondition(failures.enumerated().allSatisfy { $0.element.int("n") == ($0.offset == 63 ? 3 : 0) })
+    print("Passed tied dates, deferred retries after all fresh work and persistent failure limits")
+  }
+
   private static func checkInterruptedAnalysis(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
     try await db.write {
       try $0.script("""
@@ -236,6 +268,29 @@ struct PhotoRefreshTests {
     }
     precondition(resumed.analyzed == 1)
     print("Passed automatic resume from the last completed page of a paused library scan")
+  }
+
+  private static func checkLocalLibrary(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.script("""
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<64)
+        INSERT INTO photos(id,uri,creationTime,foodDetectionFailureCount)
+          SELECT 'missing'||i,'file',i,2 FROM n;
+        """)
+    }
+    let tracker = KnownLibrary(count: 65)
+    let local = try await analyzer.analyze(database: db, scope: .localLibrary, progress: {
+      await tracker.record($0, $1)
+    }) { _ in [] }
+    let progress = await tracker.progress
+    precondition(progress == [64, 65] && local.failed == 65 && local.analyzed == 0)
+    let remaining = try await PhotoFoodAnalyzer.pendingCount(db, scope: .all)
+    precondition(remaining == 65)
+    let online = try await analyzer.analyze(database: db, scope: .all, progress: { _, _ in }) {
+      $0.map { .success(.init(assetId: $0, labels: [])) }
+    }
+    precondition(online.analyzed == 65 && online.failed == 0)
+    print("Passed offline foreground deferral and subsequent online retry")
   }
 
   private static func checkBackground(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
@@ -283,8 +338,11 @@ struct PhotoRefreshTests {
         """)
     }
     var seen: [String] = []
-    let result = try await analyzer.analyze(database: db, scope: .automatic, progress: { _, _ in }) { ids in
-      precondition((1...4).contains(ids.count))
+    let tracker = KnownLibrary(count: 1036)
+    let result = try await analyzer.analyze(database: db, scope: .automatic, progress: {
+      await tracker.record($0, $1)
+    }) { ids in
+      precondition(seen.isEmpty ? ids.count == 4 : (1...32).contains(ids.count))
       if seen.isEmpty {
         try await db.write {
           try $0.script("""
@@ -301,6 +359,8 @@ struct PhotoRefreshTests {
       }
     }
     let expected = Array(0...3) + Array(10...1035) + [9]
+    let progress = await tracker.progress
+    precondition(progress.first == 4 && progress.last == 1036 && progress == progress.sorted())
     precondition(seen == expected.map { String(format: "q%04d", $0) })
     precondition(result.analyzed == expected.count - 1 && result.failed == 1)
     print("Passed large queue, live exclusions, stable ties and no same-run retry of failed photos")

@@ -6,6 +6,7 @@ import Foundation
 actor PhotoMetadataScanner {
   // Keep the stored key so interrupted imports from earlier releases resume grouping.
   static let groupingCheckpoint = "automatic_photo_quick_pipeline_incomplete"
+  private static let pageSize = 256
 
   struct ImportSummary: Sendable {
     let inserted: Int
@@ -46,12 +47,14 @@ actor PhotoMetadataScanner {
     }
     var inserted = 0
     if snapshot.count > 0 { await progress(0, snapshot.count) }
-    for start in stride(from: 0, to: snapshot.count, by: 256) {
-      let limit = min(256, snapshot.count - start)
-      let assets = try await PhotoLibraryReader.read {
-        try await reader.page(offset: start, limit: limit)
-      }
+    var page = try await Self.page(reader, offset: 0, count: snapshot.count)
+    for start in stride(from: 0, to: snapshot.count, by: Self.pageSize) {
+      let end = min(start + Self.pageSize, snapshot.count)
       try Task.checkCancellation()
+      // PhotoKit and the journal have separate executors and connections. Keep at most
+      // one read ahead while the current page commits. Never write a speculative page.
+      async let next = Self.page(reader, offset: end, count: snapshot.count)
+      let assets = page
       if !assets.isEmpty {
         inserted += try await database.write { db in
           try Task.checkCancellation()
@@ -89,7 +92,9 @@ actor PhotoMetadataScanner {
           return count
         }
       }
-      await progress(start + limit, snapshot.count)
+      await progress(end, snapshot.count)
+      try Task.checkCancellation()
+      page = try await next
     }
     try Task.checkCancellation()
     let pending = try await database.write { db in
@@ -109,6 +114,15 @@ actor PhotoMetadataScanner {
       )
     }
     return ImportSummary(inserted: inserted, needsGrouping: pending)
+  }
+
+  private static func page(
+    _ reader: any PhotoLibraryReading, offset: Int, count: Int
+  ) async throws -> [PhotoAssetScanRecord] {
+    guard offset < count else { return [] }
+    return try await PhotoLibraryReader.read {
+      try await reader.page(offset: offset, limit: min(pageSize, count - offset))
+    }
   }
 
   private static func checkGeneration(_ generation: String, db: SQLiteConnection) throws {

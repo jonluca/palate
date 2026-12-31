@@ -4,9 +4,10 @@ import Photos
 
 actor PhotoFoodAnalyzer {
   enum Scope: Equatable, Sendable {
-    case all, automatic, background, visit(String)
+    case all, localLibrary, automatic, background, visit(String)
 
     var isAutomatic: Bool { self == .automatic || self == .background }
+    var localOnly: Bool { self == .background || self == .localLibrary }
   }
 
   struct Label: Codable, Sendable {
@@ -48,7 +49,7 @@ actor PhotoFoodAnalyzer {
   ) async throws -> Result {
     let options = try PhotoAssetClassificationOptions(
       confidenceThreshold: 0.3, maximumLabelCount: 50,
-      mode: scope == .background ? .background : .foreground)
+      mode: scope == .background ? .background : .foreground, allowsNetworkAccess: !scope.localOnly)
     // Shutting down one paused scan must leave the next scan usable.
     lazy var pipeline = PhotoAssetClassificationPipeline()
     return try await analyze(database: database, scope: scope, progress: progress) { ids in
@@ -91,18 +92,29 @@ actor PhotoFoodAnalyzer {
     var processed = 0
     var failed = 0
     var food = 0
-    var retries: [String] = []
-    while true {
+    var cursor: Cursor?
+    var retryAfter: ContinuousClock.Instant?
+    while !scope.isAutomatic || !queue.isEmpty {
       try Task.checkCancellation()
       let ids: [String]
-      if !retries.isEmpty {
-        try await Task.sleep(for: .milliseconds(250))
-        ids = retries
+      if scope.isAutomatic {
+        ids = try await Self.automaticPage(database, scope: scope, queue: &queue)
       } else {
-        ids = scope.isAutomatic
-          ? try await Self.automaticPage(database, scope: scope, queue: &queue)
-          : try await Self.pendingPage(database, scope: scope)
-        if ids.isEmpty { break }
+        let page = try await Self.pendingPage(database, scope: scope, after: cursor)
+        if page.ids.isEmpty, let deadline = retryAfter {
+          // A failure only delays its own retry. Finish the rest of the library
+          // first, then seek through the remaining rows of the partial index.
+          try await Task.sleep(until: deadline, clock: .continuous)
+          cursor = nil
+          retryAfter = nil
+          continue
+        }
+        cursor = page.last
+        ids = page.ids
+      }
+      if ids.isEmpty {
+        if scope.isAutomatic { await progress(total, total) }
+        break
       }
       let outcomes = try await classify(ids)
       let detections = try outcomes.compactMap { result -> Detection? in
@@ -118,19 +130,22 @@ actor PhotoFoodAnalyzer {
       }
       let success = Set(detections.map(\.id))
       let misses = ids.filter { !success.contains($0) }
-      let retryIDs = try await Self.save(detections, ids: ids, misses: misses, scope: scope, in: database)
-      retries = misses.filter(retryIDs.contains)
+      let retryCount = try await Self.save(detections, ids: ids, misses: misses, scope: scope, in: database)
+      if retryCount > 0 { retryAfter = .now + .milliseconds(250) }
       food += detections.count(where: \.isFood)
-      failed += misses.count - retryIDs.count
+      failed += misses.count - retryCount
       processed += detections.count
-      await progress(min(total, processed + failed), total)
+      // A queued row can become ineligible while the previous page runs.
+      // Count the queue positions consumed, without counting skips as failures.
+      let completed = scope.isAutomatic ? total - queue.count : min(total, processed + failed)
+      await progress(completed, total)
     }
     return Result(analyzed: processed, failed: failed, food: food, repairedVisits: repaired)
   }
 
   private static func save(
     _ detections: [Detection], ids: [String], misses: [String], scope: Scope, in database: PalateDatabase
-  ) async throws -> Set<String> {
+  ) async throws -> Int {
     try await database.write { db in
       try Task.checkCancellation()
       for result in detections {
@@ -144,21 +159,21 @@ actor PhotoFoodAnalyzer {
             result.labels, .text(result.id),
           ])
       }
-      var retry = Set<String>()
+      var retry = 0
       if !misses.isEmpty {
         let missing = try SQLValue.json(misses)
         // A local-only request may miss iCloud photos. Rotate them behind untried
         // assets without spending any of their foreground retry budget.
-        if scope != .background {
+        if !scope.localOnly {
           try db.forEach(
             """
             UPDATE photos SET foodDetectionFailureCount=MIN(\(PalateSchema.foodRetryLimit),foodDetectionFailureCount+1)
             WHERE id IN (SELECT value FROM json_each(?)) AND foodDetected IS NULL
-            RETURNING id, foodDetectionFailureCount
+            RETURNING foodDetectionFailureCount
             """, [missing]
           ) { row in
-            if !scope.isAutomatic, let id = row.string("id"), let n = row.int("foodDetectionFailureCount"),
-              n < PalateSchema.foodRetryLimit { retry.insert(id) }
+            if !scope.isAutomatic, let n = row.int("foodDetectionFailureCount"),
+              n < PalateSchema.foodRetryLimit { retry += 1 }
           }
         }
         if scope.isAutomatic {
@@ -170,7 +185,7 @@ actor PhotoFoodAnalyzer {
         }
       }
       // Deferred photos have no new evidence for their visit summaries.
-      let changedIDs = scope == .background ? detections.map(\.id) : ids
+      let changedIDs = scope.localOnly ? detections.map(\.id) : ids
       guard !changedIDs.isEmpty else { return retry }
       let payload = try SQLValue.json(changedIDs)
       try db.execute(
@@ -244,7 +259,7 @@ actor PhotoFoodAnalyzer {
         FROM automatic_photo_deep_scan_queue q CROSS JOIN photos p ON p.id=q.assetId
         LEFT JOIN visits v ON v.id=p.visitId WHERE \(queued)
         """, [])
-    case .all:
+    case .all, .localLibrary:
       // The partial index is already ordered and sheds each successful row.
       return ("FROM photos p INDEXED BY idx_photos_pending_vision WHERE \(pending)", [])
     }
@@ -264,7 +279,7 @@ actor PhotoFoodAnalyzer {
     return "ORDER BY q.attemptCount,p.creationTime \(direction),q.assetId"
   }
 
-  // Order compact row identifiers once (8 bytes per entry) instead of sorting every four photos.
+  // Order compact row identifiers once (8 bytes per entry) instead of sorting every page.
   // Advancing the slice also prevents same-run retries of unavailable assets.
   private static func automaticQueue(_ database: PalateDatabase, scope: Scope) async throws -> ArraySlice<Int64> {
     let (from, _) = selection(scope)
@@ -287,7 +302,9 @@ actor PhotoFoodAnalyzer {
     let (from, _) = selection(scope)
     while !queue.isEmpty {
       try Task.checkCancellation()
-      let next = queue.prefix(4)
+      // Commit the first results promptly, then keep the foreground pipeline
+      // supplied across slow requests. Background expiration still costs at most four.
+      let next = queue.prefix(scope == .background || queue.startIndex == 0 ? 4 : 32)
       queue.removeFirst(next.count)
       // Visits can be rejected and photos can be unlinked during the scan.
       // Resolve just this page by primary key, using the current eligibility rules.
@@ -305,13 +322,24 @@ actor PhotoFoodAnalyzer {
     return []
   }
 
+  private struct Cursor: Sendable {
+    let time: SQLValue
+    let id: String
+  }
+
   private static func pendingPage(
-    _ database: PalateDatabase, scope: Scope
-  ) async throws -> [String] {
+    _ database: PalateDatabase, scope: Scope, after cursor: Cursor?
+  ) async throws -> (ids: [String], last: Cursor?) {
     let (from, args) = selection(scope)
     return try await database.read { db in
-      try db.rows("SELECT p.id " + from + " ORDER BY p.creationTime,p.id LIMIT 64", args)
-        .compactMap { $0.string("id") }
+      let seek = cursor == nil ? "" : " AND (p.creationTime,p.id)>(?,?)"
+      let bindings = cursor.map { [$0.time, SQLValue.text($0.id)] } ?? []
+      let rows = try db.rows(
+        "SELECT p.id,p.creationTime " + from + seek + " ORDER BY p.creationTime,p.id LIMIT 64",
+        args + bindings)
+      let ids = rows.compactMap { $0.string("id") }
+      guard let last = rows.last, let id = ids.last else { return ([], nil) }
+      return (ids, Cursor(time: last["creationTime"], id: id))
     }
   }
 }

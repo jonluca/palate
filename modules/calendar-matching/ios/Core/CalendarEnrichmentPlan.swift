@@ -7,6 +7,7 @@ struct CalendarEnrichmentPlan {
   struct Batch {
     let range: CalendarEventQueryWindow
     let windows: ArraySlice<CalendarEventQueryWindow>
+    let coverage: Coverage
 
     func firstWindow(start: Double, end: Double) -> Int? {
       var low = windows.startIndex, high = windows.endIndex
@@ -15,6 +16,49 @@ struct CalendarEnrichmentPlan {
         if windows[mid].endDateMs <= start { low = mid + 1 } else { high = mid }
       }
       return low < windows.endIndex && windows[low].startDateMs < end ? low : nil
+    }
+  }
+
+  // EventKit queries cover gaps between photos. Test the actual visit intervals
+  // before requesting details. The end times of non-contained visits increase
+  // with their starts, so one binary search identifies the first possible hit.
+  struct Coverage {
+    private let visits: [CalendarEventQueryWindow]
+
+    init(_ input: [CalendarMatchingVisit]) {
+      var ranges = [CalendarEventQueryWindow]()
+      for visit in input.sorted(by: { $0.startTimeMs < $1.startTimeMs }) {
+        if let last = ranges.last, last.endDateMs >= visit.endTimeMs { continue }
+        ranges.append(.init(startDateMs: visit.startTimeMs, endDateMs: visit.endTimeMs))
+      }
+      visits = ranges
+    }
+
+    func overlaps(start: Double, end: Double) -> Bool {
+      // Match the rounded EventKit snapshot and the matcher's strict boundaries.
+      let lower = start.rounded() - CalendarEnrichmentPlan.buffer
+      var low = 0, high = visits.count
+      while low < high {
+        let mid = low + (high - low) / 2
+        if visits[mid].endDateMs <= lower { low = mid + 1 } else { high = mid }
+      }
+      return low < visits.count && visits[low].startDateMs < end.rounded() + CalendarEnrichmentPlan.buffer
+    }
+  }
+
+  struct Page {
+    var events = [CalendarMatchingEvent]()
+    var skippedIDs = Set<String>()
+
+    // An earlier occurrence of the same ID wins even if it falls in a gap.
+    // Resolve its eligibility (including export markers) only on ID collisions.
+    static func needingDetails(_ pages: [Page]) -> [Int] {
+      var laterIDs = Set<String>()
+      return pages.indices.reversed().filter { index in
+        let page = pages[index]
+        laterIDs.formUnion(page.events.lazy.map(\.id))
+        return !laterIDs.isDisjoint(with: page.skippedIDs)
+      }
     }
   }
 
@@ -27,6 +71,7 @@ struct CalendarEnrichmentPlan {
     let maxSpan = 90 * day
     let windows = try CalendarVisitEventQueryWindowPlanner.windows(
       visits: visits, bufferMilliseconds: Self.buffer, coalescingGapMilliseconds: day)
+    let coverage = Coverage(visits)
     var result: [Batch] = []
     var first = windows.startIndex
     while first < windows.endIndex {
@@ -45,7 +90,7 @@ struct CalendarEnrichmentPlan {
       repeat {
         let end = min(start + maxSpan, windows[last].endDateMs)
         let range = CalendarEventQueryWindow(startDateMs: start, endDateMs: end)
-        result.append(Batch(range: range, windows: windows[first...last]))
+        result.append(Batch(range: range, windows: windows[first...last], coverage: coverage))
         start = end
       } while start < windows[last].endDateMs
       first = last + 1

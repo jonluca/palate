@@ -114,5 +114,6 @@ After changing Xcode source membership, run `xcodegen generate` from `native/ios
 - `./scripts/test-journal-visits.sh` checks paging, Review, merges, photo assignments, visit dates and Stats.
 - `./scripts/test-imports.sh` checks provider parsing, calendar and reservation imports, exports, guide patches and recovery.
 - `./scripts/test-photo-refresh.sh` checks scan progress, checkpoint recovery, cancellation and unresponsive reads with a simulated library.
+- `./scripts/benchmark-library-scan.sh --check` checks Photos and Calendar permissions for the Mac benchmark app without prompting. Omit `--check` to time a fresh PhotoKit, EventKit and Vision scan. macOS may request full access to both libraries again after a rebuild. The benchmark attempts each photo and video once using local thumbnails, prints elapsed times and aggregate counts, and removes its temporary journal on exit. Compare runs with the same asset, match and failure counts. The timer excludes compilation, permission prompts and UI rendering.
 
 The distribution command is `./native/ios/Build/submit.sh`. It refreshes the bundled guide, archives the app, uploads native symbols and sends the signed build to App Store Connect. [Release reporting configuration](docs/crash-reporting.md)
