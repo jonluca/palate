@@ -126,6 +126,8 @@ struct PhotoRefreshTests {
     try await checkDeferredRetries(db, analyzer)
     try await checkLocalLibrary(db, analyzer)
     try await checkInterruptedAnalysis(db, analyzer)
+    try await checkOverlap(db, analyzer)
+    try await checkKeywordResults(db, analyzer)
     try await checkBackground(db, analyzer)
     try await checkBufferedQueue(db, analyzer)
     try await checkGroupingResume(db, scanner)
@@ -219,6 +221,14 @@ struct PhotoRefreshTests {
     print("Passed full analysis of 10,001 photos including late matches and an ungrouped photo")
   }
 
+  private actor PageLog {
+    private(set) var pages: [[String]] = []
+    func append(_ ids: [String]) -> Int {
+      pages.append(ids)
+      return pages.count
+    }
+  }
+
   private static func checkDeferredRetries(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
     try await db.write {
       try $0.script("""
@@ -228,14 +238,15 @@ struct PhotoRefreshTests {
         """)
     }
     let order = (0..<130).map { String(format: "retry%03d", $0) }
-    var pages: [[String]] = []
+    let log = PageLog()
     let result = try await analyzer.analyze(database: db, scope: .all, progress: { _, _ in }) { ids in
-      pages.append(ids)
+      let count = await log.append(ids)
       return ids.compactMap { id in
-        if id == "retry063" || (pages.count <= 3 && (id == "retry064" || id == "retry129")) { return nil }
+        if id == "retry063" || (count <= 3 && (id == "retry064" || id == "retry129")) { return nil }
         return .success(.init(assetId: id, labels: []))
       }
     }
+    let pages = await log.pages
     precondition(pages.count == 5 && pages.prefix(3).flatMap { $0 } == order)
     precondition(pages[3] == ["retry063", "retry064", "retry129"] && pages[4] == ["retry063"])
     precondition(result.analyzed == 129 && result.failed == 1)
@@ -268,6 +279,88 @@ struct PhotoRefreshTests {
     }
     precondition(resumed.analyzed == 1)
     print("Passed automatic resume from the last completed page of a paused library scan")
+  }
+
+  private static func checkOverlap(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.script("""
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<64)
+        INSERT INTO photos(id,uri,creationTime) SELECT 'ahead'||i,'file',i FROM n;
+        """)
+    }
+    let (started, begin) = AsyncStream<Void>.makeStream()
+    let (stopped, end) = AsyncStream<Void>.makeStream()
+    // Fail cleanly if a regression prevents the overlapping page from starting.
+    let deadline = Task {
+      try await Task.sleep(for: .seconds(5))
+      begin.finish()
+    }
+    defer { deadline.cancel() }
+    let scan = Task {
+      try await analyzer.analyze(database: db, scope: .localLibrary, progress: { done, total in
+        precondition(done == 64 && total == 65)
+        // The second page should already be running even while this callback waits.
+        for await _ in started { break }
+        withUnsafeCurrentTask { $0?.cancel() }
+      }) { ids in
+        if ids == ["ahead64"] {
+          begin.yield(())
+          defer { end.yield(()) }
+          try await Task.sleep(for: .seconds(5))
+          preconditionFailure("An interrupted read-ahead should have been cancelled")
+        }
+        return ids.map { .success(.init(assetId: $0, labels: [])) }
+      }
+    }
+    do {
+      _ = try await scan.value
+      preconditionFailure("A paused scan reported completion")
+    } catch is CancellationError {}
+    end.finish()
+    var iterator = stopped.makeAsyncIterator()
+    let cancelled = await iterator.next() != nil
+    precondition(cancelled)
+    let resumed = try await analyzer.analyze(database: db, scope: .localLibrary, progress: { _, _ in }) { ids in
+      precondition(ids == ["ahead64"])
+      return ids.map { .success(.init(assetId: $0, labels: [])) }
+    }
+    precondition(resumed.analyzed == 1)
+    print("Passed cancellation of the overlapping page and exact resume after the last commit")
+  }
+
+  private static func checkKeywordResults(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.script("""
+        INSERT INTO photos(id,uri,creationTime) VALUES
+          ('label0','file',1),('label1','file',2),('label2','file',3),('label3','file',4);
+        """)
+    }
+    let result = try await analyzer.analyze(database: db, scope: .all, progress: { _, _ in }) { ids in
+      ids.map { id in
+        var labels = [PhotoAssetClassificationLabel]()
+        if id != "label0" {
+          labels.append(.init(identifier: " PLATE ", confidence: id == "label2" ? 0.1 : 0.3))
+        }
+        if id == "label3" {
+          labels.append(.init(identifier: "outdoor", confidence: 1))
+          labels.append(.init(identifier: "plate", confidence: 0.9))
+        }
+        return .success(.init(assetId: id, labels: labels))
+      }
+    }
+    precondition(result.analyzed == 4 && result.food == 2)
+    try await db.read { db in
+      let rows = try db.rows("SELECT allLabels,foodLabels,foodConfidence FROM photos WHERE id LIKE 'label%' ORDER BY id")
+      precondition(rows[0].string("allLabels") == "[]" && rows[0].string("foodLabels") == "[]")
+      precondition(rows[1].string("allLabels") == rows[1].string("foodLabels"))
+      precondition(rows[1].double("foodConfidence") == Double(Float(0.3)))
+      precondition(rows[2].string("foodLabels") == "[]" && rows[2].double("foodConfidence") == 0)
+      precondition(rows[3].double("foodConfidence") == Double(Float(0.9)))
+      let data = Data((rows[3].string("foodLabels") ?? "").utf8)
+      let matches = try JSONDecoder().decode([PhotoFoodAnalyzer.Label].self, from: data)
+      precondition(matches.map(\.label) == [" PLATE ", "plate"])
+    }
+    print("Passed keyword reuse, per-photo thresholds, best confidence and label ordering")
   }
 
   private static func checkLocalLibrary(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
@@ -303,14 +396,15 @@ struct PhotoRefreshTests {
           ('cloud4','file',4,'meal',0), ('local','file',5,'meal',0), ('rejected','file',6,'skip',0);
         """)
     }
-    var order: [String] = []
+    let log = PageLog()
     let result = try await analyzer.analyze(database: db, scope: .background, progress: { _, _ in }) { ids in
-      order.append(contentsOf: ids)
+      _ = await log.append(ids)
       return ids.compactMap { id in
         guard id == "local" else { return nil }
         return .success(.init(assetId: id, labels: [.init(identifier: "plate", confidence: 0.9)]))
       }
     }
+    let order = await log.pages.flatMap { $0 }
     precondition(order == ["local", "cloud4", "cloud3", "cloud2", "cloud1"])
     precondition(result.analyzed == 1 && result.food == 1 && result.failed == 4)
     try await db.read { db in
@@ -337,13 +431,14 @@ struct PhotoRefreshTests {
           SELECT id,id='q0009' FROM photos WHERE id LIKE 'q%';
         """)
     }
-    var seen: [String] = []
+    let log = PageLog()
     let tracker = KnownLibrary(count: 1036)
     let result = try await analyzer.analyze(database: db, scope: .automatic, progress: {
       await tracker.record($0, $1)
     }) { ids in
-      precondition(seen.isEmpty ? ids.count == 4 : (1...32).contains(ids.count))
-      if seen.isEmpty {
+      let first = await log.append(ids) == 1
+      precondition(first ? ids.count == 4 : (1...32).contains(ids.count))
+      if first {
         try await db.write {
           try $0.script("""
             UPDATE visits SET status='rejected' WHERE id='small';
@@ -353,7 +448,6 @@ struct PhotoRefreshTests {
             """)
         }
       }
-      seen.append(contentsOf: ids)
       return ids.compactMap { id in
         id == "q0000" ? nil : .success(.init(assetId: id, labels: []))
       }
@@ -361,6 +455,7 @@ struct PhotoRefreshTests {
     let expected = Array(0...3) + Array(10...1035) + [9]
     let progress = await tracker.progress
     precondition(progress.first == 4 && progress.last == 1036 && progress == progress.sorted())
+    let seen = await log.pages.flatMap { $0 }
     precondition(seen == expected.map { String(format: "q%04d", $0) })
     precondition(result.analyzed == expected.count - 1 && result.failed == 1)
     print("Passed large queue, live exclusions, stable ties and no same-run retry of failed photos")

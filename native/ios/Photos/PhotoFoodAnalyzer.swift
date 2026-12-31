@@ -43,22 +43,64 @@ actor PhotoFoodAnalyzer {
     var isFood: Bool { confidence > 0 }
   }
 
-  func analyze(
-    database: PalateDatabase, scope: Scope,
-    progress: @Sendable (Int, Int) async -> Void
-  ) async throws -> Result {
+  // Keep the keyword snapshot and membership cache scoped to a single scan.
+  // A label's membership is stable, but its confidence varies with each image.
+  private struct DetectionBuilder {
+    let keywords: Set<String>
+    private let encoder = JSONEncoder()
+    private var membership: [String: Bool] = [:]
+
+    init(keywords: Set<String>) { self.keywords = keywords }
+
+    private mutating func isKeyword(_ label: Label) -> Bool {
+      if let match = membership[label.label] { return match }
+      let match = keywords.contains(label.normalized)
+      if membership.count < 4096 { membership[label.label] = match }
+      return match
+    }
+
+    private func encode(_ labels: [Label]) throws -> SQLValue {
+      if labels.isEmpty { return .text("[]") }
+      return .text(String(decoding: try encoder.encode(labels), as: UTF8.self))
+    }
+
+    mutating func detection(_ result: PhotoAssetClassificationOutcome) throws -> Detection? {
+      guard case .success(let classification) = result else { return nil }
+      var labels = [Label]()
+      labels.reserveCapacity(classification.labels.count)
+      var matches = [Label]()
+      var confidence: Float = 0
+      for observation in classification.labels {
+        let label = Label(label: observation.identifier, confidence: observation.confidence)
+        labels.append(label)
+        if label.confidence >= 0.3 && isKeyword(label) {
+          matches.append(label)
+          confidence = max(confidence, label.confidence)
+        }
+      }
+      let all = try encode(labels)
+      return Detection(
+        id: classification.assetId, labels: all,
+        foodLabels: matches.count == labels.count ? all : try encode(matches),
+        confidence: Double(confidence))
+    }
+  }
+
+  typealias Classifier = @Sendable ([String]) async throws -> [PhotoAssetClassificationOutcome]
+
+  private func libraryClassifier(for scope: Scope) throws -> Classifier {
     let options = try PhotoAssetClassificationOptions(
       confidenceThreshold: 0.3, maximumLabelCount: 50,
       mode: scope == .background ? .background : .foreground, allowsNetworkAccess: !scope.localOnly)
     // Shutting down one paused scan must leave the next scan usable.
-    lazy var pipeline = PhotoAssetClassificationPipeline()
-    return try await analyze(database: database, scope: scope, progress: progress) { ids in
+    let pipeline = PhotoAssetClassificationPipeline()
+    return { ids in
       let assets = try await PhotoLibraryReader.read {
         let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         return fetch.objects(at: IndexSet(integersIn: 0..<fetch.count))
       }
       guard !assets.isEmpty else { return [] }
-      return try await classifyPage { complete in
+      return try await self.classifyPage { complete in
         pipeline.classify(assets: assets, options: options, completion: complete)
       } cancel: {
         pipeline.shutdown()
@@ -68,7 +110,7 @@ actor PhotoFoodAnalyzer {
 
   func analyze(
     database: PalateDatabase, scope: Scope, progress: @Sendable (Int, Int) async -> Void,
-    classify: ([String]) async throws -> [PhotoAssetClassificationOutcome]
+    classify: Classifier? = nil
   ) async throws -> Result {
     var queue: ArraySlice<Int64> = []
     let repaired: Bool
@@ -82,6 +124,7 @@ actor PhotoFoodAnalyzer {
       total = try await Self.pendingCount(database, scope: scope)
     }
     guard total > 0 else { return Result(analyzed: 0, failed: 0, food: 0, repairedVisits: repaired) }
+    let classify = try classify ?? libraryClassifier(for: scope)
     let keywords = try await database.read { db in
       Set(
         try db.rows("SELECT keyword FROM food_keywords WHERE enabled=1")
@@ -89,45 +132,46 @@ actor PhotoFoodAnalyzer {
             $0.string("keyword")?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
           })
     }
+    var builder = DetectionBuilder(keywords: keywords)
     var processed = 0
     var failed = 0
     var food = 0
     var cursor: Cursor?
+    var ready: ClassifiedPage?
     var retryAfter: ContinuousClock.Instant?
+    let readAhead = scope == .all || scope == .localLibrary
     while !scope.isAutomatic || !queue.isEmpty {
       try Task.checkCancellation()
-      let ids: [String]
-      if scope.isAutomatic {
-        ids = try await Self.automaticPage(database, scope: scope, queue: &queue)
+      let page: ClassifiedPage
+      if let ready {
+        page = ready
+      } else if scope.isAutomatic {
+        let ids = try await Self.automaticPage(database, scope: scope, queue: &queue)
+        if ids.isEmpty {
+          await progress(total, total)
+          break
+        }
+        page = ClassifiedPage(ids: ids, last: nil, outcomes: try await classify(ids))
       } else {
-        let page = try await Self.pendingPage(database, scope: scope, after: cursor)
-        if page.ids.isEmpty, let deadline = retryAfter {
-          // A failure only delays its own retry. Finish the rest of the library
-          // first, then seek through the remaining rows of the partial index.
-          try await Task.sleep(until: deadline, clock: .continuous)
-          cursor = nil
-          retryAfter = nil
-          continue
-        }
-        cursor = page.last
-        ids = page.ids
+        page = try await Self.classifiedPage(database, scope: scope, after: cursor, classify: classify)
       }
-      if ids.isEmpty {
-        if scope.isAutomatic { await progress(total, total) }
-        break
+      ready = nil
+      if page.ids.isEmpty {
+        guard let deadline = retryAfter else { break }
+        // Finish the rest of the library before retrying unavailable images.
+        try await Task.sleep(until: deadline, clock: .continuous)
+        cursor = nil
+        retryAfter = nil
+        continue
       }
-      let outcomes = try await classify(ids)
-      let detections = try outcomes.compactMap { result -> Detection? in
-        guard case .success(let classification) = result else { return nil }
-        let labels = classification.labels.map {
-          Label(label: $0.identifier, confidence: $0.confidence)
-        }
-        let matches = labels.filter { $0.confidence >= 0.3 && keywords.contains($0.normalized) }
-        return Detection(
-          id: classification.assetId, labels: try .json(labels),
-          foodLabels: try .json(matches),
-          confidence: Double(matches.lazy.map(\.confidence).max() ?? 0))
-      }
+      cursor = page.last
+      // Only a whole-library scan can seek ahead without rechecking a live
+      // visit or queue. One child overlaps inference with this page's writes.
+      // Its results cannot be saved until the current commit and progress callback finish.
+      async let next = readAhead
+        ? Self.classifiedPage(database, scope: scope, after: page.last, classify: classify) : nil
+      let ids = page.ids
+      let detections = try page.outcomes.compactMap { try builder.detection($0) }
       let success = Set(detections.map(\.id))
       let misses = ids.filter { !success.contains($0) }
       let retryCount = try await Self.save(detections, ids: ids, misses: misses, scope: scope, in: database)
@@ -139,6 +183,8 @@ actor PhotoFoodAnalyzer {
       // Count the queue positions consumed, without counting skips as failures.
       let completed = scope.isAutomatic ? total - queue.count : min(total, processed + failed)
       await progress(completed, total)
+      try Task.checkCancellation()
+      ready = try await next
     }
     return Result(analyzed: processed, failed: failed, food: food, repairedVisits: repaired)
   }
@@ -325,6 +371,23 @@ actor PhotoFoodAnalyzer {
   private struct Cursor: Sendable {
     let time: SQLValue
     let id: String
+  }
+
+  private struct ClassifiedPage: Sendable {
+    let ids: [String]
+    let last: Cursor?
+    let outcomes: [PhotoAssetClassificationOutcome]
+  }
+
+  private static func classifiedPage(
+    _ database: PalateDatabase, scope: Scope, after cursor: Cursor?,
+    classify: Classifier
+  ) async throws -> ClassifiedPage {
+    try Task.checkCancellation()
+    let page = try await pendingPage(database, scope: scope, after: cursor)
+    try Task.checkCancellation()
+    let results = page.ids.isEmpty ? [] : try await classify(page.ids)
+    return ClassifiedPage(ids: page.ids, last: page.last, outcomes: results)
   }
 
   private static func pendingPage(
