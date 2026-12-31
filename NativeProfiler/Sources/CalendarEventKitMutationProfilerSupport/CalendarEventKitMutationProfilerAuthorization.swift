@@ -1,3 +1,0 @@
-import ProfilerEventAccess
-
-public typealias CalendarEventKitMutationProfilerAuthorization = ProfilerCalendarAccess

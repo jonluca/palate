@@ -46,40 +46,51 @@ enum JournalRead {
       ? "(instr(lower(\(column)),?1)>0 OR \(unicode))" : unicode
   }
 
+  enum Sort: String, CaseIterable, Sendable {
+    case recent = "Recent", confirmed = "Recently Confirmed", name = "A–Z", visits = "Most Visits"
+  }
+
+  enum Stars: String, CaseIterable, Sendable {
+    case all = "All", one = "1 star", two = "2 stars", three = "3 stars"
+    case lost = "Lost Stars", gained = "Gained Stars"
+  }
+
   static func home(
-    _ db: SQLiteConnection, query: String, sort: String, stars: String, offset: Int, limit: Int = 64
-  )
-    throws -> [JournalPlace]
-  {
+    _ db: SQLiteConnection, query: String, sort: Sort, stars: Stars, offset: Int, limit: Int = 64
+  ) throws -> [JournalPlace] {
     let query = query.lowercased()
-    let order =
-      [
-        "A–Z": "name COLLATE palate_locale, lastVisit DESC", "Most Visits": "visitCount DESC, lastVisit DESC",
-        "Recently Confirmed": "confirmed DESC, lastVisit DESC",
-      ][sort] ?? "lastVisit DESC"
+    let order = switch sort {
+    case .recent: "lastVisit DESC"
+    case .confirmed: "confirmed DESC, lastVisit DESC"
+    case .name: "name COLLATE palate_locale, lastVisit DESC"
+    case .visits: "visitCount DESC, lastVisit DESC"
+    }
     let star = { (column: String) in
       "CASE WHEN \(column) LIKE '%3 Star%' THEN 3 WHEN \(column) LIKE '%2 Star%' THEN 2 WHEN \(column) LIKE '%1 Star%' THEN 1 ELSE 0 END"
     }
     let current = star("award")
     let previous = star("coalesce(nullif(previousAward,''),award)")
-    let filter =
-      [
-        "1 star": "\(current)=1", "2 stars": "\(current)=2", "3 stars": "\(current)=3",
-        "Lost Stars": "\(previous)>\(current)", "Gained Stars": "\(previous)<\(current)",
-      ][stars]
+    let filter = switch stars {
+    case .all: "1"
+    case .one: "\(current)=1"
+    case .two: "\(current)=2"
+    case .three: "\(current)=3"
+    case .lost: "\(previous)>\(current)"
+    case .gained: "\(previous)<\(current)"
+    }
     let previousAward = """
       (SELECT v.awardAtVisit FROM visits v WHERE v.restaurantId=r.id AND v.status='confirmed'
         AND v.awardAtVisit IS NOT NULL ORDER BY v.startTime,v.id LIMIT 1)
       """
-    let filtersAward = filter != nil
-    let comparesAwards = stars == "Lost Stars" || stars == "Gained Stars"
+    let filtersAward = stars != .all
+    let comparesAwards = stars == .lost || stars == .gained
     let awardColumn = filtersAward ? ", \(currentAward) award" : ""
     let priorColumn = comparesAwards ? ", \(previousAward) previousAward" : ""
     let filterGuide = filtersAward ? "LEFT JOIN michelin_restaurants m ON m.id=r.id" : ""
     // The existing restaurant/status/time index groups visits in place. Only one sort
     // needs to fetch updatedAt from each visit; hydrate full cards after paging.
-    let confirmed = sort == "Recently Confirmed" ? ", max(updatedAt) confirmed" : ""
-    let sortName = sort == "A–Z" ? ",r.name" : ""
+    let confirmed = sort == .confirmed ? ", max(updatedAt) confirmed" : ""
+    let sortName = sort == .name ? ",r.name" : ""
     // Count this snapshot once. SQLite can then limit the sorted page without a window over every match.
     return try db.rows(
       """
@@ -92,7 +103,7 @@ enum JournalRead {
         FROM summary s CROSS JOIN restaurants r ON r.id=s.id
         \(filterGuide) WHERE \(contains("r.name",query:query))
       ), filtered AS MATERIALIZED (
-        SELECT * FROM matches WHERE \(filter ?? "1")
+        SELECT * FROM matches WHERE \(filter)
       ), page AS MATERIALIZED (
         SELECT * FROM filtered ORDER BY \(order),id LIMIT ? OFFSET ?
       )
@@ -147,39 +158,19 @@ enum JournalRead {
     -> [JournalPlace]
   {
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-    // The confirmed-visit join wins on sparse histories. Above roughly one visit per
-    // three saved places, filtering names first avoids repeated lookups and sorts.
-    let scanSaved =
-      try db.first(
-        """
-        SELECT EXISTS(SELECT 1 FROM visits WHERE status='confirmed' LIMIT 1
-          OFFSET ((SELECT count(*) FROM restaurants) / 3)) AS smaller
-        """
-      )?.int("smaller") == 1
     let name = name.lowercased()
-    let arguments: [SQLValue] = [.text(name), .integer(Int64(offset))]
-    if !scanSaved {
-      return try db.rows(
-        """
-        SELECT \(placeColumns),count(v.id) visitCount,max(v.startTime) lastVisit
-        FROM restaurants r JOIN visits v ON v.restaurantId=r.id AND v.status='confirmed'
-        LEFT JOIN michelin_restaurants m ON m.id=r.id
-        WHERE \(contains("r.name", query: name)) GROUP BY r.id
-        ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?2
-        """, arguments, map: JournalPlace.init)
-    }
-    let confirmed = "FROM visits v WHERE v.restaurantId=r.id AND v.status='confirmed'"
     return try db.rows(
       """
       WITH page AS MATERIALIZED (
-        SELECT r.id,(SELECT v.startTime \(confirmed) ORDER BY v.startTime DESC LIMIT 1) lastVisit
-        FROM restaurants r WHERE \(contains("r.name", query: name)) AND EXISTS(SELECT 1 \(confirmed))
-        ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?2
+        SELECT v.restaurantId id,count(*) visitCount,max(v.startTime) lastVisit
+        FROM visits v JOIN restaurants r ON r.id=v.restaurantId
+        WHERE v.status='confirmed' AND \(contains("r.name", query: name))
+        GROUP BY v.restaurantId ORDER BY lastVisit DESC,v.restaurantId LIMIT 64 OFFSET ?2
       )
-      SELECT \(placeColumns),(SELECT count(v.id) \(confirmed)) visitCount,page.lastVisit
-      FROM page CROSS JOIN restaurants r ON r.id=page.id LEFT JOIN michelin_restaurants m ON m.id=r.id
+      SELECT \(placeColumns),page.visitCount,page.lastVisit
+      FROM page JOIN restaurants r ON r.id=page.id LEFT JOIN michelin_restaurants m ON m.id=r.id
       ORDER BY page.lastVisit DESC,page.id
-      """, arguments, map: JournalPlace.init)
+      """, [.text(name), .integer(Int64(offset))], map: JournalPlace.init)
   }
 
   struct MergeGroup: Identifiable, Sendable, Equatable {
@@ -233,27 +224,12 @@ enum JournalRead {
       """, [.text(visit.id), .real(visit.startMilliseconds)], map: JournalVisit.init)
   }
 
+  enum HistoryFilter: String, CaseIterable, Sendable { case all, confirmed, pending, rejected, food }
+
   static func visits(
     _ db: SQLiteConnection, after: JournalVisit?, restaurantID: String, limit: Int = 64
   ) throws -> [JournalVisit] {
-    try visitPage(
-      db, filter: .confirmed, cursor: after.map { ($0.startMilliseconds, $0.id) },
-      restaurantID: restaurantID, limit: limit,
-      projection: "SELECT \(visitColumns),\(previewSelection(count: 4))", decode: JournalVisit.init)
-  }
-
-  enum HistoryFilter: String, CaseIterable, Sendable { case all, confirmed, pending, rejected, food }
-
-  static func history(
-    _ db: SQLiteConnection, filter: HistoryFilter, after: JournalVisitSummary?, limit: Int
-  ) throws -> [JournalVisitSummary] {
-    let projection = """
-      SELECT v.id,v.status,v.startTime,v.centerLat,v.centerLon,v.photoCount,v.foodProbable,v.calendarEventTitle,v.calendarEventIsAllDay,
-        COALESCE(r.name,m.name) name,\(previewSelection(count: 3))
-      """
-    return try visitPage(
-      db, filter: filter, cursor: after.map { ($0.startMilliseconds, $0.id) },
-      restaurantID: nil, limit: limit, projection: projection, decode: JournalVisitSummary.init)
+    try history(db, filter: .confirmed, after: after, limit: limit, restaurantID: restaurantID)
   }
 
   static func historyCounts(_ db: SQLiteConnection) throws -> [HistoryFilter: Int] {
@@ -267,10 +243,9 @@ enum JournalRead {
     return counts
   }
 
-  private static func visitPage<Row>(
-    _ db: SQLiteConnection, filter: HistoryFilter, cursor: (time: Double, id: String)?,
-    restaurantID: String?, limit: Int, projection: String, decode: (SQLRow) -> Row
-  ) throws -> [Row] {
+  static func history(
+    _ db: SQLiteConnection, filter: HistoryFilter, after: JournalVisit?, limit: Int, restaurantID: String? = nil
+  ) throws -> [JournalVisit] {
     var condition: String
     var args = [SQLValue]()
     switch filter {
@@ -284,42 +259,15 @@ enum JournalRead {
       condition += " AND v.restaurantId=?"
       args.append(.text(restaurantID))
     }
-    if let cursor {
+    if let after {
       condition += " AND (v.startTime,v.id)<(?,?)"
-      args += [.real(cursor.time), .text(cursor.id)]
+      args += [.real(after.startMilliseconds), .text(after.id)]
     }
+    let preview = previewSelection(count: restaurantID == nil ? 3 : 4)
     return try db.rows(
-      "\(projection) FROM visits v \(visitJoins) WHERE \(condition) ORDER BY v.startTime DESC,v.id DESC LIMIT ?",
-      args + [.integer(Int64(limit))], map: decode)
-  }
-}
-
-/// The visit-history list only retains values it presents or needs for pagination.
-struct JournalVisitSummary: Identifiable, Sendable {
-  let id, status: String
-  let name, eventTitle: String?
-  let startMilliseconds: Double
-  var start: Date { Date(timeIntervalSince1970: startMilliseconds / 1_000) }
-  let timeZone: TimeZone?
-  let photoCount: Int
-  let food, allDay: Bool
-  let preview: [String]
-
-  init(_ row: SQLRow) {
-    id = row.string("id") ?? ""
-    status = row.string("status") ?? "pending"
-    name = row.string("name")
-    // Clean once on the database actor when the page is read.
-    eventTitle = row.string("calendarEventTitle").map(CalendarTitleCleaner.cleanEventTitle)
-    startMilliseconds = row.double("startTime") ?? 0
-    if let latitude = row.double("centerLat"), let longitude = row.double("centerLon") {
-      timeZone = JournalTimeZone.find(latitude: latitude, longitude: longitude)
-    } else {
-      timeZone = nil
-    }
-    photoCount = row.int("photoCount") ?? 0
-    food = row.int("foodProbable") == 1
-    allDay = row.int("calendarEventIsAllDay") == 1
-    preview = JournalVisit.photoIDs(row)
+      """
+      SELECT \(visitColumns),\(preview) FROM visits v \(visitJoins)
+      WHERE \(condition) ORDER BY v.startTime DESC,v.id DESC LIMIT ?
+      """, args + [.integer(Int64(limit))], map: JournalVisit.init)
   }
 }

@@ -44,8 +44,7 @@ import MapKit
       var seen = Set<String>()
       return response.mapItems.compactMap { item -> JournalPlace? in
         guard let name = item.name, !name.isEmpty else { return nil }
-        var place = JournalPlace(mapItem: item)
-        place.suggestedDistance = location.distance(from: place.mapLocation)
+        let place = JournalPlace(mapItem: item, distanceFrom: location)
         return seen.insert(place.id).inserted ? place : nil
       }
     }
@@ -116,13 +115,10 @@ import MapKit
     let extra = extraPlaces(maps, near: guide)
     let event = visit.event.flatMap { $0.isEmpty ? nil : CalendarMatchName.event($0) }
     let ranked = (guide + extra).map { place in
-      var exact = false
-      var fuzzy = false
-      if let event {
+      let (exact, fuzzy) = event.map { event in
         let name = CalendarMatchName.restaurant(place.name)
-        exact = event.matchesExactly(name)
-        fuzzy = event.matchesFuzzily(name)
-      }
+        return (event.matchesExactly(name), event.matchesFuzzily(name))
+      } ?? (false, false)
       return (
         place: place, exact: exact, fuzzy: fuzzy, guide: guideIDs.contains(place.id),
         distance: place.suggestedDistance ?? center.distance(from: place.mapLocation)

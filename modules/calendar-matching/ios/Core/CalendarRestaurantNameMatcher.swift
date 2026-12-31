@@ -1,80 +1,27 @@
 import Foundation
 
-internal enum CalendarRestaurantNameMatcher {
+enum CalendarRestaurantNameMatcher {
   private static let insignificantWords: Set<String> = [
     "the", "restaurant", "cafe", "café", "bar", "bistro", "kitchen", "grill", "house",
     "room", "place", "a", "an", "and", "&", "eatery", "dining", "tavern", "pub", "inn",
     "lounge", "spot", "joint", "diner", "at", "of", "in", "on", "for",
   ]
 
-  internal static func isExactMatch(calendarTitle: String, restaurantName: String) -> Bool {
-    guard !calendarTitle.isEmpty, !restaurantName.isEmpty else {
-      return false
-    }
-
-    let cleanedCalendar = CalendarTitleCleaner.stripComparisonAffixes(
-      CalendarTitleCleaner.cleanEventTitle(calendarTitle)
-    )
-    let cleanedRestaurant = CalendarTitleCleaner.stripComparisonAffixes(restaurantName)
-    let normalizedCalendar = CalendarNameNormalizer.normalize(cleanedCalendar)
-    let normalizedRestaurant = CalendarNameNormalizer.normalize(cleanedRestaurant)
-
-    return isExactMatch(
-      normalizedCalendar: normalizedCalendar,
-      cleanedRestaurant: cleanedRestaurant,
-      normalizedRestaurant: normalizedRestaurant
-    )
+  static func isExactMatch(calendarTitle: String, restaurantName: String) -> Bool {
+    CalendarMatchName(eventTitle: calendarTitle).matchesExactly(CalendarMatchName(restaurantName))
   }
 
-  internal static func isExactMatch(
-    normalizedCalendar: String,
-    cleanedRestaurant: String,
-    normalizedRestaurant: String
-  ) -> Bool {
-
-    guard normalizedCalendar.utf16.count >= 3, normalizedRestaurant.utf16.count >= 3 else {
-      return false
-    }
-    if normalizedCalendar == normalizedRestaurant {
-      return true
-    }
-
-    return cleanedRestaurant.utf16.count >= 8
-      && normalizedCalendar.split(separator: " ").contains { $0 == normalizedRestaurant }
+  static func isFuzzyMatch(_ first: String, _ second: String) -> Bool {
+    isFuzzyMatch(
+      normalizedFirst: CalendarNameNormalizer.normalize(first),
+      normalizedSecond: CalendarNameNormalizer.normalize(second))
   }
 
-  internal static func isFuzzyMatch(
-    _ first: String,
-    _ second: String,
-    threshold: Int = 3
-  ) -> Bool {
-    let normalizedFirst = CalendarNameNormalizer.normalize(first)
-    let normalizedSecond = CalendarNameNormalizer.normalize(second)
-
-    return isFuzzyMatch(
-      normalizedFirst: normalizedFirst,
-      normalizedSecond: normalizedSecond,
-      threshold: threshold
-    )
-  }
-
-  internal static func isFuzzyMatch(
-    normalizedFirst: String,
-    normalizedSecond: String,
-    threshold: Int = 3
-  ) -> Bool {
-
-    guard normalizedFirst.utf16.count >= threshold, normalizedSecond.utf16.count >= threshold else {
-      return false
-    }
-    if normalizedFirst == normalizedSecond || normalizedFirst.contains(normalizedSecond)
-      || normalizedSecond.contains(normalizedFirst)
-    {
-      return true
-    }
-
-    return containsSignificantWords(of: normalizedFirst, in: normalizedSecond)
-      || containsSignificantWords(of: normalizedSecond, in: normalizedFirst)
+  static func isFuzzyMatch(normalizedFirst first: String, normalizedSecond second: String) -> Bool {
+    guard first.utf16.count >= 3, second.utf16.count >= 3 else { return false }
+    return first.contains(second) || second.contains(first)
+      || containsSignificantWords(of: first, in: second)
+      || containsSignificantWords(of: second, in: first)
   }
 
   private static func containsSignificantWords(of name: String, in other: String) -> Bool {

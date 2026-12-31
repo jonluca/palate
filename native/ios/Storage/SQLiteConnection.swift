@@ -6,18 +6,22 @@ final class SQLiteConnection {
   private let handle: OpaquePointer
   private final class Statement {
     let handle: OpaquePointer
-    private var generation: Int32 = -1
     private var columns: SQLRow.Columns?
 
-    init(_ handle: OpaquePointer) { self.handle = handle }
+    init(_ sql: String, on connection: OpaquePointer) throws {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(connection, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        throw StorageError(String(cString: sqlite3_errmsg(connection)))
+      }
+      handle = prepared
+    }
 
     // sqlite3_step may reprepare SELECT * against a new schema before its first row.
     func resultColumns() -> SQLRow.Columns {
-      let current = sqlite3_stmt_status(handle, SQLITE_STMTSTATUS_REPREPARE, 0)
-      if let columns, current == generation { return columns }
+      let changes = sqlite3_stmt_status(handle, SQLITE_STMTSTATUS_REPREPARE, 1)
+      if let columns, changes == 0 { return columns }
       let layout = SQLRow.Columns(handle)
       columns = layout
-      generation = current
       return layout
     }
 
@@ -76,9 +80,7 @@ final class SQLiteConnection {
           decoding: UnsafeRawBufferPointer(start: rhs, count: Int(rhsSize)), as: UTF8.self)
         return Int32(left.localizedCompare(right).rawValue)
       }, nil)
-    guard collation == SQLITE_OK else {
-      throw StorageError(String(cString: sqlite3_errmsg(handle)))
-    }
+    guard collation == SQLITE_OK else { throw StorageError(String(cString: sqlite3_errmsg(handle))) }
   }
 
   deinit {
@@ -95,17 +97,9 @@ final class SQLiteConnection {
   private func withStatement<T>(
     _ sql: String, _ args: [SQLValue], _ body: (Statement) throws -> T
   ) throws -> T {
-    let preparedStatement: Statement
-    if let cached = statements.removeValue(forKey: sql) {
-      preparedStatement = cached
-    } else {
-      var prepared: OpaquePointer?
-      guard sqlite3_prepare_v2(handle, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
-        throw failure()
-      }
-      preparedStatement = Statement(prepared)
-    }
-    let statement = preparedStatement.handle
+    // Check out the statement so a nested query can safely use the same SQL.
+    let prepared = try statements.removeValue(forKey: sql) ?? Statement(sql, on: handle)
+    let statement = prepared.handle
     defer {
       sqlite3_reset(statement)
       sqlite3_clear_bindings(statement)
@@ -113,7 +107,7 @@ final class SQLiteConnection {
       if statements.count >= 96, let victim = statements.keys.first {
         statements.removeValue(forKey: victim)
       }
-      statements[sql] = preparedStatement
+      statements[sql] = prepared
     }
     guard sqlite3_bind_parameter_count(statement) == args.count else {
       throw StorageError("Incorrect number of SQLite parameters.")
@@ -138,52 +132,45 @@ final class SQLiteConnection {
       }
       guard code == SQLITE_OK else { throw failure() }
     }
-    return try body(preparedStatement)
+    return try body(prepared)
   }
 
   var filePath: String? { sqlite3_db_filename(handle, "main").map { String(cString: $0) } }
   var changes: Int { Int(sqlite3_changes(handle)) }
 
+  private func step(_ statement: Statement) throws -> Bool {
+    switch sqlite3_step(statement.handle) {
+    case SQLITE_ROW: true
+    case SQLITE_DONE: false
+    default: throw failure()
+    }
+  }
+
   func execute(_ sql: String, _ args: [SQLValue] = []) throws {
-    try withStatement(sql, args) { prepared in
-      let statement = prepared.handle
-      var code = sqlite3_step(statement)
-      while code == SQLITE_ROW { code = sqlite3_step(statement) }
-      guard code == SQLITE_DONE else { throw failure() }
+    try withStatement(sql, args) { statement in
+      while try step(statement) {} // Drain PRAGMAs that also return rows.
     }
   }
 
   func forEach(_ sql: String, _ args: [SQLValue] = [], _ body: (SQLRow) throws -> Void) throws {
-    try withStatement(sql, args) { prepared in
-      let statement = prepared.handle
-      var code = sqlite3_step(statement)
-      if code == SQLITE_ROW {
-        let columns = prepared.resultColumns()
-        repeat {
-          try body(SQLRow(statement, columns: columns))
-          code = sqlite3_step(statement)
-        } while code == SQLITE_ROW
-      }
-      guard code == SQLITE_DONE else { throw failure() }
+    try withStatement(sql, args) { statement in
+      guard try step(statement) else { return }
+      let columns = statement.resultColumns()
+      repeat {
+        try body(SQLRow(statement.handle, columns: columns))
+      } while try step(statement)
     }
   }
 
   func first(_ sql: String, _ args: [SQLValue] = []) throws -> SQLRow? {
-    try first(sql, args) { SQLRow($0.handle, columns: $0.resultColumns()) }
+    try withStatement(sql, args) { statement in
+      guard try step(statement) else { return nil }
+      return SQLRow(statement.handle, columns: statement.resultColumns())
+    }
   }
 
   func hasRow(_ sql: String, _ args: [SQLValue] = []) throws -> Bool {
-    try first(sql, args) { _ in true } ?? false
-  }
-
-  private func first<T>(_ sql: String, _ args: [SQLValue], _ read: (Statement) -> T) throws -> T? {
-    try withStatement(sql, args) { prepared in
-      switch sqlite3_step(prepared.handle) {
-      case SQLITE_ROW: return read(prepared)
-      case SQLITE_DONE: return nil
-      default: throw failure()
-      }
-    }
+    try withStatement(sql, args, step)
   }
 
   func rows(_ sql: String, _ args: [SQLValue] = []) throws -> [SQLRow] {

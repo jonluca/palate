@@ -2,11 +2,18 @@ import Foundation
 
 actor GuideUpdates {
   static let shared = GuideUpdates()
-  private let origin = URL(string: "https://michelin-guide-tracker.jonlucadecaro96.workers.dev")!
-  private var inFlight: Task<Void, Error>?
+  private let fm = FileManager.default
   private var cleaned = false
-  private var lastCheck = Date.distantPast
-  private var lastAttempt = Date.distantPast
+  private enum Refresh {
+    case waiting(until: Date)
+    case running(Task<Void, Error>)
+  }
+  private var refreshState = Refresh.waiting(until: .distantPast)
+
+  private func endpoint(_ path: String) throws -> URL {
+    try URL("https://michelin-guide-tracker.jonlucadecaro96.workers.dev", strategy: .url)
+      .appendingPathComponent(path)
+  }
 
   private struct Plan: Decodable {
     let schemaVersion: Int
@@ -15,21 +22,22 @@ actor GuideUpdates {
   }
 
   private func download(_ path: String) async throws -> URL {
-    let (location, response) = try await URLSession.shared.download(
-      from: origin.appendingPathComponent(path))
+    let (location, response) = try await URLSession.shared.download(from: endpoint(path))
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-      try? FileManager.default.removeItem(at: location)
+      try? fm.removeItem(at: location)
       throw URLError(.badServerResponse)
     }
     return location
   }
 
-  private func patched(from: String, base: URL, target: GuideRelease, staging: URL) async throws -> URL
+  private func patched(from base: GuideRelease.Installation, target: GuideRelease, staging: URL)
+    async throws -> URL
   {
-    var parts = URLComponents(
-      url: origin.appendingPathComponent("v1/catalog/updates"), resolvingAgainstBaseURL: false)!
-    parts.queryItems = [.init(name: "from", value: from), .init(name: "to", value: target.version)]
-    let (data, response) = try await URLSession.shared.data(from: parts.url!)
+    let from = String(base.receipt.version.dropFirst(GuideRelease.prefix.count))
+    let url = try endpoint("v1/catalog/updates").appending(queryItems: [
+      .init(name: "from", value: from), .init(name: "to", value: target.version),
+    ])
+    let (data, response) = try await URLSession.shared.data(from: url)
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
       throw URLError(.badServerResponse)
     }
@@ -38,7 +46,7 @@ actor GuideUpdates {
       plan.toVersion == target.version, (1...4).contains(plan.patches.count),
       plan.patches.last?.targetByteLength == target.artifact.byteLength
     else { throw GuideDelta.Failure.invalidRelease }
-    var input = base
+    var input = base.url
     var hash = from
     var seen: Set<String> = [from]
     var budget = target.artifact.byteLength
@@ -51,7 +59,7 @@ actor GuideUpdates {
       else { throw GuideDelta.Failure.invalidRelease }
       budget -= step.byteLength
       let file = try await download(step.url)
-      defer { try? FileManager.default.removeItem(at: file) }
+      defer { try? fm.removeItem(at: file) }
       let output = staging.appendingPathComponent(step.toVersion)
       try GuideDelta.apply(step, source: input, patch: file, destination: output)
       input = output
@@ -62,21 +70,20 @@ actor GuideUpdates {
   }
 
   func refresh(_ store: PalateStore, force: Bool = false) async throws {
-    if let inFlight { return try await inFlight.value }
-    guard
-      force
-        || (Date.now.timeIntervalSince(lastCheck) > 900
-          && Date.now.timeIntervalSince(lastAttempt) > 60)
-    else { return }
-    lastAttempt = .now
-    let task = Task(priority: .utility) { try await self.update(store) }
-    inFlight = task
-    defer { inFlight = nil }
-    try await task.value
+    switch refreshState {
+    case .running(let task): try await task.value
+    case .waiting(let until):
+      guard force || Date.now > until else { return }
+      var next = max(until, Date.now.addingTimeInterval(60))
+      defer { refreshState = .waiting(until: next) }
+      let task = Task(priority: .utility) { try await self.update(store) }
+      refreshState = .running(task)
+      try await task.value
+      next = Date.now.addingTimeInterval(900)
+    }
   }
 
   private func cleanDirectory(_ dir: URL, keeping version: String) throws {
-    let fm = FileManager.default
     guard fm.fileExists(atPath: dir.path) else { return }
     for file in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
       let name = file.lastPathComponent
@@ -94,48 +101,38 @@ actor GuideUpdates {
   }
 
   private func update(_ store: PalateStore) async throws {
-    let active = try await store.database.catalogVersion()
+    let active = try await store.database.catalog()
     let directory = await store.database.catalogDirectory
     if !cleaned {
       excludeGuideFromBackup(directory)
-      try cleanDirectory(directory, keeping: active)
+      try cleanDirectory(directory, keeping: active.receipt.version)
       cleaned = true
     }
-    let oldHash = String(active.dropFirst(GuideRelease.prefix.count))
     let defaults = UserDefaults.standard
     var request = URLRequest(
-      url: origin.appendingPathComponent("v1/catalog/manifest"),
+      url: try endpoint("v1/catalog/manifest"),
       cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-    if defaults.string(forKey: "guideCheckedVersion") == active,
-      let tag = defaults.string(forKey: "guideETag")
-    {
-      request.setValue(tag, forHTTPHeaderField: "If-None-Match")
+    if defaults.string(forKey: "guideCheckedVersion") == active.receipt.version {
+      request.setValue(defaults.string(forKey: "guideETag"), forHTTPHeaderField: "If-None-Match")
     }
     let (data, response) = try await URLSession.shared.data(for: request)
     guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-    if http.statusCode == 304, request.value(forHTTPHeaderField: "If-None-Match") != nil {
-      lastCheck = .now
-      return
-    }
+    if http.statusCode == 304, request.value(forHTTPHeaderField: "If-None-Match") != nil { return }
     guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
     let next = try GuideRelease.decode(data)
     let receipt = next.receipt(etag: http.value(forHTTPHeaderField: "ETag"))
-    let prior = try await store.database.read { try PalateDatabase.receipt($0, version: active)?.publication }
-    if let prior, let published = receipt.publication, published < prior {
-      lastCheck = .now
+    if let prior = active.receipt.publication, let published = receipt.publication, published < prior {
       return
     }
     let version = next.datasetVersion
-    if version != active {
-      let fm = FileManager.default
+    if version != active.receipt.version {
       let staging = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
       try fm.createDirectory(at: staging, withIntermediateDirectories: true)
       excludeGuideFromBackup(directory)
       defer { try? fm.removeItem(at: staging) }
       let file: URL
       do {
-        let base = try await store.database.catalogURL()
-        file = try await patched(from: oldHash, base: base, target: next, staging: staging)
+        file = try await patched(from: active, target: next, staging: staging)
       } catch {
         try Task.checkCancellation()
         let full = try await download(next.artifact.url)
@@ -158,8 +155,7 @@ actor GuideUpdates {
       await store.changed()
       try cleanDirectory(directory, keeping: version)
     }
-    defaults.set(http.value(forHTTPHeaderField: "ETag"), forKey: "guideETag")
+    defaults.set(receipt.etag, forKey: "guideETag")
     defaults.set(version, forKey: "guideCheckedVersion")
-    lastCheck = .now
   }
 }

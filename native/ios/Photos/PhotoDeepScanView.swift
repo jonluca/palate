@@ -6,7 +6,7 @@ struct PhotoDeepScanView: View {
   @State private var confirm = false
   @State private var started = false
 
-  private var running: Bool { started && scan.activity == .vision && scan.visionVisitID == nil }
+  private var running: Bool { started && scan.activity == .deep(completesScan: false) }
 
   var body: some View {
     Group {
@@ -16,10 +16,10 @@ struct PhotoDeepScanView: View {
             title: "Deep Scan Photos", detail: "Thoroughly check remaining photos for missed food",
             symbol: "eye.fill", color: .pink)
           if running {
-            ProgressView(value: scan.fraction).tint(.pink)
+            ProgressView(value: scan.progress.fraction).tint(.pink)
               .accessibilityLabel("Deep scan progress")
-            Text(scan.detail.isEmpty ? "Preparing photos…" : scan.detail).font(.footnote)
-            if let pace = scan.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
+            Text(scan.progress.detail).font(.footnote)
+            if let pace = scan.progress.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
           } else {
             SettingsUI.Action(title: "Deep Scan All Photos", symbol: "eye.fill", color: .pink) {
               confirm = true
@@ -28,7 +28,7 @@ struct PhotoDeepScanView: View {
           }
         }
       }
-      if started, scan.activity == .idle, let result = scan.failure ?? scan.message {
+      if started, !scan.isWorking, let result = scan.notice?.text {
         Text(result).font(.footnote).foregroundStyle(.secondary)
           .task(id: result) {
             try? await Task.sleep(for: .seconds(6))
@@ -40,7 +40,7 @@ struct PhotoDeepScanView: View {
       Button("Cancel", role: .cancel) {}
       Button("Start Deep Scan") {
         started = true
-        scan.analyze(store: store)
+        scan.start(.deep(completesScan: false), store: store)
       }
     } message: {
       Text(

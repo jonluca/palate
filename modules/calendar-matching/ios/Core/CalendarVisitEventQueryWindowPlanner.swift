@@ -1,7 +1,7 @@
-public enum CalendarVisitEventQueryWindowPlanner {
+enum CalendarVisitEventQueryWindowPlanner {
   private typealias PlanningError = CalendarVisitEventQueryWindowPlannerError
 
-  public static func windows(
+  static func windows(
     visits: [CalendarMatchingVisit],
     bufferMilliseconds: Double,
     coalescingGapMilliseconds: Double

@@ -1,235 +1,152 @@
 import SwiftUI
 
 struct JournalRestaurantEditView: View {
-  @Environment(PalateStore.self) private var store
-  @Environment(\.dismiss) private var dismiss
+  private typealias Match = JournalGooglePlaces.Place
+  private enum Screen {
+    case start, fields, searching(String), failed
+    case results([Match], importing: String? = nil)
+
+    var importing: String? {
+      guard case .results(_, let id) = self else { return nil }
+      return id
+    }
+  }
+
   @State var place: JournalPlace
-  @State private var search = false
-  @State private var saving = false
-  @State private var error: String?
-
+  private var editor = JournalEditor()
   @AppStorage("googleMapsApiKey") private var apiKey = ""
+  @State private var screen = Screen.start
   @State private var query = ""
-  @State private var submission: UUID?
-  @State private var matches: [JournalGooglePlaces.Place] = []
-  @State private var loading = false
-  @State private var searchFailed = false
-  @State private var importing: String?
-  @State private var appeared = false
+
   var body: some View {
-    VStack(spacing: 0) {
-      ZStack {
-        Text("Edit Restaurant").font(.subheadline.weight(.semibold))
-        HStack {
-          Button("Cancel") { dismiss() }
-          Spacer()
-          Button("Save") { save() }.fontWeight(.semibold).disabled(
-            saving || importing != nil || place.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }.foregroundStyle(PalateStyle.blue)
-      }.padding(16)
-      Divider()
-      ScrollView {
-        if search { lookup.padding(16) } else { fields.padding(16) }
+    NavigationStack {
+      Form {
+        switch screen {
+        case .start, .fields: fields
+        case .searching(let term):
+          searchBar
+          ProgressView("Searching Google Maps…").task(id: term) { await search(term) }
+        case .failed:
+          searchBar
+          Text("Couldn’t search Google Maps. Tap Search to try again.")
+        case .results(let matches, let id):
+          searchBar
+          Section(matches.isEmpty ? "Search for a restaurant to import details" : "Select to import details") {
+            ForEach(matches, id: \.placeID) { match in
+              Button { screen = .results(matches, importing: match.placeID) } label: {
+                HStack {
+                  VStack(alignment: .leading) {
+                    Text(match.name).fontWeight(.semibold)
+                    Text(match.formattedAddress ?? match.vicinity ?? "").font(.footnote).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  if id == match.placeID { ProgressView() } else { Image(systemName: "chevron.right") }
+                }
+              }.buttonStyle(.plain)
+            }
+          }.disabled(id != nil)
+        }
       }.scrollDismissesKeyboard(.interactively)
-    }.background(.black).buttonStyle(.plain)
-      .onAppear {
-        guard !appeared else { return }
-        appeared = true
-        if !apiKey.isEmpty { beginSearch() }
+        .navigationTitle("Edit Restaurant").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editor.dismiss() } }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Save") {
+              editor.save { [place] in try JournalWrite.register($0, place, editing: true) }
+            }.disabled(screen.importing != nil || place.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          }
+        }
+    }.disabled(editor.saving).interactiveDismissDisabled(editor.saving).modifier(editor.alert)
+      .onAppear { if case .start = screen, !apiKey.isEmpty { beginSearch() } }
+      .task(id: screen.importing) {
+        guard case .results(let matches, let id?) = screen else { return }
+        do {
+          guard let detail = try await JournalGooglePlaces.shared.details(id, apiKey: apiKey) else {
+            throw StorageError("No details were found for this restaurant.")
+          }
+          guard !Task.isCancelled, screen.importing == id else { return }
+          let found = JournalPlace(google: detail)
+          place.name = found.name
+          if !found.address.isEmpty { place.address = found.address }
+          if !found.phone.isEmpty { place.phone = found.phone }
+          if !found.website.isEmpty { place.website = found.website }
+          place.price = found.price ?? place.price
+          screen = .fields
+        } catch {
+          guard !Task.isCancelled, screen.importing == id else { return }
+          screen = .results(matches)
+          editor.error = error.localizedDescription
+        }
       }
-      .task(id: submission) { if search && submission != nil { await fetch() } }
-      .task(id: importing) { if let importing { await apply(importing) } }
-      .modifier(JournalErrorModifier(message: $error))
   }
 
-  private var fields: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Button(action: beginSearch) {
-        HStack(spacing: 12) {
-          Image(systemName: "location.fill").foregroundStyle(.blue).frame(width: 40, height: 40)
-            .background(.blue.opacity(0.15), in: .circle)
-          VStack(alignment: .leading, spacing: 3) {
-            Text("Import from Google Maps").font(.headline)
-            Text("Search and pull restaurant info").font(.footnote).foregroundStyle(
-              PalateStyle.muted)
-          }
-          Spacer()
-          Image(systemName: "chevron.right").foregroundStyle(PalateStyle.muted)
-        }.padding(16).palateCard()
-      }.padding(.bottom, 8)
-      field("Name", "Restaurant name", $place.name)
-      field("Address", "Street address", $place.address)
-      field("Cuisine Type", "e.g., Italian, Japanese, French", $place.cuisine)
-      VStack(alignment: .leading, spacing: 6) {
-        caption("Price Level")
-        HStack {
-          ForEach(1...4, id: \.self) { level in
-            Button {
-              place.price = level == place.price ? nil : level
-            } label: {
-              Text(String(repeating: "$", count: level)).font(.subheadline).frame(
-                maxWidth: .infinity, minHeight: 42
-              )
-              .background(
-                level == place.price ? PalateStyle.blue : PalateStyle.surface,
-                in: .rect(cornerRadius: 8))
-            }.accessibilityAddTraits(level == place.price ? .isSelected : [])
-          }
-        }
-      }
-      field("Phone", "+1 (555) 123-4567", $place.phone).keyboardType(.phonePad)
-      HStack(alignment: .bottom) {
-        field("Website", "https://...", $place.website).keyboardType(.URL)
-          .textInputAutocapitalization(.never)
-        if let url = place.websiteURL {
-          Link(destination: url) {
-            Image(systemName: "safari").frame(width: 48, height: 44).foregroundStyle(.blue)
-              .background(PalateStyle.surface, in: .rect(cornerRadius: 8))
-          }.accessibilityLabel("Open website")
-        }
-      }
-      field("Notes", "Personal notes about this restaurant...", $place.notes, multiline: true)
-      caption("QUICK ACTIONS").padding(.top, 8)
+  @ViewBuilder private var fields: some View {
+    Button("Import from Google Maps", systemImage: "location.fill", action: beginSearch)
+      .accessibilityHint("Search and pull restaurant info")
+    Section("Name") { TextField("Restaurant name", text: $place.name) }
+    Section("Address") { TextField("Street address", text: $place.address) }
+    Section("Cuisine Type") { TextField("e.g., Italian, Japanese, French", text: $place.cuisine) }
+    Section("Price Level") {
       HStack {
-        Button(action: place.openInMaps) {
-          Label("Open in Maps", systemImage: "map").frame(maxWidth: .infinity).padding(12)
-            .background(PalateStyle.surface, in: .rect(cornerRadius: 8))
+        ForEach(1...4, id: \.self) { level in
+          let selected = level == place.price
+          Button { place.price = selected ? nil : level } label: {
+            Text(String(repeating: "$", count: level)).frame(maxWidth: .infinity)
+          }.tint(selected ? PalateStyle.blue : .gray).accessibilityAddTraits(selected ? .isSelected : [])
         }
-        if let url = place.phoneURL {
-          Link(destination: url) {
-            Label("Call", systemImage: "phone").frame(maxWidth: .infinity).padding(12).background(
-              PalateStyle.surface, in: .rect(cornerRadius: 8))
-          }
+      }.buttonStyle(.bordered)
+    }
+    Section("Phone") { TextField("+1 (555) 123-4567", text: $place.phone).keyboardType(.phonePad) }
+    Section("Website") {
+      HStack {
+        TextField("https://...", text: $place.website).keyboardType(.URL).textInputAutocapitalization(.never)
+        if let url = place.websiteURL {
+          Link("Open website", destination: url).buttonStyle(.borderless)
         }
-      }.font(.subheadline)
+      }
+    }
+    Section("Notes") {
+      TextField("Personal notes about this restaurant...", text: $place.notes, axis: .vertical).lineLimit(3...8)
+    }
+    Section("Quick Actions") {
+      Button("Open in Maps", systemImage: "map", action: place.openInMaps)
+      if let url = place.phoneURL { Link(destination: url) { Label("Call", systemImage: "phone") } }
     }
   }
-  private func caption(_ value: String) -> some View {
-    Text(value).font(.footnote.weight(.medium)).foregroundStyle(PalateStyle.secondaryText)
-  }
-  private func field(
-    _ name: String, _ placeholder: String, _ value: Binding<String>, multiline: Bool = false
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      caption(name)
-      TextField(placeholder, text: value, axis: multiline ? .vertical : .horizontal).font(
-        .system(size: 14)
-      ).lineLimit(multiline ? 3...8 : 1...1)
-        .padding(12).background(PalateStyle.surface, in: .rect(cornerRadius: 8)).accessibilityLabel(
-          name)
-    }
-  }
+
   private func beginSearch() {
     guard !apiKey.isEmpty else {
-      error = "Set a Google Maps API key in Settings to import restaurant details."
+      editor.error = "Set a Google Maps API key in Settings to import restaurant details."
       return
     }
     query = place.name
-    matches = []
-    search = true
-    submission = UUID()
+    screen = .searching(query)
   }
-  private var lookup: some View {
-    VStack(alignment: .leading, spacing: 16) {
+
+  private var searchBar: some View {
+    Section("Search Google Maps") {
+      Button("Back to restaurant details", systemImage: "arrow.left") { screen = .fields }
       HStack {
-        Button {
-          importing = nil
-          search = false
-          submission = nil
-        } label: {
-          Image(systemName: "arrow.left").frame(width: 36, height: 36)
-        }.accessibilityLabel("Back to restaurant details")
-        Text("Search Google Maps").font(.headline)
+        TextField("Search for restaurant...", text: $query).submitLabel(.search)
+          .onSubmit { screen = .searching(query) }
+        Button("Search", systemImage: "magnifyingglass") { screen = .searching(query) }
+          .buttonStyle(.borderless).labelStyle(.iconOnly)
       }
-      HStack {
-        TextField("Search for restaurant...", text: $query).submitLabel(.search).onSubmit {
-          submission = UUID()
-        }.padding(12).background(PalateStyle.surface, in: .rect(cornerRadius: 8))
-        Button {
-          submission = UUID()
-        } label: {
-          Group { if loading { ProgressView() } else { Image(systemName: "magnifyingglass") } }
-            .frame(width: 44, height: 44).background(
-              PalateStyle.surface, in: .rect(cornerRadius: 8))
-        }.accessibilityLabel("Search")
-      }
-      if !matches.isEmpty { caption("Select to import details") }
-      ForEach(matches, id: \.placeID) { item in
-        Button {
-          importing = item.placeID
-        } label: {
-          HStack {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(item.name).font(.subheadline.weight(.semibold))
-              Text(item.formattedAddress ?? item.vicinity ?? "").font(.footnote).foregroundStyle(
-                PalateStyle.muted)
-            }
-            Spacer()
-            if importing == item.placeID {
-              ProgressView()
-            } else {
-              Image(systemName: "chevron.right")
-            }
-          }.padding(14).palateCard()
-        }.disabled(importing != nil)
-      }
-      if searchFailed {
-        Text("Couldn’t search Google Maps. Tap Search to try again.").foregroundStyle(
-          PalateStyle.secondaryText)
-      } else if !loading && matches.isEmpty && !query.isEmpty {
-        Text("Search for a restaurant to import details").foregroundStyle(PalateStyle.muted).frame(
-          maxWidth: .infinity
-        ).padding(.vertical, 32)
-      }
-    }
-  }
-  private func fetch() async {
-    importing = nil
-    loading = true
-    searchFailed = false
-    matches = []
-    defer { if !Task.isCancelled { loading = false } }
-    guard !apiKey.isEmpty, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      return
-    }
-    do {
-      let results = try await JournalGooglePlaces.shared.search(
-        query: query, latitude: place.latitude, longitude: place.longitude, apiKey: apiKey)
-      try Task.checkCancellation()
-      matches = results
-    } catch { if !Task.isCancelled { searchFailed = true } }
-  }
-  private func apply(_ id: String) async {
-    defer { if importing == id { importing = nil } }
-    do {
-      guard let detail = try await JournalGooglePlaces.shared.details(id, apiKey: apiKey) else {
-        throw StorageError("No details were found for this restaurant.")
-      }
-      guard !Task.isCancelled, search, importing == id else { return }
-      let found = JournalPlace(google: detail)
-      place.name = found.name
-      if !found.address.isEmpty { place.address = found.address }
-      if !found.phone.isEmpty { place.phone = found.phone }
-      if !found.website.isEmpty { place.website = found.website }
-      if let price = detail.priceLevel { place.price = price }
-      search = false
-      submission = nil
-    } catch {
-      if !Task.isCancelled, importing == id { self.error = error.localizedDescription }
     }
   }
 
-  private func save() {
-    guard !saving else { return }
-    let p = place
-    saving = true
-    Task {
-      defer { saving = false }
-      do {
-        try await store.database.write { try JournalWrite.register($0, p, editing: true) }
-        store.changed()
-        dismiss()
-      } catch { self.error = error.localizedDescription }
+  private func search(_ term: String) async {
+    do {
+      guard !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        screen = .results([])
+        return
+      }
+      let matches = try await JournalGooglePlaces.shared.search(
+        query: term, latitude: place.latitude, longitude: place.longitude, apiKey: apiKey)
+      guard !Task.isCancelled, case .searching(term) = screen else { return }
+      screen = .results(matches)
+    } catch {
+      if !Task.isCancelled, case .searching(term) = screen { screen = .failed }
     }
   }
 }

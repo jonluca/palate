@@ -1,16 +1,7 @@
 import SwiftUI
 
-struct JournalReviewRoute: Hashable {
-  let id: String
-  let asset: String?
-  init(_ id: String, asset: String? = nil) {
-    self.id = id
-    self.asset = asset
-  }
-}
-
 struct JournalVisitRow: View {
-  let visit: JournalVisitSummary
+  let visit: JournalVisit
   // Intl used the default language's date and hour conventions independently of system clock overrides.
   static let displayLocale = Locale(
     identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
@@ -32,22 +23,18 @@ struct JournalVisitRow: View {
     return visit.allDay ? day : "\(day) at \(Self.time(visit.start, in: visit.timeZone))"
   }
 
-  private var statusColor: Color {
-    visit.status == "confirmed" ? .green : visit.status == "rejected" ? .red : .orange
-  }
-
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .top, spacing: 8) {
         VStack(alignment: .leading, spacing: 4) {
-          Text(visit.name ?? "Unknown Location").font(.headline).lineLimit(1)
+          Text(visit.name ?? visit.suggestion ?? "Unknown Location").font(.headline).lineLimit(1)
           Text(dateLabel).font(.footnote).foregroundStyle(PalateStyle.muted)
         }
         Spacer(minLength: 0)
         HStack(spacing: 4) {
-          Circle().fill(statusColor).frame(width: 8, height: 8)
-          Text(visit.status.uppercased()).font(.caption2.weight(.medium)).foregroundStyle(
-            statusColor)
+          Circle().fill(visit.status.color).frame(width: 8, height: 8)
+          Text(visit.status.rawValue.uppercased()).font(.caption2.weight(.medium)).foregroundStyle(
+            visit.status.color)
         }
       }
       HStack {

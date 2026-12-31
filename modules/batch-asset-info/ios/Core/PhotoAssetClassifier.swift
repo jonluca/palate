@@ -2,65 +2,17 @@ import Foundation
 import Photos
 import Vision
 
-public final class PhotoAssetClassifier: @unchecked Sendable {
-  public static let defaultTargetSize = CGSize(width: 299, height: 299)
-  /// Vision and PhotoKit contend above two workers on Apple silicon in the real-library profiler.
-  public static var recommendedConcurrency: Int {
-    min(max(ProcessInfo.processInfo.activeProcessorCount - 1, 1), 2)
-  }
-
-  private let imageManager: PHCachingImageManager
-  private let targetSize: CGSize
-
-  public init(
-    imageManager: PHCachingImageManager = PHCachingImageManager(),
-    targetSize: CGSize = PhotoAssetClassifier.defaultTargetSize
-  ) {
-    self.imageManager = imageManager
-    self.targetSize = targetSize
-  }
-
-  public func classify(
-    asset: PHAsset,
-    options: PhotoAssetClassificationOptions
-  ) -> Result<PhotoAssetClassification, Error> {
-    let id = asset.localIdentifier
-    var result: Result<PhotoAssetClassification, Error> = .failure(
-      PhotoAssetClassificationError.imageUnavailable(assetId: id)
-    )
-
-    imageManager.requestImage(
-      for: asset,
-      targetSize: targetSize,
-      contentMode: .aspectFit,
-      options: Self.imageRequestOptions(synchronous: true)
-    ) { image, info in
-      if let error = info?[PHImageErrorKey] as? Error {
-        result = .failure(error)
-        return
-      }
-      if (info?[PHImageCancelledKey] as? Bool) == true {
-        result = .failure(
-          PhotoAssetClassificationError.imageRequestCancelled(assetId: id)
-        )
-        return
-      }
-      if let image { result = self.classify(image: image, assetId: id, options: options) }
-    }
-
-    return result
-  }
-
-  static func imageRequestOptions(synchronous: Bool) -> PHImageRequestOptions {
+enum PhotoAssetClassifier {
+  static let defaultTargetSize = CGSize(width: 299, height: 299)
+  static func imageRequestOptions() -> PHImageRequestOptions {
     let options = PHImageRequestOptions()
     options.isNetworkAccessAllowed = true
-    options.isSynchronous = synchronous
     options.deliveryMode = .highQualityFormat
     options.resizeMode = .fast
     return options
   }
 
-  public func classify(
+  static func classify(
     image: PhotoAssetThumbnailImage,
     assetId: String,
     options: PhotoAssetClassificationOptions
@@ -88,16 +40,11 @@ public final class PhotoAssetClassifier: @unchecked Sendable {
         return .failure(PhotoAssetClassificationError.noClassificationResults(assetId: assetId))
       }
 
-      var labels: [PhotoAssetClassificationLabel] = []
-      labels.reserveCapacity(min(options.maximumLabelCount, observations.count))
-      if options.maximumLabelCount > 0 {
-        for observation in observations where observation.confidence >= options.confidenceThreshold {
-          labels.append(.init(identifier: observation.identifier, confidence: observation.confidence))
-          if labels.count == options.maximumLabelCount { break }
-        }
-      }
-
-      return .success(PhotoAssetClassification(assetId: assetId, labels: labels))
+      let labels = observations.lazy
+        .filter { $0.confidence >= options.confidenceThreshold }
+        .prefix(options.maximumLabelCount)
+        .map { PhotoAssetClassificationLabel(identifier: $0.identifier, confidence: $0.confidence) }
+      return .success(PhotoAssetClassification(assetId: assetId, labels: Array(labels)))
     } catch {
       return .failure(error)
     }

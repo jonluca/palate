@@ -1,3 +1,0 @@
-import ProfilerCore
-
-public typealias CalendarBatchMutationProfilerJSONEncoder = ReportJSON

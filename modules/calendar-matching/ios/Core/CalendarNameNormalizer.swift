@@ -1,79 +1,34 @@
 import Foundation
 
-internal enum CalendarNameNormalizer {
+enum CalendarNameNormalizer {
   private static let emojiPattern = CalendarMatchingRegularExpression(
     #"\p{Emoji_Presentation}|\p{Extended_Pictographic}"#
   )
   private static let ampersandPattern = CalendarMatchingRegularExpression(#"\s*&\s*"#)
   private static let apostrophePattern = CalendarMatchingRegularExpression(#"['’`´ʼʻ]"#)
   private static let nonASCIIWordPattern = CalendarMatchingRegularExpression(
-    #"[^A-Za-z0-9_\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]"#
+    "[^A-Za-z0-9_\(CalendarJavaScriptWhitespace.scalars)]"
   )
   private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
 
-  private static let deburredLetters: [UInt32: String] = {
-    var replacements: [UInt32: String] = [:]
-
-    func add(_ characters: String, replacement: String) {
-      for scalar in characters.unicodeScalars {
-        replacements[scalar.value] = replacement
-      }
-    }
-
-    add("ÀÁÂÃÄÅĀĂĄ", replacement: "A")
-    add("àáâãäåāăą", replacement: "a")
-    add("ÇĆĈĊČ", replacement: "C")
-    add("çćĉċč", replacement: "c")
-    add("ÐĎĐ", replacement: "D")
-    add("ðďđ", replacement: "d")
-    add("ÈÉÊËĒĔĖĘĚ", replacement: "E")
-    add("èéêëēĕėęě", replacement: "e")
-    add("ĜĞĠĢ", replacement: "G")
-    add("ĝğġģ", replacement: "g")
-    add("ĤĦ", replacement: "H")
-    add("ĥħ", replacement: "h")
-    add("ÌÍÎÏĨĪĬĮİ", replacement: "I")
-    add("ìíîïĩīĭįı", replacement: "i")
-    add("Ĵ", replacement: "J")
-    add("ĵ", replacement: "j")
-    add("Ķ", replacement: "K")
-    add("ķĸ", replacement: "k")
-    add("ĹĻĽĿŁ", replacement: "L")
-    add("ĺļľŀł", replacement: "l")
-    add("ÑŃŅŇŊ", replacement: "N")
-    add("ñńņňŋ", replacement: "n")
-    add("ÒÓÔÕÖØŌŎŐ", replacement: "O")
-    add("òóôõöøōŏő", replacement: "o")
-    add("ŔŖŘ", replacement: "R")
-    add("ŕŗř", replacement: "r")
-    add("ŚŜŞŠ", replacement: "S")
-    add("śŝşš", replacement: "s")
-    add("ŢŤŦ", replacement: "T")
-    add("ţťŧ", replacement: "t")
-    add("ÙÚÛÜŨŪŬŮŰŲ", replacement: "U")
-    add("ùúûüũūŭůűų", replacement: "u")
-    add("Ŵ", replacement: "W")
-    add("ŵ", replacement: "w")
-    add("ÝŶŸ", replacement: "Y")
-    add("ýÿŷ", replacement: "y")
-    add("ŹŻŽ", replacement: "Z")
-    add("źżž", replacement: "z")
-    add("Æ", replacement: "Ae")
-    add("æ", replacement: "ae")
-    add("Þ", replacement: "Th")
-    add("þ", replacement: "th")
-    add("ß", replacement: "ss")
-    add("Ĳ", replacement: "IJ")
-    add("ĳ", replacement: "ij")
-    add("Œ", replacement: "Oe")
-    add("œ", replacement: "oe")
-    add("ŉ", replacement: "'n")
-    add("ſ", replacement: "s")
-
-    return replacements
+  // Keep the journal's existing transliterations. Foundation folding also collapses
+  // characters outside this set, changing which names can match.
+  private static let deburredLetters: [Unicode.Scalar: String] = {
+    let groups = [
+      "a": "ÀÁÂÃÄÅĀĂĄàáâãäåāăą", "c": "ÇĆĈĊČçćĉċč", "d": "ÐĎĐðďđ",
+      "e": "ÈÉÊËĒĔĖĘĚèéêëēĕėęě", "g": "ĜĞĠĢĝğġģ", "h": "ĤĦĥħ",
+      "i": "ÌÍÎÏĨĪĬĮİìíîïĩīĭįı", "j": "Ĵĵ", "k": "Ķķĸ", "l": "ĹĻĽĿŁĺļľŀł",
+      "n": "ÑŃŅŇŊñńņňŋŉ", "o": "ÒÓÔÕÖØŌŎŐòóôõöøōŏő", "r": "ŔŖŘŕŗř",
+      "s": "ŚŜŞŠśŝşšſ", "t": "ŢŤŦţťŧ", "u": "ÙÚÛÜŨŪŬŮŰŲùúûüũūŭůűų",
+      "w": "Ŵŵ", "y": "ÝŶŸýÿŷ", "z": "ŹŻŽźżž", "ae": "Ææ", "th": "Þþ",
+      "ss": "ß", "ij": "Ĳĳ", "oe": "Œœ",
+    ]
+    return Dictionary(uniqueKeysWithValues: groups.flatMap { replacement, letters in
+      letters.unicodeScalars.map { ($0, replacement) }
+    })
   }()
 
-  internal static func normalize(_ value: String) -> String {
+  static func normalize(_ value: String) -> String {
     if hasNormalizedASCIIWords(value) {
       return value.lowercased()
     }
@@ -112,7 +67,7 @@ internal enum CalendarNameNormalizer {
     result.reserveCapacity(value.utf8.count)
 
     for scalar in value.unicodeScalars {
-      if let replacement = deburredLetters[scalar.value] {
+      if let replacement = deburredLetters[scalar] {
         result.append(contentsOf: replacement)
       } else if isCombiningMark(scalar.value) {
         continue

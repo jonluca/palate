@@ -16,19 +16,18 @@ struct PhotoScanView: View {
     GeometryReader { bounds in
       ScrollView {
         VStack(spacing: 24) {
+          let (symbol, heading, action, color, detail) = initial
+            ? ("camera.viewfinder", "Scan Your Photos", "Start Scanning", Color.blue,
+               "We'll scan your library for restaurant moments and organize them automatically.")
+            : ("arrow.triangle.2.circlepath", "Rescan Photos", "Rescan Now", Color.orange,
+               "Scan again to find any new photos from restaurant visits.")
           VStack(spacing: 8) {
-            let color: Color = initial ? .blue : .orange
-            Image(systemName: initial ? "camera.viewfinder" : "arrow.triangle.2.circlepath")
+            Image(systemName: symbol)
               .font(.system(size: 40)).foregroundStyle(color).frame(width: 80, height: 80)
               .background(color.opacity(0.15), in: .circle).padding(.bottom, 16)
-            Text(initial ? "Scan Your Photos" : "Rescan Photos").font(.largeTitle.bold())
-            Text(
-              initial
-                ? "We'll scan your library for restaurant moments and organize them automatically."
-                : "Scan again to find any new photos from restaurant visits."
-            )
-            .font(.body).foregroundStyle(SettingsUI.secondary).multilineTextAlignment(.center)
-            .frame(maxWidth: 320)
+            Text(heading).font(.largeTitle.bold())
+            Text(detail).font(.body).foregroundStyle(SettingsUI.secondary)
+              .multilineTextAlignment(.center).frame(maxWidth: 320)
           }.padding(.bottom, initial ? 24 : 8)
           if !scan.hasAccess {
             SettingsUI.Card {
@@ -50,36 +49,36 @@ struct PhotoScanView: View {
             }
           } else if !initial || !scan.finishedScan {
             SettingsUI.Card {
-              let progress = progressTitle
+              let title = scan.activity?.title
               if let count = scan.libraryCount {
                 SettingsUI.Row(
-                  title: "\(count.formatted()) Photos", detail: progress ?? (scan.finishedScan ? "Scan complete" : "Ready to scan"),
-                  symbol: "photo.stack",
-                  color: .green)
+                  title: "\(count.formatted()) Photos",
+                  detail: title ?? (scan.finishedScan ? "Scan complete" : "Ready to scan"),
+                  symbol: "photo.stack", color: .green)
               }
-              if progress != nil {
-                ProgressView(value: scan.fraction).accessibilityLabel(scan.detail)
-                Text(scan.detail).font(.subheadline)
-                if let pace = scan.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
+              if title != nil {
+                let progress = scan.progress
+                ProgressView(value: progress.fraction).accessibilityLabel(progress.detail)
+                Text(progress.detail).font(.subheadline)
+                if let pace = progress.pace { Text(pace).font(.caption).foregroundStyle(.secondary) }
                 Button("Pause", action: scan.cancel)
               } else {
-                if let message = scan.message {
+                if case .message(let message) = scan.notice {
                   Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
                 if !scan.finishedScan {
-                  SettingsUI.Action(
-                    title: initial ? "Start Scanning" : "Rescan Now", prominent: true
-                  ) { scan.scan(store: store, initial: initial) }
-                  .disabled(scan.isWorking)
+                  SettingsUI.Action(title: action, prominent: true) {
+                    scan.start(initial ? .initial : .rescan, store: store)
+                  }.disabled(scan.isWorking)
                 }
                 if !initial, (scan.pendingCount ?? 0) > 0 {
                   SettingsUI.Action(title: "Deep Scan All Photos") {
-                    scan.analyze(store: store, completesScan: true)
+                    scan.start(.deep(completesScan: true), store: store)
                   }
                   .disabled(scan.isWorking)
                 }
               }
-              if let failure = scan.failure { Text(failure).font(.footnote).foregroundStyle(.red) }
+              if case .failure(let failure) = scan.notice { Text(failure).font(.footnote).foregroundStyle(.red) }
             }
           }
           if scan.finishedScan {
@@ -87,7 +86,7 @@ struct PhotoScanView: View {
               if let onContinue { onContinue() } else { dismiss() }
               navigation.tab = .review
             }
-          } else if !initial && scan.activity != .manual && scan.activity != .vision {
+          } else if !initial && (scan.activity == nil || scan.activity == .automatic) {
             Button("Go Back") { dismiss() }.padding(8)
           }
         }.frame(maxWidth: .infinity)
@@ -99,14 +98,5 @@ struct PhotoScanView: View {
       .task(id: scenePhase) {
         if scenePhase == .active { await scan.updateCounts(store: store) }
       }
-  }
-
-  private var progressTitle: String? {
-    switch scan.activity {
-    case .automatic: "Updating photos…"
-    case .vision: "Deep scanning…"
-    case .manual: "Scanning…"
-    case .idle, .resetting, .keywords: nil
-    }
   }
 }

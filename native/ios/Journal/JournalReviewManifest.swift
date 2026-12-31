@@ -48,7 +48,6 @@ struct JournalReviewManifest: Sendable {
     var calendarMatches = [String: Match]()
     var places = [String: MatchedRestaurant]()
     var matchesForPair = [Pair: (exact: Bool, fuzzy: Bool)]()
-    var suggestionRows = 0
     // An exact calendar title cannot override a different restaurant kept by Undo.
     try db.forEach(
       """
@@ -58,8 +57,7 @@ struct JournalReviewManifest: Sendable {
         AND (v.restaurantId IS NULL OR v.restaurantId=m.id) ORDER BY v.id,s.distance,m.id
       """
     ) { row in
-      if suggestionRows.isMultiple(of: 256) { try Task.checkCancellation() }
-      suggestionRows += 1
+      try Task.checkCancellation()
       guard let id = row.string("visitId"), let title = row.string("title"),
         let name = row.string("name")
       else { return }
@@ -80,19 +78,15 @@ struct JournalReviewManifest: Sendable {
         places[placeID] = place
         match.exact = place
       }
-      if flags.fuzzy { match.fuzzy = true }
-      if match.exact != nil || match.fuzzy { calendarMatches[id] = match }
+      match.fuzzy = match.fuzzy || flags.fuzzy
+      calendarMatches[id] = match
     }
-    // SQLite streams visits newest first. Retain that order in each review-priority group.
-    // Time and binary ID order already come from SQLite. Within each category
-    // fuzzy matches precede the other entries, followed by the four review priorities.
-    var groups = Array(repeating: [Entry](), count: quickOrder ? 8 : 24)
-    var total = 0
+    // SQLite streams visits newest first, breaking ties by binary ID. Preserve that order per rank.
+    var groups = Array(repeating: [Entry](), count: 24)
     try db.forEach(sql) { row in
-      if total.isMultiple(of: 256) { try Task.checkCancellation() }
+      try Task.checkCancellation()
       let id = row.string("id") ?? ""
       let match = calendarMatches[id]
-      total += 1
       let entry = Entry(
         id: id, startMilliseconds: row.double("startTime") ?? 0,
         food: row.int("foodProbable") == 1,
@@ -103,14 +97,11 @@ struct JournalReviewManifest: Sendable {
       let rank = category * 8 + (match?.fuzzy == true ? 0 : 4) + entry.priority
       groups[rank].append(entry)
     }
-    var entries = [Entry]()
-    entries.reserveCapacity(total)
-    for group in groups { entries.append(contentsOf: group) }
-    return Self(entries: entries)
+    return Self(entries: groups.flatMap { $0 })
   }
 
   static func quickActions(_ db: SQLiteConnection) throws -> (
-    [Entry], [String: Set<String>], [String]
+    entries: [Entry], labels: [String: Set<String>], order: [String]
   ) {
     let entries = try load(db, quickOrder: true).entries
     let labelsByVisit = try Self.foodLabels(db)
@@ -122,7 +113,7 @@ struct JournalReviewManifest: Sendable {
         counts[label, default: []].insert(entry.id)
       }
     }
-    order.sort { counts[$0]!.count > counts[$1]!.count }
+    order.sort { counts[$0, default: []].count > counts[$1, default: []].count }
     return (entries, counts, order)
   }
 
@@ -135,46 +126,33 @@ struct JournalReviewManifest: Sendable {
     }
     let decoder = JSONDecoder()
     var result = [String: [String]]()
-    var id: String?
-    var scores = [String: Double]()
-    var order = [String]()
-    var valid = true
-    var previousJSON: String?
-    var previousLabels: [Label]?
-    func finishVisit() {
-      guard valid, let id else { return }
-      result[id] = Array(order.sorted(by: { scores[$0]! > scores[$1]! }).prefix(5))
-    }
+    // Group one visit at a time. A malformed photo invalidates its whole visit.
+    var previous: (json: String, labels: [String])?
     try db.forEach(
       """
-      SELECT p.visitId,p.foodLabels FROM photos p
+      SELECT p.visitId, json_group_array(CASE WHEN json_valid(p.foodLabels) THEN json(p.foodLabels) END) labels
+      FROM photos p
       WHERE p.visitId IN (SELECT id FROM visits WHERE status='pending' AND foodProbable=1)
-        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL ORDER BY p.visitId
+        AND p.foodDetected=1 AND p.foodLabels IS NOT NULL GROUP BY p.visitId
       """
     ) { row in
-      guard let visit = row.string("visitId") else { return }
-      if id?.utf8.elementsEqual(visit.utf8) != true {
-        finishVisit()
-        id = visit
-        order.removeAll(keepingCapacity: true)
-        scores.removeAll(keepingCapacity: true)
-        valid = true
-      }
-      guard valid, let json = row.string("foodLabels") else { return }
-      if previousJSON?.utf8.elementsEqual(json.utf8) != true {
-        previousLabels = try? decoder.decode([Label].self, from: Data(json.utf8))
-        previousJSON = json
-      }
-      guard let labels = previousLabels else {
-        valid = false
+      guard let visit = row.string("visitId"), let json = row.string("labels") else { return }
+      if let previous, previous.json.utf8.elementsEqual(json.utf8) {
+        result[visit] = previous.labels
         return
       }
-      for label in labels {
-        if scores[label.label] == nil { order.append(label.label) }
-        scores[label.label] = max(scores[label.label] ?? -.infinity, label.confidence)
+      guard let photos = try? decoder.decode([[Label]].self, from: Data(json.utf8)) else { return }
+      var scores = [String: Double]()
+      var order = [String]()
+      for item in photos.joined() {
+        if scores[item.label] == nil { order.append(item.label) }
+        scores[item.label] = max(scores[item.label] ?? -.infinity, item.confidence)
       }
+      order.sort { scores[$0, default: 0] > scores[$1, default: 0] }
+      let labels = Array(order.prefix(5))
+      result[visit] = labels
+      previous = (json, labels)
     }
-    finishVisit()
     return result
   }
 
@@ -185,8 +163,7 @@ struct JournalReviewManifest: Sendable {
       [.json(ids)], map: JournalVisit.init)
   }
 
-  static func suggestions(_ db: SQLiteConnection, ids: [String]) throws -> [String: [JournalPlace]]
-  {
+  static func suggestions(_ db: SQLiteConnection, ids: [String]) throws -> [String: [JournalPlace]] {
     guard !ids.isEmpty else { return [:] }
     var result = [String: [JournalPlace]]()
     try db.forEach(
@@ -200,9 +177,7 @@ struct JournalReviewManifest: Sendable {
     return result
   }
 
-  static func previewVideos(_ db: SQLiteConnection, visits: [JournalVisit]) throws -> [String:
-    Double]
-  {
+  static func previewVideos(_ db: SQLiteConnection, visits: [JournalVisit]) throws -> [String: Double] {
     let ids = visits.flatMap(\.preview)
     guard !ids.isEmpty else { return [:] }
     var videos = [String: Double]()

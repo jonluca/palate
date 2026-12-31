@@ -30,7 +30,7 @@ For new Resy imports, the native reader uses the name, local start time and part
 
 Palate keeps the static system launch artwork in place while the database actor prepares the journal and reads the first page. Its first journal screen already contains those rows. Subsequent pages use the database’s cached statements. SQLite WAL supports concurrent readers, spatial indexes bound map and matching queries, and exports use their own read snapshot. PhotoKit coalesces thumbnail work and preheats a bounded window ahead of visible cards.
 
-In Instruments, use the `com.jonluca.palate` subsystem and the `Journal` signposts to examine local query and export intervals. The native profilers cover calendar matching, mutations, Vision analysis, thumbnail requests and preheating. [Profiler commands](NativeProfiler/README.md)
+In Instruments, use the `com.jonluca.palate` subsystem and the `Journal` signposts to examine local query and export intervals.
 
 The [native performance audit](docs/native-performance-audit.md) covers catalog matching, photo scans, search, export memory, compiler flags, and the cost of keeping the journal in RAM.
 
@@ -99,7 +99,8 @@ Refresh verifies the hash, byte count, SQLite integrity and required columns bef
 
 After changing Xcode source membership, run `xcodegen generate` from `native/ios` and keep the generated project with the change. Run the macOS checks from the repository root.
 
-- `./scripts/test-native-core.sh` runs the Release tests for shared photo, calendar and [profiler](NativeProfiler/README.md) code.
+- `swiftlint lint --strict` flags duplicate conditions, redundant code, `as!`, `try!` and functions with complexity above 10. Switch cases are excluded from that limit so enum switches can stay exhaustive. It also flags `Binding($draft)`, which can crash when SwiftUI reads a dismissed field after its draft becomes nil.
+- `./scripts/test-native-core.sh` runs the Release tests for the shared photo and calendar code.
 - `./scripts/test-journal-visits.sh` checks paging, Review, merges, photo assignments, visit dates and Stats.
 - `./scripts/test-imports.sh` checks provider parsing, calendar and reservation imports, exports, guide patches and recovery.
 - `./scripts/test-photo-refresh.sh` checks scan progress, checkpoint recovery, cancellation and unresponsive reads with a simulated library.

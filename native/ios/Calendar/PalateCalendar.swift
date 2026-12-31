@@ -29,9 +29,7 @@ actor PalateCalendar {
     guard Self.authorized else { return [] }
     let primary = events.defaultCalendarForNewEvents?.calendarIdentifier
     return available.map { calendar in
-      var red: CGFloat = 0
-      var green: CGFloat = 0
-      var blue: CGFloat = 0
+      var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
       if let color = calendar.cgColor {
         UIColor(cgColor: color).getRed(&red, green: &green, blue: &blue, alpha: nil)
       }
@@ -102,7 +100,7 @@ actor PalateCalendar {
       let calendar = event.calendar
     else { return nil }
     let notes = event.notes
-    guard notes?.contains("[Palate Export] Visit ID: ") != true else { return nil }
+    guard notes?.contains(CalendarExport.markerPrefix) != true else { return nil }
     let record = CalendarMatchingEvent(
       id: event.calendarItemIdentifier,
       title: title.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -140,7 +138,7 @@ actor PalateCalendar {
 
   // Input order resolves ties between equally good restaurant suggestions.
   private static let suggestionSnapshotSQL = """
-    (SELECT json_group_array(json_array(id,name)) FROM
+    (SELECT json_group_array(json_object('id',id,'name',name)) FROM
      (SELECT m.id,m.name FROM visit_suggested_restaurants s JOIN michelin_restaurants m
       ON m.id=s.restaurantId WHERE s.visitId=v.id ORDER BY s.distance,s.rowid))
     """
@@ -148,6 +146,10 @@ actor PalateCalendar {
     v.id=? AND v.startTime=? AND v.endTime=? AND v.calendarEventId IS NULL
     AND NOT EXISTS(SELECT 1 FROM app_metadata WHERE key='calendar_export_intent:'||v.id)
     """
+
+  private static func visitBindings(_ visit: CalendarMatchingVisit) -> [SQLValue] {
+    [.text(visit.id), .real(visit.startTimeMs), .real(visit.endTimeMs)]
+  }
 
   private static func recordMisses(
     _ visits: [CalendarMatchingVisit], context: String, at time: Double, in db: SQLiteConnection
@@ -157,14 +159,7 @@ actor PalateCalendar {
       try Task.checkCancellation()
       let batch = visits[start..<min(start + batchSize, visits.count)]
       let values = Array(repeating: "(?,?,?)", count: batch.count).joined(separator: ",")
-      var parameters: [SQLValue] = []
-      parameters.reserveCapacity(batch.count * 3 + 2)
-      for visit in batch {
-        parameters.append(contentsOf: [
-          .text(visit.id), .real(visit.startTimeMs), .real(visit.endTimeMs),
-        ])
-      }
-      parameters.append(contentsOf: [.text(context), .real(time)])
+      let parameters = batch.flatMap(Self.visitBindings) + [.text(context), .real(time)]
       try db.execute(
         """
         WITH missed(id,startTime,endTime) AS (VALUES \(values))
@@ -177,35 +172,7 @@ actor PalateCalendar {
     }
   }
 
-  func enrich(store: PalateStore, requestPermission: Bool) async throws {
-    if requestPermission, EKEventStore.authorizationStatus(for: .event) == .notDetermined {
-      _ = try? await request()
-    }
-    guard Self.authorized else { return }
-    try await reconcileExportsIfNeeded(store: store)
-    let key = context
-    let now = Date.now.timeIntervalSince1970 * 1000
-    // Fetch only the visit intervals before querying EventKit. Most old visits have no
-    // overlapping event and their suggested restaurant names cannot affect that result.
-    let visits = try await store.database.read { db in
-      var visits: [CalendarMatchingVisit] = []
-      try db.forEach(
-        """
-        SELECT v.id,v.startTime,v.endTime FROM visits v WHERE calendarEventId IS NULL
-        AND NOT EXISTS (SELECT 1 FROM app_metadata WHERE key='calendar_export_intent:'||v.id)
-        AND NOT EXISTS (SELECT 1 FROM calendar_enrichment_attempts a WHERE a.visitId=v.id AND a.context=?
-         AND a.startTime=v.startTime AND a.endTime=v.endTime AND a.checkedAt BETWEEN ? AND ?)
-        ORDER BY v.startTime DESC,v.rowid
-        """, [.text(key), .real(now - 86_400_000), .real(now)]
-      ) { row in
-        guard let id = row.string("id"), let start = row.double("startTime"),
-          let end = row.double("endTime")
-        else { return }
-        visits.append(.init(id: id, startTimeMs: start, endTimeMs: end, suggestedRestaurants: []))
-      }
-      return visits
-    }
-    guard !visits.isEmpty else { return }
+  private func matcher(for visits: [CalendarMatchingVisit]) throws -> CalendarMatcher {
     let buffer = 1_800_000.0
     let windows = try CalendarVisitEventQueryWindowPlanner.windows(
       visits: visits, bufferMilliseconds: buffer, coalescingGapMilliseconds: 86_400_000)
@@ -239,21 +206,49 @@ actor PalateCalendar {
         candidates.append(record)
       }
     }
-    let matcher = CalendarMatcher(events: candidates, buffer: buffer, eligible: true)
+    return CalendarMatcher(eligibleEvents: candidates, buffer: buffer)
+  }
+
+  func enrich(store: PalateStore, requestPermission: Bool) async throws {
+    if requestPermission, EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+      _ = try? await request()
+    }
+    guard Self.authorized else { return }
+    try await reconcileExportsIfNeeded(store: store)
+    let key = context
+    let now = Date.now.timeIntervalSince1970 * 1000
+    // Fetch only the visit intervals before querying EventKit. Most old visits have no
+    // overlapping event and their suggested restaurant names cannot affect that result.
+    let visits = try await store.database.read { db in
+      var visits: [CalendarMatchingVisit] = []
+      try db.forEach(
+        """
+        SELECT v.id,v.startTime,v.endTime FROM visits v WHERE calendarEventId IS NULL
+        AND NOT EXISTS (SELECT 1 FROM app_metadata WHERE key='calendar_export_intent:'||v.id)
+        AND NOT EXISTS (SELECT 1 FROM calendar_enrichment_attempts a WHERE a.visitId=v.id AND a.context=?
+         AND a.startTime=v.startTime AND a.endTime=v.endTime AND a.checkedAt BETWEEN ? AND ?)
+        ORDER BY v.startTime DESC,v.rowid
+        """, [.text(key), .real(now - 86_400_000), .real(now)]
+      ) { row in
+        guard let id = row.string("id"), let start = row.double("startTime"),
+          let end = row.double("endTime")
+        else { return }
+        visits.append(.init(id: id, startTimeMs: start, endTimeMs: end))
+      }
+      return visits
+    }
+    guard !visits.isEmpty else { return }
+    try await link(visits, store: store, key: key, now: now)
+  }
+
+  private func link(_ visits: [CalendarMatchingVisit], store: PalateStore, key: String, now: Double) async throws {
+    var matcher = try matcher(for: visits)
     try Task.checkCancellation()
     guard context == key else { return }
-    var possible: [CalendarMatchingVisit] = []
-    var misses: [CalendarMatchingVisit] = []
-    for visit in visits {
-      if matcher.overlaps(visit) {
-        possible.append(visit)
-      } else {
-        misses.append(visit)
-      }
-    }
-    let missed = misses
-    var detailed: [CalendarMatchingVisit] = []
-    var snapshots: [Data: (CalendarMatchingVisit, String)] = [:]
+    let grouped = Dictionary(grouping: visits, by: matcher.overlaps)
+    let possible = grouped[true] ?? []
+    let missed = grouped[false] ?? []
+    var pending: [(CalendarMatchingVisit, String, CalendarVisitMatch)] = []
     // Yield the journal actor between batches. Restaurant matching and JSON decoding
     // belong on the calendar actor, so a foreground journal read can proceed during ranking.
     let decoder = JSONDecoder()
@@ -262,40 +257,26 @@ actor PalateCalendar {
       let page = possible[start..<min(start + 128, possible.count)]
       let rows = try await store.database.read { db in
         try page.compactMap { visit -> (CalendarMatchingVisit, String)? in
-          let params: [SQLValue] = [
-            .text(visit.id), .real(visit.startTimeMs), .real(visit.endTimeMs),
-          ]
-          guard
-            let json = try db.first(
-              "SELECT \(Self.suggestionSnapshotSQL) suggestions FROM visits v WHERE \(Self.currentVisitSQL)",
-              params
-            )?.string("suggestions")
-          else { return nil }
-          return (visit, json)
+          try db.first(
+            "SELECT \(Self.suggestionSnapshotSQL) suggestions FROM visits v WHERE \(Self.currentVisitSQL)",
+            Self.visitBindings(visit)
+          )?.string("suggestions").map { (visit, $0) }
         }
       }
-      for (visit, json) in rows {
-        let pairs = try decoder.decode([[String]].self, from: Data(json.utf8))
-        detailed.append(
-          .init(
-            id: visit.id, startTimeMs: visit.startTimeMs, endTimeMs: visit.endTimeMs,
-            suggestedRestaurants: pairs.compactMap {
-              $0.count == 2 ? .init(id: $0[0], name: $0[1]) : nil
-            }))
-        snapshots[Data(visit.id.utf8)] = (visit, json)
+      for (var visit, json) in rows {
+        visit.suggestedRestaurants = try decoder.decode([CalendarMatchingRestaurant].self, from: Data(json.utf8))
+        if let match = matcher.match(visit) { pending.append((visit, json, match)) }
       }
     }
-    let matches = matcher.matches(detailed)
-    let expected = snapshots
+    let matches = pending
     try Task.checkCancellation()
     do {
       let linked = try await store.database.write { db in
         try self.validateEnrichment(key)
         try Self.recordMisses(missed, context: key, at: now, in: db)
         var linked = false
-        for (index, match) in matches.enumerated() {
-          if index.isMultiple(of: 128) { try Task.checkCancellation() }
-          guard let (visit, snapshot) = expected[Data(match.visitId.utf8)] else { continue }
+        for (visit, snapshot, match) in matches {
+          try Task.checkCancellation()
           try db.execute(
             """
             UPDATE visits AS v SET calendarEventId=?,calendarEventTitle=?,calendarEventLocation=?,calendarEventIsAllDay=0,
@@ -305,9 +286,8 @@ actor PalateCalendar {
             [
               .text(match.event.id), .text(match.event.title),
               match.event.location.map(SQLValue.text) ?? .null,
-              match.suggestedRestaurantId.map(SQLValue.text) ?? .null, .real(now), .text(visit.id),
-              .real(visit.startTimeMs), .real(visit.endTimeMs), .text(snapshot),
-            ])
+              match.suggestedRestaurantId.map(SQLValue.text) ?? .null, .real(now),
+            ] + Self.visitBindings(visit) + [.text(snapshot)])
           linked = linked || db.changes > 0
         }
         try self.validateEnrichment(key)

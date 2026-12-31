@@ -3,13 +3,13 @@ import Foundation
 enum JournalStatsDetailsTests {
   static func run(_ db: SQLiteConnection) throws {
     try db.execute("SAVEPOINT stats_details")
-    defer { try! db.script("ROLLBACK TO stats_details; RELEASE stats_details;") }
     // Detach the earlier fixtures' photos before removing their parent visits.
     try db.script("UPDATE photos SET visitId=NULL; DELETE FROM visits;")
     try checkRestaurants(db)
     try db.execute("DELETE FROM visits")
     try checkLocalDates(db)
     print("Passed Stats photo rankings, map pins, geography, cuisines and venue-local dining times")
+    try db.script("ROLLBACK TO stats_details; RELEASE stats_details;")
   }
 
   private static func checkRestaurants(_ db: SQLiteConnection) throws {

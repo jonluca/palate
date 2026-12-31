@@ -5,6 +5,8 @@ struct ImportTests {
   static func main() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let database = PalateDatabase(documentsURL: dir, resourcesURL: dir)
+    try checkPreferences()
+    checkNavigation()
     try checkPages()
     try await providerReview(database)
     try await checkGrouping(database)
@@ -13,6 +15,42 @@ struct ImportTests {
     try await checkExports(database)
     try await checkExportReceipts(database)
     try await GuideTests.run(database, directory: dir)
+  }
+
+  private static func checkPreferences() throws {
+    let source = """
+      {"state":{"reviewRestaurantMatchesFilter":"on","reviewMatchesFilter":true,
+       "hasCompletedOnboarding":true,"selectedCalendarIds":[],"hideUndoBar":"obsolete","fastAnimations":true}}
+      """
+    let snapshot = try JSONDecoder().decode(PalateDatabase.ExpoSnapshot.self, from: Data(source.utf8))
+    let suite = UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(false, forKey: "fastAnimations")
+    snapshot.save(to: defaults, preserving: ["fastAnimations"])
+    precondition(defaults.string(forKey: "reviewRestaurantMatchesFilter") == "on")
+    precondition(defaults.bool(forKey: "hasCompletedOnboarding") && !defaults.bool(forKey: "fastAnimations"))
+    precondition(defaults.stringArray(forKey: "selectedCalendarIds") == [] && defaults.object(forKey: "hideUndoBar") == nil)
+    print("Passed mixed-version preference recovery and native overrides")
+  }
+
+  @MainActor private static func checkNavigation() {
+    let navigation = PalateNavigation()
+    func open(_ route: String) { navigation.open(URL(string: route)!) }
+    open("palate://visit/a/b?photo=3")
+    precondition(navigation.path == [.visit("a/b", photo: 3)])
+    open("palate://stats")
+    for invalid in ["palate://visit", "palate://unknown", "https://restaurants-map"] { open(invalid) }
+    precondition(navigation.tab == .stats && navigation.path == [.visit("a/b", photo: 3)])
+    open("com.jonluca.photo-restaurant-matcher:///restaurant/abc")
+    precondition(navigation.tab == .restaurants && navigation.path == [.restaurant("abc")])
+    for provider in ReservationProvider.allCases {
+      open("palate://" + provider.source + "-import")
+      precondition(navigation.path == [.provider(provider)])
+    }
+    open("palate://")
+    precondition(navigation.path.isEmpty)
+    print("Passed deep links, photo selection, import destinations and invalid URLs")
   }
 
   private static func checkExportReceipts(_ database: PalateDatabase) async throws {
@@ -27,8 +65,7 @@ struct ImportTests {
         """)
       try JournalWrite.merge(db, target: "early", source: "later")
       let requests = try PalateCalendar.exportedEvents(db)
-      precondition(requests.map(\.eventID).sorted() == ["export", "other"])
-      precondition(requests.allSatisfy { $0.instanceStartMs == nil && !$0.futureEvents })
+      precondition(requests.sorted() == ["export", "other"])
     }
     print("Passed exported event lookup after a merge, excluding imported events")
   }
@@ -105,18 +142,26 @@ struct ImportTests {
     let csv = try await database.export(format: .csv)
     let text = try String(contentsOf: csv, encoding: .utf8)
     precondition(text.contains(#""A, ""Café""""#) && !text.contains("skip"))
+    struct Export: Decodable {
+      struct Visit: Decodable {
+        struct Photo: Decodable { let foodDetected: Bool? }
+        let status: JournalVisit.Status
+        let photoCount: Int
+        let updatedAt: String?
+        let photos: [Photo]
+      }
+      let stats: [String: Int]
+      let visits: [Visit]
+    }
     for photos in [true, false] {
       let url = try await database.export(format: .json, includePhotos: photos)
-      let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
-      let stats = json["stats"] as! [String: Int]
-      let visits = json["visits"] as! [[String: Any]]
-      precondition(stats["totalVisits"] == visits.count && stats["totalPhotos"] == 1)
-      precondition(visits.allSatisfy { $0["status"] as? String == "confirmed" })
-      let visit = visits.first { $0["photoCount"] as? Int == 1 }!
-      precondition(visit["updatedAt"] as? String == "2023-11-14T22:13:20.123Z")
-      let items = visit["photos"] as! [[String: Any]]
-      precondition(items.count == (photos ? 1 : 0))
-      if photos { precondition(items[0]["foodDetected"] as? Bool == true) }
+      let export = try JSONDecoder().decode(Export.self, from: Data(contentsOf: url))
+      precondition(export.stats["totalVisits"] == export.visits.count && export.stats["totalPhotos"] == 1)
+      precondition(export.visits.allSatisfy { $0.status == .confirmed })
+      let visit = export.visits.first { $0.photoCount == 1 }
+      precondition(visit?.updatedAt == "2023-11-14T22:13:20.123Z")
+      precondition(visit?.photos.count == (photos ? 1 : 0))
+      if photos { precondition(visit?.photos.first?.foodDetected == true) }
     }
     print("Passed CSV quoting, confirmed exports, exact photo counts and optional JSON records")
   }
@@ -152,12 +197,12 @@ struct ImportTests {
     let batch = [located, missing]
     try await ReservationImport.saveReview(batch, provider: .resy, database: database)
     let approved = try await ReservationImport.apply(
-      batch, provider: .resy, dismiss: false, database: database)
+      batch, provider: .resy, action: .approved, database: database)
     precondition(approved == [located.id])
     let remaining = try await ReservationImport.savedReview(provider: .resy, database: database)
     precondition(remaining.map(\.id) == [missing.id], "An unresolved booking must stay in review")
     let dismissed = try await ReservationImport.apply(
-      remaining, provider: .resy, dismiss: true, database: database)
+      remaining, provider: .resy, action: .dismissed, database: database)
     precondition(dismissed == [missing.id])
     let saved = try await ReservationImport.savedReview(provider: .resy, database: database)
     precondition(saved.isEmpty)
@@ -166,7 +211,7 @@ struct ImportTests {
     }
     precondition(pending.isEmpty, "Completed bookings must leave saved review")
     let stale = try await ReservationImport.apply(
-      [located], provider: .resy, dismiss: true, database: database)
+      [located], provider: .resy, action: .dismissed, database: database)
     let action = try await database.read { db in
       try db.first(
         "SELECT action FROM reservation_import_review_exclusions WHERE fingerprint=?",

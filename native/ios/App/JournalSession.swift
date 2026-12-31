@@ -1,41 +1,30 @@
 import SwiftUI
 
 @MainActor @Observable final class JournalSession {
-  struct OpenRequest: Equatable {
-    let id = UUID()
-    let url: URL
-  }
+  enum Phase: Equatable { case idle, opening, ready, failed(String) }
 
   let store = PalateStore()
   var active = false
-  var request: OpenRequest?
   var presented = false
+  var request: URL?
+  private(set) var phase = Phase.idle
   @ObservationIgnored private(set) var initialPage: [JournalPlace]?
-  private(set) var error: String?
-  private(set) var ready = false
-  @ObservationIgnored private var preparing = false
 
-  init(url: URL?) {
-    if let url { receive(url) }
-  }
-
-  func receive(_ url: URL) { request = OpenRequest(url: url) }
+  init(url: URL?) { request = url }
 
   func prepare() async {
-    guard !ready, !preparing else { return }
-    preparing = true
-    defer { preparing = false }
+    guard phase != .ready, phase != .opening else { return }
+    phase = .opening
     do {
       try await store.prepare()
       if UserDefaults.standard.bool(forKey: "hasCompletedInitialScan") {
         initialPage = try await store.database.read {
-          try JournalRead.home($0, query: "", sort: "Recent", stars: "All", offset: 0)
+          try JournalRead.home($0, query: "", sort: .recent, stars: .all, offset: 0)
         }
       }
-      error = nil
-      ready = true
+      phase = .ready
     } catch {
-      self.error = error.localizedDescription
+      phase = .failed(error.localizedDescription)
       PalateReporting.failure("journal.open")
     }
   }

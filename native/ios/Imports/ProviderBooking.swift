@@ -21,6 +21,25 @@ struct ProviderBooking: Codable, Identifiable, Sendable {
     return (-90...90).contains(latitude) && (-180...180).contains(longitude)
   }
 
+  var completeness: Int {
+    (located ? 8 : 0) + (address == nil ? 0 : 4) + (website == nil ? 0 : 2) + (partySize == nil ? 0 : 1)
+  }
+
+  var missingPlaceKey: String? { located ? nil : ReservationHistory.placeKey(restaurantName) }
+  var missingPlaceQuery: String? { located ? nil : [restaurantName, address].compactMap { $0 }.joined(separator: " ") }
+
+  mutating func resolveStart(in zone: TimeZone?, now: Double) -> Bool {
+    guard let localStart else { return startTime <= now }
+    // Leave unlocated bookings in review until a later approval can resolve the venue.
+    guard located, let latitude, let longitude else { return true }
+    guard let zone = zone ?? JournalTimeZone.find(latitude: latitude, longitude: longitude),
+          let date = ReservationFields.instant(localStart, in: zone) else { return false }
+    let duration = endTime - startTime
+    startTime = date.timeIntervalSince1970 * 1000
+    endTime = startTime + duration
+    return startTime <= now
+  }
+
   var fingerprint: String {
     // Match JSON.stringify([provider, restaurantId, startTime]) from the existing journal.
     let data = try? JSONSerialization.data(

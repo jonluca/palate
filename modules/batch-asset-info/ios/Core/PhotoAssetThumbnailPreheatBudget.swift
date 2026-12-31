@@ -1,33 +1,24 @@
-public struct PhotoAssetThumbnailPreheatBudget: Equatable, Sendable {
-  /// A nominal four-byte-per-target-pixel planning estimate. It excludes row alignment, image
-  /// object overhead, and opaque PhotoKit cache overhead, so callers must reserve safety headroom.
-  public static let estimatedBytesPerPixel: UInt64 = 4
+struct PhotoAssetThumbnailPreheatBudget: Sendable {
+  static let windowed = Self(maximumPixelCount: 4_194_304, maximumEstimatedByteCount: 16 * 1_024 * 1_024, maximumKeyCount: 24)
+  static let unbounded = Self(maximumPixelCount: .max, maximumEstimatedByteCount: .max)
 
-  public static let unbounded = PhotoAssetThumbnailPreheatBudget(
-    maximumPixelCount: .max,
-    maximumEstimatedByteCount: .max,
-    maximumKeyCount: .max
-  )
+  let maximumPixelCount: UInt64
+  let maximumEstimatedByteCount: UInt64
+  var maximumKeyCount = Int.max
 
-  public static let windowedV1 = PhotoAssetThumbnailPreheatBudget(
-    maximumPixelCount: 4_194_304,
-    maximumEstimatedByteCount: 16 * 1_024 * 1_024,
-    maximumKeyCount: 24
-  )
-
-  public let maximumPixelCount: UInt64
-  /// Caps the nominal estimate, not PhotoKit's actual resident-memory usage.
-  public let maximumEstimatedByteCount: UInt64
-  /// Caps the number of distinct request keys even when their pixel targets are very small.
-  public let maximumKeyCount: Int
-
-  public init(
-    maximumPixelCount: UInt64,
-    maximumEstimatedByteCount: UInt64,
-    maximumKeyCount: Int = .max
-  ) {
-    self.maximumPixelCount = maximumPixelCount
-    self.maximumEstimatedByteCount = maximumEstimatedByteCount
-    self.maximumKeyCount = max(0, maximumKeyCount)
+  /// First rendering per asset wins. Skip oversized candidates to allow smaller ones later.
+  func select(_ candidates: [PhotoAssetThumbnailRequestKey]) -> [PhotoAssetThumbnailRequestKey] {
+    var seen = Set<String>()
+    var keys: [PhotoAssetThumbnailRequestKey] = []
+    // Four bytes per pixel is an estimate, excluding PhotoKit overhead.
+    var remaining = min(maximumPixelCount, maximumEstimatedByteCount / 4)
+    for key in candidates {
+      guard keys.count < maximumKeyCount, remaining > 0 else { break }
+      let pixels = UInt64(key.target.pixelWidth * key.target.pixelHeight)
+      guard seen.insert(key.assetIdentifier).inserted, pixels <= remaining else { continue }
+      keys.append(key)
+      remaining -= pixels
+    }
+    return keys
   }
 }

@@ -1,10 +1,11 @@
 import SwiftUI
 import WebKit
 
-@MainActor enum ProviderSessionMigration {
+@MainActor @Observable final class ReservationBrowser: NSObject, WKNavigationDelegate, WKUIDelegate
+{
   // The previous WebView shared cookies with Foundation in addition to persistent WebKit.
   // Fill only missing first-party cookies once, so a newer session or sign-out wins.
-  static func restore(for provider: ReservationProvider, in dataStore: WKWebsiteDataStore) async {
+  private static func restore(for provider: ReservationProvider, in dataStore: WKWebsiteDataStore) async {
     let marker = "palateMigratedProviderCookies." + provider.source
     guard !UserDefaults.standard.bool(forKey: marker), let host = provider.account.host else {
       return
@@ -34,17 +35,14 @@ import WebKit
     }
     UserDefaults.standard.set(true, forKey: marker)
   }
-}
 
-@MainActor @Observable final class ReservationBrowser: NSObject, WKNavigationDelegate, WKUIDelegate
-{
   let provider: ReservationProvider
   let webView: WKWebView
   private(set) var onProvider = false
   private(set) var showsSignedInHistory = false
   private(set) var historyPage = 0
-  private(set) var loading = true
-  private(set) var loadError: String?
+  enum Page { case loading, loaded, failed(String) }
+  private(set) var page = Page.loading
   private(set) var capturedCount = 0
   private(set) var unreadableCount = 0
   private let historyStatus = HistoryStatus()
@@ -60,6 +58,7 @@ import WebKit
         owner.provider.accepts(message.frameInfo.request.url),
         let ready = message.body as? Bool
       else { return }
+      if ready && !owner.showsSignedInHistory { owner.historyPage &+= 1 }
       owner.showsSignedInHistory = ready
     }
   }
@@ -106,25 +105,18 @@ import WebKit
     webView.allowsBackForwardNavigationGestures = true
     Task { [weak self] in
       guard let self else { return }
-      await ProviderSessionMigration.restore(
+      await Self.restore(
         for: provider, in: self.webView.configuration.websiteDataStore)
       self.webView.load(URLRequest(url: provider.account))
     }
   }
 
-  func webView(
-    _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-    decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
-  ) {
-    if action.targetFrame?.isMainFrame != false {
-      guard provider.accepts(action.request.url, signIn: true) else {
-        decisionHandler(.cancel)
-        return
-      }
-      onProvider = provider.accepts(action.request.url)
-      if !onProvider { showsSignedInHistory = false }
-    }
-    decisionHandler(.allow)
+  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+    guard action.targetFrame?.isMainFrame != false else { return .allow }
+    guard provider.accepts(action.request.url, signIn: true) else { return .cancel }
+    onProvider = provider.accepts(action.request.url)
+    if !onProvider { showsSignedInHistory = false }
+    return .allow
   }
 
   func webView(
@@ -138,13 +130,12 @@ import WebKit
   }
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-    loading = true
-    loadError = nil
+    page = .loading
     showsSignedInHistory = false
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    loading = false
+    page = .loaded
     if provider.isAccount(webView.url) { historyPage &+= 1 }
   }
 
@@ -161,8 +152,7 @@ import WebKit
 
   private func navigationFailed(_ error: Error) {
     if (error as NSError).code == NSURLErrorCancelled { return }
-    loading = false
-    loadError = error.localizedDescription
+    page = .failed(error.localizedDescription)
   }
 
   func read() async throws -> [ProviderBooking] {

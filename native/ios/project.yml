@@ -17,7 +17,7 @@ settings:
     SWIFT_VERSION: 6.0
     DEVELOPMENT_TEAM: F35YQQ5672
     MARKETING_VERSION: 1.5.0
-    CURRENT_PROJECT_VERSION: 100
+    CURRENT_PROJECT_VERSION: 101
 targets:
   Palate:
     type: application
@@ -36,9 +36,6 @@ targets:
       - ../../assets/guide
       - ../../assets/michelin-descriptions.sqlite
       - ../../modules/calendar-matching/ios/Core
-      - ../../modules/calendar-matching/ios/MutationCore
-      - ../../modules/calendar-matching/ios/CalendarEventKitMutationBackend.swift
-      - ../../modules/calendar-matching/ios/CalendarEventKitMutationError.swift
     dependencies:
       - package: PalateCores
         product: BatchAssetInfoCore

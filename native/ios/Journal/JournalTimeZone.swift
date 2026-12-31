@@ -77,16 +77,8 @@ enum JournalTimeZone {
     return day
   }
 
-  static func date(_ visit: JournalVisit, long: Bool = false, range: Bool = false) -> String {
-    var day = Date.FormatStyle(
-      date: long ? .complete : .abbreviated, time: visit.allDay ? .omitted : .shortened)
-    var hour = Date.FormatStyle(date: .omitted, time: .shortened)
-    if let zone = visit.timeZone {
-      day.timeZone = zone
-      hour.timeZone = zone
-    }
-    let label = visit.start.formatted(day)
-    return range && !visit.allDay && visit.end != visit.start
-      ? "\(label) – \(visit.end.formatted(hour))" : label
+  static func date(_ visit: JournalVisit) -> String {
+    visit.start.formatted(Date.FormatStyle(
+      date: .complete, time: visit.allDay ? .omitted : .shortened, timeZone: visit.timeZone ?? .current))
   }
 }

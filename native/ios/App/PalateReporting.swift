@@ -38,9 +38,15 @@ import Sentry
     #endif
   }()
 
+  enum Event {
+    case screen(String), visitViewed, restaurantViewed, visitConfirmed, visitRejected, scanStarted
+    case scanCompleted(photos: Int, visits: Int), calendarImported(Int), wrappedViewed(year: Int)
+    case exportStarted(ExportWriter.Format)
+  }
+
   #if !DEBUG && !targetEnvironment(simulator)
     // The first screen can report its appearance before UIKit commits its first journal frame.
-    private static var pendingEvents: [(String, [String: Any])]? = []
+    private static var pendingEvents: [Event]? = []
   #endif
 
   static func startAnalytics() {
@@ -48,22 +54,31 @@ import Sentry
       guard let events = pendingEvents else { return }
       FirebaseApp.configure()
       pendingEvents = nil
-      for (name, fields) in events { Analytics.logEvent(name, parameters: fields) }
+      events.forEach(event)
     #endif
   }
 
-  static func event(_ name: String, fields: [String: Any] = [:]) {
+  static func event(_ event: Event) {
     #if !DEBUG && !targetEnvironment(simulator)
       if pendingEvents != nil {
-        pendingEvents?.append((name, fields))
-      } else {
-        Analytics.logEvent(name, parameters: fields)
+        pendingEvents?.append(event)
+        return
+      }
+      switch event {
+      case .screen(let name):
+        Analytics.logEvent("screen_view", parameters: ["screen_name": name, "screen_class": name])
+      case .visitViewed: Analytics.logEvent("visit_viewed", parameters: [:])
+      case .restaurantViewed: Analytics.logEvent("restaurant_viewed", parameters: [:])
+      case .visitConfirmed: Analytics.logEvent("visit_confirmed", parameters: [:])
+      case .visitRejected: Analytics.logEvent("visit_rejected", parameters: [:])
+      case .scanStarted: Analytics.logEvent("scan_started", parameters: [:])
+      case .scanCompleted(let photos, let visits):
+        Analytics.logEvent("scan_completed", parameters: ["photo_count": photos, "visit_count": visits])
+      case .exportStarted(let format): Analytics.logEvent("export_started", parameters: ["format": format.rawValue])
+      case .calendarImported(let count): Analytics.logEvent("calendar_imported", parameters: ["event_count": count])
+      case .wrappedViewed(let year): Analytics.logEvent("wrapped_viewed", parameters: ["year": year])
       }
     #endif
-  }
-
-  static func screen(_ name: String) {
-    event("screen_view", fields: ["screen_name": name, "screen_class": name])
   }
 
   static func failure(_ operation: StaticString) {

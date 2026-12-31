@@ -1,6 +1,6 @@
-public struct PhotoAssetThumbnailAssetFetchBatch: Equatable, Sendable {
-  public let sequence: UInt64
-  public let cacheGeneration: UInt64
-  public let priority: PhotoAssetThumbnailAssetFetchPriority
-  public let identifiers: [String]
+struct PhotoAssetThumbnailAssetFetchBatch: Equatable, Sendable {
+  let sequence: UInt64
+  let cacheGeneration: UInt64
+  let priority: PhotoAssetThumbnailAssetFetchPriority
+  let identifiers: [String]
 }

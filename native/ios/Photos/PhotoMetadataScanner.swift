@@ -41,11 +41,9 @@ actor PhotoMetadataScanner {
     let snapshot = try await PhotoLibraryReader.read {
       try await reader.open(path: path, token: token)
     }
-    var offset = 0
     var inserted = 0
     if snapshot.count > 0 { await progress(0, snapshot.count) }
-    while offset < snapshot.count {
-      let start = offset
+    for start in stride(from: 0, to: snapshot.count, by: 256) {
       let limit = min(256, snapshot.count - start)
       let assets = try await PhotoLibraryReader.read {
         try await reader.page(offset: start, limit: limit)
@@ -65,8 +63,8 @@ actor PhotoMetadataScanner {
               guard let time = asset.creationTime, let stamp = Int64(exactly: time.rounded(.towardZero)) else { continue }
               values.append(contentsOf: [
                 .text(asset.id), .text(asset.uri), .integer(stamp),
-                asset.latitude.map(SQLValue.real) ?? .null,
-                asset.longitude.map(SQLValue.real) ?? .null, .text(asset.mediaType.rawValue),
+                asset.location.map { .real($0.latitude) } ?? .null,
+                asset.location.map { .real($0.longitude) } ?? .null, .text(asset.mediaType.rawValue),
                 asset.duration.map(SQLValue.real) ?? .null,
               ])
             }
@@ -79,7 +77,6 @@ actor PhotoMetadataScanner {
               """
             if automatic {
               let added = try db.rows(insert + " RETURNING id", values).compactMap { $0.string("id") }
-              guard !added.isEmpty else { continue }
               count += added.count
               try db.execute(
                 """
@@ -99,8 +96,7 @@ actor PhotoMetadataScanner {
           return count
         }
       }
-      offset += limit
-      await progress(offset, snapshot.count)
+      await progress(start + limit, snapshot.count)
     }
     try Task.checkCancellation()
     let pending = try await database.write { db in

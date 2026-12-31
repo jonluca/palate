@@ -3,26 +3,17 @@ import SQLite3
 
 struct SQLRow: Sendable {
   struct Columns: Sendable {
-    let sourceColumns: [Int32]
+    let range: Range<Int32>
     let indices: [String: Int]
 
     init(_ statement: OpaquePointer) {
-      let count = sqlite3_column_count(statement)
-      var sourceColumns: [Int32] = []
-      sourceColumns.reserveCapacity(Int(count))
-      var indices = [String: Int](minimumCapacity: Int(count))
-      for index in 0..<count {
-        let name = String(cString: sqlite3_column_name(statement, index))
-        if let slot = indices[name] {
-          // Only the final column with this name is observable by callers.
-          sourceColumns[slot] = index
-        } else {
-          indices[name] = sourceColumns.count
-          sourceColumns.append(index)
-        }
+      range = 0..<sqlite3_column_count(statement)
+      var names = [String: Int](minimumCapacity: range.count)
+      // When aliases collide, SQLite callers see the last occurrence.
+      for index in range {
+        names[String(cString: sqlite3_column_name(statement, index))] = Int(index)
       }
-      self.sourceColumns = sourceColumns
-      self.indices = indices
+      indices = names
     }
   }
 
@@ -31,7 +22,7 @@ struct SQLRow: Sendable {
 
   init(_ statement: OpaquePointer, columns: Columns) {
     self.columns = columns
-    values = columns.sourceColumns.map { index in
+    values = columns.range.map { index in
       switch sqlite3_column_type(statement, index) {
       case SQLITE_INTEGER: return .integer(sqlite3_column_int64(statement, index))
       case SQLITE_FLOAT: return .real(sqlite3_column_double(statement, index))
@@ -49,8 +40,7 @@ struct SQLRow: Sendable {
   }
 
   subscript(_ key: String) -> SQLValue {
-    guard let index = columns.indices[key] else { return .null }
-    return values[index]
+    columns.indices[key].map { values[$0] } ?? .null
   }
 
   func string(_ key: String) -> String? {

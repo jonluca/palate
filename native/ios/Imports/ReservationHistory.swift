@@ -5,33 +5,47 @@ enum ReservationHistory {
   private struct Place: Sendable {
     let latitude, longitude: Double
     let address: String?
-    let zone: TimeZone?
+    var zone: TimeZone?
+
+    func locating(_ booking: ProviderBooking) -> ProviderBooking {
+      var row = booking
+      row.latitude = latitude
+      row.longitude = longitude
+      row.address = row.address ?? address
+      return row
+    }
   }
 
-  private static func places(_ requests: Set<String>) async -> [String: Place] {
-    await withTaskGroup(of: (String, Place?).self, returning: [String: Place].self) { group in
-      var queries = requests.makeIterator()
-      var result: [String: Place] = [:]
-      func enqueue(_ query: String) {
-        group.addTask {
-          let request = MKLocalSearch.Request()
-          request.naturalLanguageQuery = query
-          request.resultTypes = .pointOfInterest
-          let search = MKLocalSearch(request: request)
-          guard let item = try? await search.start().mapItems.first else { return (query, nil) }
-          let (coordinate, address, _) = item.journalLocation
-          return (query, Place(
-            latitude: coordinate.latitude, longitude: coordinate.longitude,
-            address: address, zone: item.timeZone))
-        }
+  /// Bound both MapKit searches and booking detail requests to four at a time.
+  static func lookUp<Input: Sendable, Output: Sendable>(
+    _ inputs: some Sequence<Input>, using fetch: @escaping @Sendable (Input) async throws -> Output?
+  ) async throws -> [Output] {
+    try await withThrowingTaskGroup(of: Output?.self) { group in
+      var remaining = inputs.makeIterator()
+      func enqueue() {
+        if let item = remaining.next() { group.addTask { try await fetch(item) } }
       }
-      for _ in 0..<min(requests.count, 4) { if let query = queries.next() { enqueue(query) } }
-      while let (query, match) = await group.next() {
-        result[query] = match
-        if !Task.isCancelled, let next = queries.next() { enqueue(next) }
+      for _ in 0..<4 { enqueue() }
+      var results: [Output] = []
+      for try await value in group {
+        try Task.checkCancellation()
+        if let value { results.append(value) }
+        enqueue()
       }
-      return result
+      return results
     }
+  }
+
+  private static func places(_ requests: Set<String>) async throws -> [String: Place] {
+    let pairs = try await lookUp(requests) { query -> (String, Place)? in
+      let request = MKLocalSearch.Request()
+      request.naturalLanguageQuery = query
+      request.resultTypes = .pointOfInterest
+      guard let item = try? await MKLocalSearch(request: request).start().mapItems.first else { return nil }
+      let (point, address, _) = item.journalLocation
+      return (query, Place(latitude: point.latitude, longitude: point.longitude, address: address, zone: item.timeZone))
+    }
+    return Dictionary(uniqueKeysWithValues: pairs)
   }
 
   struct Review: Sendable {
@@ -39,87 +53,56 @@ enum ReservationHistory {
     var confirmed = 0
     var dismissed = 0
     var invalid = 0
-    mutating func skip(_ reason: ReservationImport.Exclusion) {
+    mutating func skip(_ reason: ReservationImport.Action) {
       switch reason {
-      case .confirmed: confirmed += 1
+      case .approved: confirmed += 1
       case .dismissed: dismissed += 1
       }
     }
   }
 
+  private static func candidates(_ rows: [ProviderBooking], db: SQLiteConnection) throws -> Review {
+    var review = Review()
+    var ids = Set<String>()
+    let distinct = try Dictionary(rows.filter { row in
+      try Task.checkCancellation()
+      return ids.insert(row.sourceEventId).inserted
+    }.map { ($0.fingerprint, $0) }, uniquingKeysWith: { $0.completeness >= $1.completeness ? $0 : $1 })
+    let requested = Set(distinct.values.compactMap(\.missingPlaceKey))
+    var known: [String: Place] = [:]
+    var ambiguous = Set<String>()
+    if !requested.isEmpty {
+      try db.forEach("SELECT name,latitude,longitude,address FROM restaurants") { record in
+        guard let key = record.string("name").flatMap(placeKey), requested.contains(key),
+              let lat = record.double("latitude"), let lon = record.double("longitude") else { return }
+        if let other = known[key], abs(other.latitude - lat) > 0.0001 || abs(other.longitude - lon) > 0.0001 {
+          ambiguous.insert(key)
+        }
+        known[key] = Place(latitude: lat, longitude: lon, address: record.string("address"))
+      }
+      for key in ambiguous { known[key] = nil }
+    }
+    review.rows = try distinct.values.compactMap { row in
+      let booking = row.missingPlaceKey.flatMap { known[$0] }?.locating(row) ?? row
+      if booking.localStart == nil, let reason = try ReservationImport.exclusion(booking, db: db) {
+        review.skip(reason)
+        return nil
+      }
+      return booking
+    }
+    return review
+  }
+
   static func review(
     _ rows: [ProviderBooking], in database: PalateDatabase, guide: ReservationGuideReader
-  ) async throws
-    -> Review
-  {
-    let first = try await database.read { db -> Review in
-      var first = Review()
-      var sourceIDs = Set<String>()
-      var distinct: [String: ProviderBooking] = [:]
-      for row in rows where sourceIDs.insert(row.sourceEventId).inserted {
-        try Task.checkCancellation()
-        let fingerprint = row.fingerprint
-        if let previous = distinct[fingerprint] {
-          func score(_ b: ProviderBooking) -> Int {
-            (b.located ? 8 : 0) + (b.address == nil ? 0 : 4) + (b.website == nil ? 0 : 2)
-              + (b.partySize == nil ? 0 : 1)
-          }
-          if score(previous) >= score(row) { continue }
-        }
-        distinct[fingerprint] = row
-      }
-      let unlocated = Set(
-        distinct.values.lazy.filter { !$0.located }.compactMap { placeKey($0.restaurantName) })
-      var known: [String: Place] = [:]
-      var ambiguous = Set<String>()
-      if !unlocated.isEmpty {
-        try db.forEach("SELECT name,latitude,longitude,address FROM restaurants") { record in
-          guard let name = record.string("name") else { return }
-          guard let key = placeKey(name), unlocated.contains(key),
-            let lat = record.double("latitude"),
-            let lon = record.double("longitude")
-          else { return }
-          if let other = known[key],
-            abs(other.latitude - lat) > 0.0001 || abs(other.longitude - lon) > 0.0001
-          {
-            ambiguous.insert(key)
-          }
-          known[key] = Place(
-            latitude: lat, longitude: lon, address: record.string("address"), zone: nil)
-        }
-      }
-      first.rows = try distinct.values.compactMap { row in
-        var booking = row
-        if !booking.located, let key = placeKey(booking.restaurantName), let place = known[key],
-          !ambiguous.contains(key)
-        {
-          booking.latitude = place.latitude
-          booking.longitude = place.longitude
-          booking.address = booking.address ?? place.address
-        }
-        if booking.localStart == nil, let reason = try ReservationImport.exclusion(booking, db: db)
-        {
-          first.skip(reason)
-          return nil
-        }
-        return booking
-      }
-      return first
-    }
-    let seen = first.rows
-    func query(_ row: ProviderBooking) -> String {
-      [row.restaurantName, row.address].compactMap { $0 }.joined(separator: " ")
-    }
+  ) async throws -> Review {
+    let first = try await database.read { try candidates(rows, db: $0) }
     try Task.checkCancellation()
-    let searched = await places(Set(seen.lazy.filter { !$0.located }.map(query)))
+    let searched = try await places(Set(first.rows.compactMap(\.missingPlaceQuery)))
     try Task.checkCancellation()
-    let located = seen.map { booking -> (booking: ProviderBooking, zone: TimeZone?) in
-      guard !booking.located, let result = searched[query(booking)] else { return (booking, nil) }
-      var item = booking
-      item.latitude = result.latitude
-      item.longitude = result.longitude
-      item.address = item.address ?? result.address
-      return (item, result.zone)
+    let located = first.rows.map { row in
+      let place = row.missingPlaceQuery.flatMap { searched[$0] }
+      return (booking: place?.locating(row) ?? row, zone: place?.zone)
     }
     let finish: @Sendable (SQLiteConnection, [String: ProviderBooking.Match]) throws -> Review = {
       db, fallback in
@@ -135,19 +118,7 @@ enum ReservationHistory {
           row.latitude = match.latitude
           row.longitude = match.longitude
         }
-        if let local = row.localStart, row.located, let lat = row.latitude, let lon = row.longitude
-        {
-          guard let zone = zone ?? JournalTimeZone.find(latitude: lat, longitude: lon),
-            let date = ReservationFields.instant(local, in: zone)
-          else {
-            review.invalid += 1
-            return nil
-          }
-          let duration = row.endTime - row.startTime
-          row.startTime = date.timeIntervalSince1970 * 1000
-          row.endTime = row.startTime + duration
-        }
-        if row.startTime > now && (row.located || row.localStart == nil) {
+        guard row.resolveStart(in: zone, now: now) else {
           review.invalid += 1
           return nil
         }
@@ -159,12 +130,10 @@ enum ReservationHistory {
       }.sorted { $0.startTime > $1.startTime }
       return review
     }
-    let unresolved = Set(
-      located.lazy.filter { !$0.booking.located }.compactMap { placeKey($0.booking.restaurantName) })
+    let unresolved = Set(located.compactMap { $0.booking.missingPlaceKey })
     if unresolved.isEmpty { return try await database.read { try finish($0, [:]) } }
     guard let url = await database.databaseURL else { throw StorageError("Journal unavailable.") }
-    return try await guide.read(
-      unresolved, from: database, url: url, finish: finish)
+    return try await guide.read(unresolved, from: database, url: url, finish: finish)
   }
 
   static func normalized(_ name: String) -> String {

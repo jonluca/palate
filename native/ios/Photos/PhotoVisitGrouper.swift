@@ -6,33 +6,34 @@ enum PhotoVisitGrouper {
     let time: Double
     let lat: Double
     let lon: Double
+
+    init?(_ row: SQLRow) {
+      guard let id = row.string("id"), let time = row.double("creationTime"),
+        let lat = row.double("latitude"), let lon = row.double("longitude") else { return nil }
+      self.id = id
+      self.time = time
+      self.lat = lat
+      self.lon = lon
+    }
   }
 
   private static let pageSize = 1000
 
   /// A group can straddle a page. Keep its trailing samples until the next group is known.
   static func run(database: PalateDatabase) async throws -> Int {
-    var afterTime = -Double.infinity
-    var afterID = ""
     var group: [Sample] = []
     var created = 0
     while true {
       try Task.checkCancellation()
-      let cursorTime = afterTime
-      let cursorID = afterID
+      let cursor = group.last
       let page: [Sample] = try await database.read { db in
         try db.rows(
           """
           SELECT id,creationTime,latitude,longitude FROM photos p
           WHERE \(PalateSchema.availableForGrouping)
               AND (creationTime,id)>(?,?) ORDER BY creationTime,id LIMIT ?
-          """, [.real(cursorTime), .text(cursorID), .integer(Int64(pageSize))]
-        ).compactMap { row in
-          guard let id = row.string("id"), let time = row.double("creationTime"),
-            let lat = row.double("latitude"), let lon = row.double("longitude")
-          else { return nil }
-          return Sample(id: id, time: time, lat: lat, lon: lon)
-        }
+          """, [.real(cursor?.time ?? -.infinity), .text(cursor?.id ?? ""), .integer(Int64(pageSize))]
+        ).compactMap(Sample.init)
       }
       var ready: [[Sample]] = []
       for sample in page {
@@ -47,7 +48,6 @@ enum PhotoVisitGrouper {
       }
       if page.count < pageSize, !group.isEmpty {
         ready.append(group)
-        group = []
       }
       if !ready.isEmpty {
         let groups = ready
@@ -75,17 +75,12 @@ enum PhotoVisitGrouper {
         }
         guard saved else {
           group = []
-          afterTime = -Double.infinity
-          afterID = ""
           continue
         }
         created += ready.count
       }
-      guard page.count == pageSize, let last = page.last else { break }
-      afterTime = last.time
-      afterID = last.id
+      if page.count < pageSize { return created }
     }
-    return created
   }
 
   private static func save(_ group: [Sample], ignoring ignored: [SQLRow], version: String, db: SQLiteConnection)
@@ -139,13 +134,9 @@ enum PhotoVisitGrouper {
         "INSERT OR IGNORE INTO visit_suggested_restaurants(visitId,restaurantId,distance) VALUES(?,?,?)",
         [.text(id), item["restaurantId"], item["distance"]])
     }
-    if group.count == 1 {
-      try db.execute("UPDATE photos SET visitId=? WHERE id=?", [.text(id), .text(first.id)])
-    } else {
-      try db.execute(
-        "UPDATE photos SET visitId=? WHERE id IN (SELECT value FROM json_each(?))",
-        [.text(id), .json(group.map(\.id))])
-    }
+    try db.execute(
+      "UPDATE photos SET visitId=? WHERE id IN (SELECT value FROM json_each(?))",
+      [.text(id), .json(group.map(\.id))])
     try db.execute(
       """
       UPDATE visits SET photoCount=(SELECT COUNT(*) FROM photos WHERE visitId=?1),

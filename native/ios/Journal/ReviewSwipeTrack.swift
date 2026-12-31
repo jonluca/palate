@@ -11,16 +11,8 @@ enum ReviewSwipeTrack: Equatable {
       self = .inactive
       return
     }
-    if start.width < 0 {
-      self = .skip
-    } else if let choiceID {
-      self = .confirm(choiceID)
-    } else {
-      self = .inactive
-    }
+    self = start.width < 0 ? .skip : choiceID.map(Self.confirm) ?? .inactive
   }
-
-  static func threshold(width: CGFloat) -> CGFloat { width * 0.4 }
 
   private static func isHorizontal(_ movement: CGSize) -> Bool {
     abs(movement.width) > abs(movement.height) * 1.6
@@ -35,15 +27,17 @@ enum ReviewSwipeTrack: Equatable {
     }
   }
 
-  func decision(at movement: CGSize, velocity: CGFloat, width: CGFloat, choiceID: String?) -> Bool?
-  {
+  func decision(
+    at movement: CGSize, velocity: CGFloat, width: CGFloat, choice: JournalPlace?
+  ) -> JournalReviewRow.Decision? {
     let distance = offset(for: movement, width: width)
     // Velocity can cancel a pullback, but a short flick never makes a decision.
-    guard width > 0, abs(distance) >= Self.threshold(width: width), Self.isHorizontal(movement)
-    else { return nil }
+    guard width > 0, abs(distance) >= width * 0.4, Self.isHorizontal(movement) else { return nil }
     switch self {
-    case .skip where velocity < 300: return false
-    case .confirm(let original) where original == choiceID && velocity > -300: return true
+    case .skip where velocity < 300: return .skip
+    case .confirm(let original) where velocity > -300:
+      guard let choice, choice.id == original else { return nil }
+      return .confirm(choice)
     default: return nil
     }
   }

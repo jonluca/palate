@@ -4,8 +4,8 @@ struct ReviewSwipe: ViewModifier {
   let state: ReviewSwipeState
   let motion: ReviewMotion
   let enabled: Bool
-  let choiceID: String?
-  let commit: (Bool) -> Void
+  let choice: JournalPlace?
+  let commit: (JournalReviewRow.Decision) -> Void
   @Environment(\.isEnabled) private var isEnabled
   @GestureState private var touching = false
   @State private var width: CGFloat = 0
@@ -30,36 +30,29 @@ struct ReviewSwipe: ViewModifier {
         }
       }
       .clipShape(.rect(cornerRadius: 16))
-      .onGeometryChange(for: CGFloat.self) {
-        $0.size.width
-      } action: {
-        width = $0
-      }
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
       .contentShape(.rect)
       .simultaneousGesture(
         // Let the List's vertical pan recognize first when the touch starts scrolling.
         DragGesture(minimumDistance: 18, coordinateSpace: .global)
           .updating($touching) { _, active, _ in active = true }
           .onChanged { value in
-            guard isEnabled, enabled, !state.isLeaving else { return }
-            if state.track == nil {
-              state.track = ReviewSwipeTrack(start: value.translation, choiceID: choiceID)
+            guard isEnabled, enabled else { return }
+            if case .idle = state.phase {
+              state.phase = .dragging(ReviewSwipeTrack(start: value.translation, choiceID: choice?.id))
             }
-            guard let track = state.track, track != .inactive else { return }
+            guard case .dragging(let track) = state.phase, track != .inactive else { return }
             state.offset = track.offset(for: value.translation, width: width)
-            ready =
-              track.decision(
-                at: value.translation, velocity: 0, width: width, choiceID: choiceID) != nil
+            ready = track.decision(at: value.translation, velocity: 0, width: width, choice: choice) != nil
           }
           .onEnded { value in
-            guard isEnabled, enabled,
-              let confirm = state.track?.decision(
-                at: value.translation, velocity: value.velocity.width, width: width,
-                choiceID: choiceID)
+            guard isEnabled, enabled, case .dragging(let track) = state.phase,
+              let decision = track.decision(
+                at: value.translation, velocity: value.velocity.width, width: width, choice: choice)
             else { return }
             ready = true
-            state.prepareExit(to: confirm ? width : -width, motion: motion)
-            commit(confirm)
+            state.phase = .leaving(target: decision.status == .confirmed ? width : -width, motion: motion)
+            commit(decision)
           }
       )
       .onChange(of: touching) { _, active in
@@ -71,10 +64,8 @@ struct ReviewSwipe: ViewModifier {
   }
 
   private func cancelDrag() {
-    guard state.track != nil else { return }
-    state.track = nil
-    if state.offset != 0 {
-      withAnimation(motion.settle) { state.offset = 0 }
-    }
+    guard case .dragging = state.phase else { return }
+    state.phase = .idle
+    withAnimation(motion.settle) { state.offset = 0 }
   }
 }

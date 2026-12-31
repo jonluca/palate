@@ -28,8 +28,7 @@ enum ResyReservations {
           doc.nodes(".//*[" + hasClass("ReservationSummary__title") + "]", at: card).first),
         let text = doc.text(
           doc.nodes(".//*[" + hasClass("ReservationSummary__time-slot") + "]", at: card).first),
-        let (date, local) = ReservationFields.wallDate(
-          text, patterns: ["EEE, MMM d, yyyy h:mm a", "EEEE, MMMM d, yyyy h:mm a"])
+        let (date, local) = ReservationFields.wallDate(text, from: .resy)
       else { return nil }
       let seats = doc.nodes(".//text()", at: card).lazy.compactMap { node in
         doc.text(node)?.firstMatch(of: /(?i)\b(\d+)\s+(?:guests?\b|people\b|x\s)/)

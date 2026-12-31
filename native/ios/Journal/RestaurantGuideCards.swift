@@ -42,26 +42,18 @@ struct RestaurantGuideCards: View {
     }
     if !guide.awards.isEmpty {
       VStack(alignment: .leading, spacing: 14) {
-        title(
-          "Michelin Guide History", "star.circle.fill",
-          caption:
-            "\(guide.awards.count) \(guide.awards.count == 1 ? "year" : "years") of recognition")
+        let years = JournalStats.countLabel(guide.awards.count, "year", "years")
+        title("Michelin Guide History", "star.circle.fill", caption: "\(years) of recognition")
         ForEach(guide.awards) { award in
           let first = award.id == guide.awards.first?.id
           let text = award.distinction.lowercased()
+          let (symbol, tint) = text.contains("star") ? ("star.fill", Color.yellow)
+            : text.contains("bib") ? ("face.smiling.fill", .red) : ("checkmark.seal.fill", .blue)
           HStack(spacing: 12) {
             VStack(spacing: 4) {
-              Image(
-                systemName: text.contains("star")
-                  ? "star.fill" : text.contains("bib") ? "face.smiling.fill" : "checkmark.seal.fill"
-              )
-              .foregroundStyle(
-                first
-                  ? (text.contains("star") ? Color.yellow : text.contains("bib") ? .red : .blue)
-                  : PalateStyle.muted
-              )
-              .frame(width: 32, height: 32).background(
-                first ? Color.yellow.opacity(0.2) : PalateStyle.surface, in: .circle)
+              Image(systemName: symbol).foregroundStyle(first ? tint : PalateStyle.muted)
+                .frame(width: 32, height: 32)
+                .background(first ? Color.yellow.opacity(0.2) : PalateStyle.surface, in: .circle)
               if award.id != guide.awards.last?.id {
                 Rectangle().fill(.white.opacity(0.1)).frame(width: 2, height: 16)
               }

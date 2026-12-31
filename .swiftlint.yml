@@ -1,0 +1,39 @@
+included:
+  - native/ios
+  - modules
+  - scripts
+  - Tests
+  - Package.swift
+only_rules:
+  - contains_over_filter_is_empty
+  - custom_rules
+  - cyclomatic_complexity
+  - duplicate_conditions
+  - duplicate_enum_cases
+  - duplicate_imports
+  - duplicated_key_in_dictionary_literal
+  - enum_case_associated_values_count
+  - first_where
+  - force_cast
+  - force_try
+  - identical_operands
+  - last_where
+  - reduce_boolean
+  - redundant_nil_coalescing
+  - redundant_sendable
+  - redundant_string_enum_value
+  - unneeded_override
+  - unneeded_synthesized_initializer
+  - unneeded_throws_rethrows
+  - unused_closure_parameter
+  - unused_control_flow_label
+  - unused_enumerated
+  - unused_optional_binding
+  - unused_setter_value
+cyclomatic_complexity:
+  ignores_case_statements: true
+custom_rules:
+  force_unwrapped_binding:
+    regex: '\bBinding\s*\(\s*\$[a-zA-Z_]\w*(?:\.\w+)*\s*\)'
+    match_kinds: identifier
+    message: "An unwrapped Binding can trap after dismissal. Keep the field nonoptional or supply a fallback."

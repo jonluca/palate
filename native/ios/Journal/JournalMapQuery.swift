@@ -1,12 +1,35 @@
-import Foundation
+import MapKit
 
-enum JournalMapQuery {
-  static func results(
-    _ db: SQLiteConnection, south: Double, north: Double, west: Double, east: Double,
-    latitude: Double, longitude: Double, status: String, award: String, limit: Int = 500
-  ) throws -> ([JournalPlace], Int) {
+struct JournalMapQuery: Equatable, Sendable {
+  enum Status: String, CaseIterable {
+    case visited = "Visited", unvisited = "Not Visited", all = "All"
+  }
+  enum Award: String, CaseIterable {
+    case all = "All Awards", one = "1 Star", two = "2 Stars", three = "3 Stars"
+    case bib = "Bib", selected = "Selected", green = "Green"
+  }
+
+  let south, north, west, east, latitude, longitude: Double
+  let status: Status
+  let award: Award
+  let revision: Int
+
+  init(_ region: MKCoordinateRegion, status: Status, award: Award, revision: Int) {
+    self.status = status
+    self.award = award
+    self.revision = revision
+    latitude = region.center.latitude
+    longitude = region.center.longitude
+    south = max(-90, latitude - region.span.latitudeDelta / 2)
+    north = min(90, latitude + region.span.latitudeDelta / 2)
+    func wrap(_ n: Double) -> Double { (n + 540).truncatingRemainder(dividingBy: 360) - 180 }
+    let half = region.span.longitudeDelta / 2
+    west = half >= 180 ? -180 : wrap(longitude - half)
+    east = half >= 180 ? 180 : wrap(longitude + half)
+  }
+
+  func results(_ db: SQLiteConnection) throws -> [JournalPlace] {
     try Task.checkCancellation()
-    guard limit != 0 else { return ([], 0) }
     let wraps = west > east
     let visibleLongitude =
       wraps
@@ -19,7 +42,7 @@ enum JournalMapQuery {
     let height = north - south
     // A city viewport usually touches fewer pins than the user's complete visit history.
     let broadViewport = width * height > 32
-    let fromVisits = status == "Visited" && broadViewport
+    let fromVisits = status == .visited && broadViewport
     let source: String
     if fromVisits {
       // The restaurant-first covering index supplies both the grouping and confirmed count.
@@ -45,29 +68,27 @@ enum JournalMapQuery {
     }
 
     let confirmed = "FROM visits v WHERE v.restaurantId=m.id AND v.status='confirmed'"
-    let membership: String
-    switch status {
-    case "Visited" where !fromVisits: membership = "AND EXISTS(SELECT 1 \(confirmed))"
-    case "Not Visited": membership = "AND NOT EXISTS(SELECT 1 \(confirmed))"
-    default: membership = ""
+    let counted = "(SELECT count(*) \(confirmed))"
+    let (membership, visitCount) = switch status {
+    case .visited where fromVisits: ("", "h.n")
+    case .visited: ("AND EXISTS(SELECT 1 \(confirmed))", counted)
+    case .unvisited: ("AND NOT EXISTS(SELECT 1 \(confirmed))", "0")
+    case .all: ("", counted)
     }
-    let visitCount =
-      fromVisits ? "h.n" : status == "Not Visited" ? "0" : "(SELECT count(*) \(confirmed))"
     let awardFilter =
-      award == "All Awards" ? "%" : "%\(award.replacingOccurrences(of:"Stars",with:"Star"))%"
+      award == .all ? "%" : "%\(award.rawValue.replacingOccurrences(of: "Stars", with: "Star"))%"
     let minimumYear = Calendar(identifier: .gregorian).component(.year, from: .now) - 1
     let clamped = max(-85.05112878, min(85.05112878, latitude))
     let centerY = log(tan(.pi / 4 + clamped * .pi / 360)) * 180 / .pi
 
     // For broad guide searches, retain every tie at the nearest-distance cutoff before
     // evaluating award, visit and name ordering. Small result sets can be ranked directly.
-    let prune = broadViewport && !fromVisits && limit > 0
+    let prune = broadViewport && !fromVisits
     let cutoff =
       prune
       ? ", cutoff AS MATERIALIZED (SELECT max(d) far FROM (SELECT dx*dx+dy*dy d FROM hits ORDER BY d LIMIT ?9))"
       : ""
     let nearest = prune ? "WHERE h.dx*h.dx+h.dy*h.dy<=(SELECT far FROM cutoff)" : ""
-    var total = 0
     let places = try db.rows(
       """
       WITH hits AS MATERIALIZED (
@@ -78,9 +99,9 @@ enum JournalMapQuery {
         WHERE \(JournalRead.active) AND m.latitude BETWEEN max(-90,?1) AND min(90,?2)
           AND m.longitude BETWEEN -180 AND 180 AND \(preciseLongitude)
           AND (m.datasetVersion GLOB 'catalog-v1-*' OR m.latestAwardYear>=?7)
-          \(award == "All Awards" ? "" : "AND m.award LIKE ?8") \(membership)
+          \(award == .all ? "" : "AND m.award LIKE ?8") \(membership)
       )\(cutoff)
-      SELECT m.*,\(visitCount) visitCount,(SELECT count(*) FROM hits) total
+      SELECT m.*,\(visitCount) visitCount
       FROM hits h CROSS JOIN michelin_restaurants m ON m.rowid=h.rid
       \(nearest)
       ORDER BY h.dx*h.dx+h.dy*h.dy,
@@ -92,13 +113,10 @@ enum JournalMapQuery {
       """,
       [
         .real(south), .real(north), .real(west), .real(east), .real(longitude), .real(centerY),
-        .integer(Int64(minimumYear)), .text(awardFilter), .integer(Int64(limit)),
-      ]
-    ) { row in
-      if total == 0 { total = row.int("total") ?? 0 }
-      return JournalPlace(row)
-    }
+        .integer(Int64(minimumYear)), .text(awardFilter), .integer(500),
+      ], map: JournalPlace.init
+    )
     try Task.checkCancellation()
-    return (places, total)
+    return places
   }
 }

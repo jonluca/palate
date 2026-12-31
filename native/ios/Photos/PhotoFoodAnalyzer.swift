@@ -4,20 +4,30 @@ import Photos
 
 actor PhotoFoodAnalyzer {
   enum Scope: Equatable, Sendable {
-    case quick, all
-    case visit(String)
-    case automatic
+    case quick, all, automatic, visit(String)
   }
 
   struct Label: Codable, Sendable {
     let label: String
     let confidence: Float
+    var normalized: String { label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
   }
 
   struct Result: Sendable {
     let analyzed: Int
     let failed: Int
     let food: Int
+
+    var summary: String {
+      func photos(_ count: Int, _ adjective: String = "") -> String {
+        "\(count.formatted()) \(adjective)photo\(count == 1 ? "" : "s")"
+      }
+      guard analyzed > 0 else {
+        return failed > 0 ? "Could not analyze \(photos(failed))." : "No photos available to deep scan."
+      }
+      let found = "Found \(photos(food, "food ")) in \(photos(analyzed, "analyzed "))."
+      return failed > 0 ? found + " \(photos(failed)) could not be analyzed." : found
+    }
   }
 
   private struct Candidate: Sendable {
@@ -46,11 +56,8 @@ actor PhotoFoodAnalyzer {
         let fetch = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         return fetch.objects(at: IndexSet(integersIn: 0..<fetch.count))
       }
+      guard !assets.isEmpty else { return [] }
       return try await classifyPage { complete in
-        guard !assets.isEmpty else {
-          complete([])
-          return
-        }
         pipeline.classify(assets: assets, options: options, completion: complete)
       } cancel: {
         pipeline.shutdown()
@@ -78,38 +85,26 @@ actor PhotoFoodAnalyzer {
     let adaptive = scope == .quick && PhotoAssetVisitFoodDetectionStrategy.resolve() == .rank3BulkTailV1
     // A sampled plan is read once so a successful negative result cannot shift the next
     // candidate's rank on a subsequent page. Deep scans page the live pending index.
-    let plan: [Candidate] =
-      if case .quick = scope { try await Self.samplePlan(database) } else { [] }
+    var plan: ArraySlice<Candidate> = scope == .quick ? try await Self.samplePlan(database)[...] : []
     var retries: [Candidate] = []
-    var index = 0
     var failedAutomatic = Set<String>()
-    let total: Int
-    switch scope {
-    case .quick: total = plan.count
-    default: total = try await Self.pendingCount(database, scope: scope)
-    }
-    scan: while true {
+    let total = scope == .quick ? plan.count : try await Self.pendingCount(database, scope: scope)
+    while true {
       try Task.checkCancellation()
       if automatic, started.duration(to: .now) >= .seconds(30) { break }
       let page: [Candidate]
       if !retries.isEmpty {
         try await Task.sleep(for: .milliseconds(250))
         page = retries
-        retries = []
+      } else if scope == .quick {
+        guard let next = plan.first else { break }
+        let wave = plan.prefix(64).prefix { $0.wave == next.wave }
+        plan.removeFirst(wave.count)
+        page = wave.filter { !positiveVisits.contains($0.visit ?? "") }
+        if page.isEmpty { continue }
       } else {
-        switch scope {
-        case .quick:
-          guard index < plan.count else { break scan }
-          var end = index
-          let wave = plan[index].wave
-          while end < min(index + 64, plan.count), plan[end].wave == wave { end += 1 }
-          page = plan[index..<end].filter { !adaptive || !positiveVisits.contains($0.visit ?? "") }
-          index = end
-          if page.isEmpty { continue }
-        default:
-          page = try await Self.pendingPage(database, scope: scope, excluding: failedAutomatic)
-          if page.isEmpty { break scan }
-        }
+        page = try await Self.pendingPage(database, scope: scope, excluding: failedAutomatic)
+        if page.isEmpty { break }
       }
       let ids = page.map(\.id)
       let outcomes = try await classify(ids)
@@ -118,10 +113,7 @@ actor PhotoFoodAnalyzer {
         let labels = classification.labels.map {
           Label(label: $0.identifier, confidence: $0.confidence)
         }
-        let matches = labels.filter {
-          keywords.contains($0.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-            && $0.confidence >= 0.3
-        }
+        let matches = labels.filter { $0.confidence >= 0.3 && keywords.contains($0.normalized) }
         return Detection(
           id: classification.assetId, labels: try .json(labels),
           foodLabels: try .json(matches),
@@ -129,61 +121,14 @@ actor PhotoFoodAnalyzer {
       }
       let success = Set(detections.map(\.id))
       let misses = ids.filter { !success.contains($0) }
-      let retryIDs: Set<String> = try await database.write { db in
-        try Task.checkCancellation()
-        for result in detections {
-          try db.execute(
-            """
-            UPDATE photos SET foodDetected=?,foodLabels=?,foodConfidence=?,allLabels=?,foodDetectionFailureCount=0
-            WHERE id=? AND foodDetected IS NULL
-            """,
-            [
-              .integer(result.isFood ? 1 : 0), result.foodLabels, .real(result.confidence),
-              result.labels, .text(result.id),
-            ])
-        }
-        let missing: SQLValue = try misses.isEmpty ? .null : .json(misses)
-        if !misses.isEmpty {
-          try db.execute(
-            """
-            UPDATE photos SET foodDetectionFailureCount=MIN(\(PalateSchema.foodRetryLimit),foodDetectionFailureCount+1)
-            WHERE id IN (SELECT value FROM json_each(?)) AND foodDetected IS NULL
-            """, [missing])
-          if automatic {
-            try db.execute(
-              """
-              UPDATE automatic_photo_deep_scan_queue SET attemptCount=attemptCount+1
-              WHERE assetId IN (SELECT value FROM json_each(?))
-              """, [missing])
-          }
-        }
-        let payload = try SQLValue.json(ids)
-        try db.execute(
-          """
-          DELETE FROM automatic_photo_deep_scan_queue WHERE assetId IN (SELECT value FROM json_each(?))
-          AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.id=assetId AND \(PalateSchema.pendingVision))
-          """, [payload])
-        try db.execute(
-          """
-          UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos p WHERE p.visitId=visits.id AND p.foodDetected=1)
-          WHERE id IN (SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?)))
-          """, [payload])
-        guard !automatic, !misses.isEmpty else { return [] }
-        return Set(
-          try db.rows(
-            "SELECT id FROM photos WHERE id IN (SELECT value FROM json_each(?)) AND \(PalateSchema.pendingVision)",
-            [missing]
-          ).compactMap { $0.string("id") })
-      }
-      if !retryIDs.isEmpty { retries = page.filter { retryIDs.contains($0.id) } }
+      let retryIDs = try await Self.save(detections, ids: ids, misses: misses, automatic: automatic, in: database)
+      retries = page.filter { retryIDs.contains($0.id) }
       // Successful rows have left the queue. Only failures could recur on the next page.
       if automatic { failedAutomatic.formUnion(misses) }
       let positives = detections.lazy.filter(\.isFood)
       if adaptive {
         let foodIDs = Set(positives.map(\.id))
-        for entry in page where entry.wave < 4 && foodIDs.contains(entry.id) {
-          if let visit = entry.visit { positiveVisits.insert(visit) }
-        }
+        positiveVisits.formUnion(page.compactMap { $0.wave < 4 && foodIDs.contains($0.id) ? $0.visit : nil })
       }
       food += positives.count
       failed += misses.count - retryIDs.count
@@ -191,6 +136,58 @@ actor PhotoFoodAnalyzer {
       await progress(min(total, processed + failed), total)
     }
     return Result(analyzed: processed, failed: failed, food: food)
+  }
+
+  private static func save(
+    _ detections: [Detection], ids: [String], misses: [String], automatic: Bool, in database: PalateDatabase
+  ) async throws -> Set<String> {
+    try await database.write { db in
+      try Task.checkCancellation()
+      for result in detections {
+        try db.execute(
+          """
+          UPDATE photos SET foodDetected=?,foodLabels=?,foodConfidence=?,allLabels=?,foodDetectionFailureCount=0
+          WHERE id=? AND foodDetected IS NULL
+          """,
+          [
+            .integer(result.isFood ? 1 : 0), result.foodLabels, .real(result.confidence),
+            result.labels, .text(result.id),
+          ])
+      }
+      var retry = Set<String>()
+      if !misses.isEmpty {
+        let missing = try SQLValue.json(misses)
+        try db.forEach(
+          """
+          UPDATE photos SET foodDetectionFailureCount=MIN(\(PalateSchema.foodRetryLimit),foodDetectionFailureCount+1)
+          WHERE id IN (SELECT value FROM json_each(?)) AND foodDetected IS NULL
+          RETURNING id, foodDetectionFailureCount
+          """, [missing]
+        ) { row in
+          if !automatic, let id = row.string("id"), let n = row.int("foodDetectionFailureCount"),
+            n < PalateSchema.foodRetryLimit { retry.insert(id) }
+        }
+        if automatic {
+          try db.execute(
+            """
+            UPDATE automatic_photo_deep_scan_queue SET attemptCount=attemptCount+1
+            WHERE assetId IN (SELECT value FROM json_each(?))
+            """, [missing])
+        }
+      }
+      let payload = try SQLValue.json(ids)
+      try db.execute(
+        """
+        DELETE FROM automatic_photo_deep_scan_queue WHERE assetId IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM photos p WHERE p.id=assetId AND \(PalateSchema.pendingVision))
+        """, [payload])
+      try db.execute(
+        """
+        \(Self.updateVisits)
+        WHERE id IN (SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?)))
+        """, [payload])
+      return retry
+    }
   }
 
   // Shutdown suppresses the pipeline's completion, so Pause must unblock the
@@ -254,28 +251,38 @@ actor PhotoFoodAnalyzer {
     }
   }
 
-  private static func selection(_ scope: Scope) -> (String, [SQLValue]) {
-    // Apple SQLite can prefer the foodDetected index and sort each remaining page.
-    // The partial pending index is already ordered and sheds each successful row.
-    let index = scope == .all ? " INDEXED BY idx_photos_pending_vision" : ""
-    var clause = """
-      FROM photos p\(index)
-      WHERE \(PalateSchema.pendingVision)
-      """
-    var args: [SQLValue] = []
-    switch scope {
-    case .visit(let id):
-      clause += " AND p.visitId=?"
-      args = [.text(id)]
-    case .automatic:
-      clause = """
-        FROM automatic_photo_deep_scan_queue q JOIN photos p ON p.id=q.assetId
-        LEFT JOIN visits v ON v.id=p.visitId
-        WHERE \(PalateSchema.pendingVision) AND (v.status IS NULL OR v.status!='rejected')
-        """
-    default: break
+  private static let queued = "\(PalateSchema.pendingVision) AND (v.status IS NULL OR v.status!='rejected')"
+  static let updateVisits =
+    "UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos p WHERE p.visitId=visits.id AND p.foodDetected=1)"
+
+  static func repairQueue(_ database: PalateDatabase) async throws -> Bool {
+    try await database.write { db in
+      try Task.checkCancellation()
+      try db.execute("""
+        DELETE FROM automatic_photo_deep_scan_queue WHERE NOT EXISTS (
+          SELECT 1 FROM photos p LEFT JOIN visits v ON v.id=p.visitId WHERE p.id=assetId AND \(queued))
+        """)
+      // Older versions could finish a Vision page before synchronizing the visit summaries.
+      try db.execute("DELETE FROM app_metadata WHERE key='automatic_photo_food_sync_required' AND value='1'")
+      guard db.changes > 0 else { return false }
+      try db.execute(updateVisits)
+      return true
     }
-    return (clause, args)
+  }
+
+  private static func selection(_ scope: Scope) -> (String, [SQLValue]) {
+    let pending = PalateSchema.pendingVision
+    switch scope {
+    case .visit(let id): return ("FROM photos p WHERE \(pending) AND p.visitId=?", [.text(id)])
+    case .automatic:
+      return ("""
+        FROM automatic_photo_deep_scan_queue q JOIN photos p ON p.id=q.assetId
+        LEFT JOIN visits v ON v.id=p.visitId WHERE \(queued)
+        """, [])
+    case .quick, .all:
+      // The partial index is already ordered and sheds each successful row.
+      return ("FROM photos p INDEXED BY idx_photos_pending_vision WHERE \(pending)", [])
+    }
   }
 
   static func pendingCount(_ database: PalateDatabase, scope: Scope = .all) async throws -> Int {
@@ -287,17 +294,16 @@ actor PhotoFoodAnalyzer {
 
   private static func pendingPage(
     _ database: PalateDatabase, scope: Scope, excluding attempted: Set<String>
-  )
-    async throws -> [Candidate]
-  {
-    let (from, args) = selection(scope)
-    let filter = attempted.isEmpty ? "" : " AND p.id NOT IN (SELECT value FROM json_each(?))"
-    let tail = scope == .automatic
-      ? filter + " ORDER BY q.attemptCount,p.creationTime,p.id LIMIT 4"
-      : " ORDER BY p.creationTime,p.id LIMIT 64"
-    let bindings = attempted.isEmpty ? args : args + [try .json(attempted)]
-    return try await database.read { db in
-      try db.rows("SELECT p.id,p.visitId " + from + tail, bindings)
+  ) async throws -> [Candidate] {
+    var (from, args) = selection(scope)
+    if scope == .automatic {
+      from += " AND p.id NOT IN (SELECT value FROM json_each(?)) ORDER BY q.attemptCount,p.creationTime,p.id LIMIT 4"
+      args.append(try .json(attempted))
+    } else {
+      from += " ORDER BY p.creationTime,p.id LIMIT 64"
+    }
+    return try await database.read { [from, args] db in
+      try db.rows("SELECT p.id,p.visitId " + from, args)
         .compactMap { row in
           row.string("id").map { Candidate(id: $0, visit: row.string("visitId")) }
         }

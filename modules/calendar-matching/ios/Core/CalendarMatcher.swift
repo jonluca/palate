@@ -1,6 +1,6 @@
 import Foundation
 
-public struct CalendarMatcher {
+struct CalendarMatcher {
   private struct IndexedEvent {
     let event: CalendarMatchingEvent
     let baseScore: Int
@@ -10,32 +10,15 @@ public struct CalendarMatcher {
   private let events: [IndexedEvent]
   private let buffer: Double
 
-  public static func match(
-    visits: [CalendarMatchingVisit],
-    events: [CalendarMatchingEvent],
-    bufferMilliseconds: Double = 30 * 60 * 1_000
-  ) -> [CalendarVisitMatch] {
-    guard !visits.isEmpty else { return [] }
-    return CalendarMatcher(events: events, buffer: bufferMilliseconds).matches(visits)
-  }
+  private var titles = [Int: CalendarMatchName]()
+  private var names = [Data: CalendarMatchName]()
 
-  /// Matches events that have already passed the native EventKit eligibility filter.
-  public static func matchEligibleEvents(
-    visits: [CalendarMatchingVisit],
-    events: [CalendarMatchingEvent],
-    bufferMilliseconds: Double = 30 * 60 * 1_000
-  ) -> [CalendarVisitMatch] {
-    guard !visits.isEmpty else { return [] }
-    return CalendarMatcher(events: events, buffer: bufferMilliseconds, eligible: true).matches(visits)
-  }
-
-  init(events: [CalendarMatchingEvent], buffer: Double, eligible: Bool = false) {
+  init(eligibleEvents: [CalendarMatchingEvent], buffer: Double) {
     self.buffer = buffer
-    var sorted = events.compactMap { event -> IndexedEvent? in
-      guard event.startDateMs.isFinite, event.endDateMs.isFinite,
-        eligible || CalendarMatchingEventEvaluator.isEligible(event)
-      else { return nil }
-      let trimmed = event.trimmingTitle()
+    var sorted = eligibleEvents.compactMap { event -> IndexedEvent? in
+      guard event.startDateMs.isFinite, event.endDateMs.isFinite else { return nil }
+      var trimmed = event
+      trimmed.title = CalendarJavaScriptWhitespace.trim(event.title)
       return IndexedEvent(
         event: trimmed, baseScore: CalendarMatchingEventEvaluator.baseScore(trimmed),
         latestEnd: trimmed.endDateMs)
@@ -71,63 +54,41 @@ public struct CalendarMatcher {
 
   func overlaps(_ visit: CalendarMatchingVisit) -> Bool { firstOverlap(visit) != nil }
 
-  func matches(_ visits: [CalendarMatchingVisit]) -> [CalendarVisitMatch] {
-    guard !events.isEmpty else { return [] }
-    var titles = [Int: CalendarMatchName]()
-    var names = [Data: CalendarMatchName]()
+  mutating func match(_ visit: CalendarMatchingVisit) -> CalendarVisitMatch? {
+    guard let first = firstOverlap(visit) else { return nil }
     var ranked = [(index: Int, score: Int)]()
-    var results = [CalendarVisitMatch]()
-    results.reserveCapacity(visits.count)
-
-    for visit in visits {
-      guard let first = firstOverlap(visit) else { continue }
-      let hasSuggestions = !visit.suggestedRestaurants.isEmpty
-      var best = first, bestScore = Int.min
-      ranked.removeAll(keepingCapacity: true)
-      for index in first..<events.count {
-        let event = events[index].event
-        if event.startDateMs - buffer >= visit.endTimeMs { break }
-        guard event.endDateMs + buffer > visit.startTimeMs else { continue }
-        let score = events[index].baseScore + CalendarMatchingEventEvaluator.proximityScore(
-          event, visitStartMs: visit.startTimeMs, visitEndMs: visit.endTimeMs)
-        if hasSuggestions {
-          ranked.append((index, score))
-        } else if score > bestScore {
-          best = index
-          bestScore = score
-        }
-      }
-
-      var restaurantID: String?
-      if hasSuggestions {
-        // Stable sorting preserves start, end and identifier order for score ties.
-        ranked.sort { $0.score > $1.score }
-        guard let fallback = ranked.first else { continue }
-        best = fallback.index
-        let restaurants = visit.suggestedRestaurants.map { restaurant in
-          let key = Data(restaurant.name.utf8)
-          let name = names[key] ?? CalendarMatchName(restaurant.name)
-          names[key] = name
-          return (restaurant.id, name)
-        }
-        // An exact match on any candidate beats even the best-scoring fuzzy match.
-        matching: for exact in [true, false] {
-          for (index, _) in ranked {
-            let title = titles[index] ?? CalendarMatchName(eventTitle: events[index].event.title)
-            titles[index] = title
-            guard title.display.utf16.count >= 3 else { continue }
-            if let match = restaurants.first(where: {
-              exact ? title.matchesExactly($0.1) : title.matchesFuzzily($0.1)
-            }) {
-              best = index
-              restaurantID = match.0
-              break matching
-            }
-          }
-        }
-      }
-      results.append(.init(visitId: visit.id, event: events[best].event, suggestedRestaurantId: restaurantID))
+    for index in first..<events.count {
+      let event = events[index].event
+      if event.startDateMs - buffer >= visit.endTimeMs { break }
+      guard event.endDateMs + buffer > visit.startTimeMs else { continue }
+      let score = events[index].baseScore + CalendarMatchingEventEvaluator.proximityScore(
+        event, visitStartMs: visit.startTimeMs, visitEndMs: visit.endTimeMs)
+      ranked.append((index, score))
     }
-    return results
+
+    // Stable sort preserves start, end and identifier order for score ties.
+    ranked.sort { $0.score > $1.score }
+    guard let best = ranked.first else { return nil }
+    let fallback = CalendarVisitMatch(visitId: visit.id, event: events[best.index].event, suggestedRestaurantId: nil)
+    guard !visit.suggestedRestaurants.isEmpty else { return fallback }
+    let restaurants = visit.suggestedRestaurants.map { restaurant in
+      let key = Data(restaurant.name.utf8)
+      let name = names[key] ?? CalendarMatchName(restaurant.name)
+      names[key] = name
+      return (restaurant.id, name)
+    }
+    // Any exact match wins over even the best-scoring fuzzy match.
+    for compare in [CalendarMatchName.matchesExactly, CalendarMatchName.matchesFuzzily] {
+      for (index, _) in ranked {
+        let event = events[index].event
+        let title = titles[index] ?? CalendarMatchName(eventTitle: event.title)
+        titles[index] = title
+        guard title.display.utf16.count >= 3 else { continue }
+        if let match = restaurants.first(where: { compare(title)($0.1) }) {
+          return CalendarVisitMatch(visitId: visit.id, event: event, suggestedRestaurantId: match.0)
+        }
+      }
+    }
+    return fallback
   }
 }

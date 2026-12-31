@@ -1,58 +1,72 @@
 import Foundation
 
 extension PalateDatabase {
-  static let preferenceKeys = [
-    "visitsFilter", "reviewFoodFilter", "reviewCalendarMatchesFilter",
-    "reviewRestaurantMatchesFilter",
-    "reviewStarFilter", "reviewFiltersCollapsed", "hasCompletedOnboarding",
-    "hasCompletedInitialScan", "googleMapsApiKey",
-    "selectedCalendarIds", "hasSeenAddPhotosAlert", "hideUndoBar", "fastAnimations",
-  ]
   static let preferencesMigratedKey = "palateMigratedExpoPreferences"
 
-  func migratePreferences() throws {
-    let defaults = UserDefaults.standard
-    guard let databaseURL else { return }
-    let migrated = defaults.bool(forKey: Self.preferencesMigratedKey)
-    let appDomain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
-    // Registration defaults from SwiftUI aren't persisted user choices.
-    var native = defaults.persistentDomain(forName: appDomain) ?? [:]
-    if migrated, native["hasCompletedInitialScan"] != nil, native["hasCompletedOnboarding"] != nil {
-      return
+  struct ExpoSnapshot: Decodable {
+    enum Key: String, CodingKey, CaseIterable {
+      case visitsFilter, reviewFoodFilter, reviewCalendarMatchesFilter, reviewRestaurantMatchesFilter
+      case reviewMatchesFilter, reviewStarFilter, googleMapsApiKey, selectedCalendarIds
+      case reviewFiltersCollapsed, hasCompletedOnboarding, hasCompletedInitialScan
+      case hasSeenAddPhotosAlert, hideUndoBar, fastAnimations
     }
-    let file = databaseURL.deletingLastPathComponent().appendingPathComponent("ExpoSQLiteStorage")
-    if !migrated, FileManager.default.fileExists(atPath: file.path) {
-      let legacy = try SQLiteConnection(url: file, readOnly: true)
-      let key = databaseURL.lastPathComponent.contains("_dev") ? "app-store-dev" : "app-store"
-      let hasTable = try legacy.hasRow(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage'"
-      )
-      if hasTable,
-        let text = try legacy.first("SELECT value FROM storage WHERE key=?", [.text(key)])?
-          .string("value")
-      {
-        guard let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-          let values = json["state"] as? [String: Any]
-        else {
-          throw StorageError("Cannot read the existing Palate preferences.")
-        }
-        for key in Self.preferenceKeys where native[key] == nil {
-          // 1.0.1 originally called the restaurant match toggle reviewMatchesFilter.
-          let value =
-            values[key]
-            ?? (key == "reviewRestaurantMatchesFilter" ? values["reviewMatchesFilter"] : nil)
-          guard let value, !(value is NSNull) else { continue }
-          defaults.set(value, forKey: key)
-          native[key] = value
+
+    private enum Root: CodingKey { case state }
+    var flags: [Key: Bool] = [:]
+    var strings: [Key: String] = [:]
+    var calendars: [String]?
+
+    init(from decoder: Decoder) throws {
+      let root = try decoder.container(keyedBy: Root.self)
+      let state = try root.nestedContainer(keyedBy: Key.self, forKey: .state)
+      // One obsolete or malformed field must not block opening the whole journal.
+      for key in Key.allCases {
+        switch key {
+        case .selectedCalendarIds: calendars = try? state.decode([String].self, forKey: key)
+        case .reviewRestaurantMatchesFilter:
+          strings[key] = (try? state.decode(String.self, forKey: key))
+            ?? (try? state.decode(String.self, forKey: .reviewMatchesFilter))
+        case .reviewMatchesFilter: continue // 1.0.1 alias, never a native preference
+        case .visitsFilter, .reviewFoodFilter, .reviewCalendarMatchesFilter, .reviewStarFilter, .googleMapsApiKey:
+          strings[key] = try? state.decode(String.self, forKey: key)
+        case .reviewFiltersCollapsed, .hasCompletedOnboarding, .hasCompletedInitialScan,
+             .hasSeenAddPhotosAlert, .hideUndoBar, .fastAnimations:
+          flags[key] = try? state.decode(Bool.self, forKey: key)
         }
       }
     }
-    let onboarding = native["hasCompletedOnboarding"] as? Bool
-    let scan = native["hasCompletedInitialScan"] as? Bool
+
+    func save(to defaults: UserDefaults, preserving existing: Set<String>) {
+      for (key, value) in flags where !existing.contains(key.rawValue) { defaults.set(value, forKey: key.rawValue) }
+      for (key, value) in strings where !existing.contains(key.rawValue) { defaults.set(value, forKey: key.rawValue) }
+      if let calendars, !existing.contains("selectedCalendarIds") { defaults.set(calendars, forKey: "selectedCalendarIds") }
+    }
+  }
+
+  func migratePreferences(_ journal: Journal) throws {
+    let defaults = UserDefaults.standard
+    let appDomain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+    // Registration defaults from SwiftUI aren't persisted user choices.
+    let native = defaults.persistentDomain(forName: appDomain) ?? [:]
+    var onboarding = native["hasCompletedOnboarding"] as? Bool
+    var scan = native["hasCompletedInitialScan"] as? Bool
+    let migrated = defaults.bool(forKey: Self.preferencesMigratedKey)
+    let file = journal.url.deletingLastPathComponent().appendingPathComponent("ExpoSQLiteStorage")
+    if !migrated, FileManager.default.fileExists(atPath: file.path) {
+      let legacy = try SQLiteConnection(url: file, readOnly: true)
+      let key = journal.url.lastPathComponent.contains("_dev") ? "app-store-dev" : "app-store"
+      if try legacy.hasRow("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage'"),
+        let text = try legacy.first("SELECT value FROM storage WHERE key=?", [.text(key)])?.string("value")
+      {
+        let state = try JSONDecoder().decode(ExpoSnapshot.self, from: Data(text.utf8))
+        state.save(to: defaults, preserving: Set(native.keys))
+        onboarding = onboarding ?? state.flags[.hasCompletedOnboarding]
+        scan = scan ?? state.flags[.hasCompletedInitialScan]
+      }
+    }
     if onboarding == nil || scan == nil {
-      let db = try open()
       let journalExists =
-        try db.hasRow(
+        try journal.db.hasRow(
           """
           SELECT 1 WHERE EXISTS(SELECT 1 FROM visits)
             OR EXISTS(SELECT 1 FROM app_metadata WHERE key='photo_library_change_checkpoint'

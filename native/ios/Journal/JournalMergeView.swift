@@ -1,93 +1,69 @@
 import SwiftUI
 
 struct JournalMergeView: View {
-  @Environment(PalateStore.self) private var store
-  @Environment(\.dismiss) private var dismiss
   let visit: JournalVisit
-  @State private var choices: [JournalVisit] = []
+  private var editor = JournalEditor()
+  @State private var choices: [JournalVisit]?
   @State private var selected: JournalVisit?
-  @State private var busy = false
-  @State private var loading = true
-  @State private var error: String?
+
   var body: some View {
     NavigationStack {
       List {
-        Text(
-          "Select a visit to merge into this one. All photos from the selected visit will be moved here."
-        ).font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.blue.opacity(0.10))
-        if loading {
-          ProgressView("Loading visits...")
-        } else if choices.isEmpty {
-          ContentUnavailableView("No other visits found to merge with.", systemImage: "photo.stack")
-        }
-        ForEach(choices) { v in
-          Button {
-            selected = v
-          } label: {
-            HStack(spacing: 12) {
-              if let asset = v.preview.first {
-                PhotoThumbnail(assetID: asset).frame(width: 64, height: 64).clipShape(
-                  .rect(cornerRadius: 8))
-              }
-              VStack(alignment: .leading, spacing: 4) {
-                Text(v.name ?? v.suggestion ?? "Unknown Location").font(
-                  .subheadline.weight(.medium))
-                Text(JournalTimeZone.date(v, long: true)).font(.caption)
-                  .foregroundStyle(.secondary)
-                HStack {
-                  Label("\(v.photoCount) photos", systemImage: "photo")
-                  Text(v.status.capitalized).foregroundStyle(
-                    v.status == "confirmed" ? .green : v.status == "pending" ? .orange : .red)
-                  if v.food { Text("🍽️") }
-                }.font(.caption2)
-              }
-              Spacer()
-              Image(systemName: "arrow.right.circle").foregroundStyle(.blue)
-            }
-          }.buttonStyle(.plain)
-        }
-      }.disabled(busy).navigationTitle("Merge Visits").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-          ToolbarItem(placement: .cancellationAction) {
-            Button("Close") { dismiss() }.disabled(busy)
+        Text("Select a visit to merge into this one. All photos from the selected visit will be moved here.")
+          .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.blue.opacity(0.10))
+        if let choices {
+          if choices.isEmpty {
+            ContentUnavailableView("No other visits found to merge with.", systemImage: "photo.stack")
           }
+          ForEach(choices) { v in
+            Button { selected = v } label: {
+              HStack(spacing: 12) {
+                if let asset = v.preview.first {
+                  PhotoThumbnail(assetID: asset).frame(width: 64, height: 64).clipShape(.rect(cornerRadius: 8))
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(v.name ?? v.suggestion ?? "Unknown Location").font(.subheadline.weight(.medium))
+                  Text(JournalTimeZone.date(v)).font(.caption).foregroundStyle(.secondary)
+                  HStack {
+                    Label("\(v.photoCount) photos", systemImage: "photo")
+                    Text(v.status.rawValue.capitalized).foregroundStyle(v.status.color)
+                    if v.food { Text("🍽️") }
+                  }.font(.caption2)
+                }
+                Spacer()
+                Image(systemName: "arrow.right.circle").foregroundStyle(.blue)
+              }
+            }.buttonStyle(.plain)
+          }
+        } else {
+          ProgressView("Loading visits...")
         }
-        .task(id: store.revision) {
-          defer { loading = false }
+      }.navigationTitle("Merge Visits").navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { editor.dismiss() } } }
+        .task(id: editor.store.revision) {
           do {
-            let visit = visit
-            let matches = try await store.database.read { try JournalRead.mergeCandidates($0, for: visit) }
-            if !Task.isCancelled { choices = matches }
-          } catch { self.error = error.localizedDescription }
+            let matches = try await editor.store.database.read { [visit] in try JournalRead.mergeCandidates($0, for: visit) }
+            try Task.checkCancellation()
+            choices = matches
+          } catch {
+            guard !Task.isCancelled else { return }
+            if choices == nil { choices = [] }
+            editor.error = error.localizedDescription
+          }
         }
     }
     .confirmationDialog(
-      "Merge Visits",
-      isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+      "Merge Visits", isPresented: $selected.isPresent(),
       titleVisibility: .visible, presenting: selected
     ) { v in
       Button("Merge", role: .destructive) {
-        guard !busy else { return }
-        let target = visit.id
-        busy = true
-        Task {
-          defer { busy = false }
-          do {
-            try await store.database.write {
-              try JournalWrite.merge($0, target: target, source: v.id)
-            }
-            store.changed()
-            dismiss()
-          } catch { self.error = error.localizedDescription }
-        }
+        editor.save { [visit] in try JournalWrite.merge($0, target: visit.id, source: v.id) }
       }
     } message: { v in
-      Text(
-        "Merge “\(v.name ?? v.suggestion ?? "Unknown")” (\(v.photoCount) photos) into this visit?"
-      )
+      Text("Merge “\(v.name ?? v.suggestion ?? "Unknown")” (\(v.photoCount) photos) into this visit?")
     }
-    .interactiveDismissDisabled(busy)
+    .disabled(editor.saving).interactiveDismissDisabled(editor.saving)
     .presentationDetents([.fraction(0.8), .large]).presentationDragIndicator(.visible)
-    .modifier(JournalErrorModifier(message: $error))
+    .modifier(editor.alert)
   }
 }

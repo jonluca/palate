@@ -10,7 +10,7 @@ extension PalateCalendar {
     var eventID: String?
 
     var key: String { "calendar_export_intent:" + visitID }
-    var marker: String { "[Palate Export] Visit ID: " + visitID }
+    var marker: String { CalendarExport.marker(for: visitID) }
 
     func adopting(_ event: EKEvent) -> Self {
       Self(
@@ -54,17 +54,18 @@ extension PalateCalendar {
     try await reconcileExports(store: store)
   }
 
-  private func reconcileExports(store: PalateStore) async throws {
-    let pending = try await store.database.read { db in
-      let decoder = JSONDecoder()
-      return try db.rows("SELECT value FROM app_metadata WHERE key GLOB 'calendar_export_intent:*'") { row in
-        guard let raw = row.string("value") else {
-          throw StorageError("The saved calendar export could not be read.")
-        }
-        return try decoder.decode(ExportIntent.self, from: Data(raw.utf8))
+  private static func markedEvents(_ events: [EKEvent]) -> [String: [EKEvent]] {
+    var byMarker: [String: [EKEvent]] = [:]
+    for event in events {
+      let marker = event.notes?.split(whereSeparator: \.isNewline).last {
+        $0.hasPrefix(CalendarExport.markerPrefix)
       }
+      if let marker { byMarker[String(marker), default: []].append(event) }
     }
-    guard !pending.isEmpty else { return }
+    return byMarker
+  }
+
+  private func resolve(_ pending: [ExportIntent]) -> (found: [ExportIntent], missing: [String]) {
     let reader = EKEventStore()
     var found: [ExportIntent] = []
     var missing: [String] = []
@@ -87,15 +88,7 @@ extension PalateCalendar {
       let predicate = reader.predicateForEvents(
         withStart: Date(timeIntervalSince1970: (first - day) / 1000),
         end: Date(timeIntervalSince1970: (last + day) / 1000), calendars: nil)
-      var byMarker: [String: [EKEvent]] = [:]
-      for event in reader.events(matching: predicate) {
-        guard
-          let marker = event.notes?.split(whereSeparator: \.isNewline).last(where: {
-            $0.hasPrefix("[Palate Export] Visit ID: ")
-          })
-        else { continue }
-        byMarker[String(marker), default: []].append(event)
-      }
+      let byMarker = Self.markedEvents(reader.events(matching: predicate))
       for intent in intents {
         let candidates = byMarker[intent.marker] ?? []
         let original = candidates.filter { $0.calendar?.calendarIdentifier == intent.calendarID }
@@ -109,8 +102,21 @@ extension PalateCalendar {
         // An inaccessible destination or ambiguous copies remain pending.
       }
     }
-    let resolved = found
-    let absent = missing
+    return (found, missing)
+  }
+
+  private func reconcileExports(store: PalateStore) async throws {
+    let pending = try await store.database.read { db in
+      let decoder = JSONDecoder()
+      return try db.rows("SELECT value FROM app_metadata WHERE key GLOB 'calendar_export_intent:*'") { row in
+        guard let raw = row.string("value") else {
+          throw StorageError("The saved calendar export could not be read.")
+        }
+        return try decoder.decode(ExportIntent.self, from: Data(raw.utf8))
+      }
+    }
+    guard !pending.isEmpty else { return }
+    let (resolved, absent) = resolve(pending)
     let changed = try await store.database.write { db in
       var changed = false
       for intent in resolved {
@@ -147,7 +153,12 @@ extension PalateCalendar {
     }
   }
 
-  func export(to calendar: String?, store: PalateStore) async throws -> String {
+  enum ExportAction {
+    case create(calendarID: String)
+    case remove
+  }
+
+  func export(_ action: ExportAction, store: PalateStore) async throws -> String {
     guard !mutationInProgress else { throw CocoaError(.userCancelled) }
     guard Self.authorized else {
       throw StorageError("Allow calendar access before exporting visits.")
@@ -155,11 +166,9 @@ extension PalateCalendar {
     mutationInProgress = true
     defer { mutationInProgress = false }
     try await reconcileExports(store: store)
-    let message: String
-    if let calendar {
-      message = try await createExports(calendar: calendar, store: store)
-    } else {
-      message = try await removeExports(store: store)
+    let message = switch action {
+    case .create(let id): try await createExports(calendar: id, store: store)
+    case .remove: try await removeExports(store: store)
     }
     invalidate()
     await store.changed()
@@ -169,10 +178,12 @@ extension PalateCalendar {
   private func createExports(calendar: String, store: PalateStore) async throws -> String {
     // Use a dedicated store for this staged batch. Read-only matching can continue
     // against the shared EventKit store during the two SQLite durability boundaries.
-    let backend = CalendarEventKitMutationBackend(eventStore: EKEventStore())
-    try backend.prepareCreateBatch(calendarID: calendar, timeZoneID: TimeZone.current.identifier)
-    let requests = try await store.database.write {
-      db -> [(CalendarExportMutation, ExportIntent)] in
+    let writer = EKEventStore()
+    guard Self.authorized, let destination = writer.calendar(withIdentifier: calendar),
+      destination.allowedEntityTypes.contains(.event), destination.allowsContentModifications
+    else { throw StorageError("Select a writable calendar with full calendar access.") }
+    let timeZone = TimeZone.current
+    let requests = try await store.database.write { db -> [(CalendarExport, ExportIntent)] in
       try db.rows(
         """
         SELECT v.id,r.name,v.startTime,v.endTime,r.address,v.notes FROM visits v JOIN restaurants r ON r.id=v.restaurantId
@@ -187,12 +198,9 @@ extension PalateCalendar {
         else { return nil }
         let intent = ExportIntent(
           visitID: id, calendarID: calendar, title: name, startMs: start, eventID: nil)
-        let notes = [row.string("notes").flatMap { $0.isEmpty ? nil : $0 }, intent.marker]
-          .compactMap { $0 }
-          .joined(separator: "\n\n")
-        let request = CalendarExportMutation(
-          requestID: id, title: name, startMs: start, endMs: end, location: row.string("address"),
-          notes: notes)
+        let request = CalendarExport(
+          visitID: id, title: name, startMs: start, endMs: end, location: row.string("address"),
+          visitNotes: row.string("notes"))
         try intent.save(in: db)
         return (request, intent)
       }
@@ -201,8 +209,21 @@ extension PalateCalendar {
     var failed: [(key: String, message: String)] = []
     for (request, var intent) in requests {
       do {
-        try request.validate()
-        intent.eventID = try backend.createExportEvent(request)
+        guard let interval = request.interval else { throw StorageError("Invalid visit dates.") }
+        let event = EKEvent(eventStore: writer)
+        event.calendar = destination
+        event.title = request.title
+        event.startDate = interval.start
+        event.endDate = interval.end
+        event.location = request.location
+        event.notes = request.notes
+        event.timeZone = timeZone
+        event.isAllDay = false
+        event.alarms = []
+        event.recurrenceRules = nil
+        event.availability = .notSupported
+        try writer.save(event, span: .thisEvent, commit: false)
+        intent.eventID = event.calendarItemIdentifier
         staged.append(intent)
       } catch { failed.append((intent.key, error.localizedDescription)) }
     }
@@ -215,9 +236,9 @@ extension PalateCalendar {
         for intent in receipts { try intent.save(in: db) }
         try Self.clearIntents(failures.map(\.key), in: db)
       }
-      if !receipts.isEmpty { try backend.commitBatch() }
+      if !receipts.isEmpty { try writer.commit() }
     } catch {
-      backend.discardBatch()
+      writer.reset()
       throw error
     }
     try await store.database.write { db in
@@ -232,24 +253,33 @@ extension PalateCalendar {
     try db.execute("DELETE FROM app_metadata WHERE key IN (SELECT value FROM json_each(?))", [.json(keys)])
   }
 
-  static func exportedEvents(_ db: SQLiteConnection) throws -> [CalendarDeleteMutation] {
+  static func exportedEvents(_ db: SQLiteConnection) throws -> [String] {
     // Exports are single events. EventKit truncates milliseconds and a merge can
     // move the visit start, so an occurrence lookup can miss a live export.
     try db.rows(exportedEventIDs) { row in
       guard let id = row.string("eventID") else { throw StorageError("Missing calendar event ID.") }
-      return CalendarDeleteMutation(requestID: id, eventID: id, instanceStartMs: nil, futureEvents: false)
+      return id
     }
   }
 
   private func removeExports(store: PalateStore) async throws -> String {
     let requests = try await store.database.read { try Self.exportedEvents($0) }
-    let executor = CalendarBatchMutationExecutor {
-      CalendarEventKitMutationBackend(eventStore: EKEventStore(), singleEventsOnly: true)
+    let writer = EKEventStore()
+    guard Self.authorized else { throw StorageError("Full calendar access is required.") }
+    let result = CalendarRemoval(requests) { id in
+      guard !id.isEmpty else { throw StorageError("Missing calendar event ID.") }
+      guard let event = writer.calendarItem(withIdentifier: id) as? EKEvent else { return .absent }
+      guard !event.hasRecurrenceRules, !event.isDetached else {
+        throw StorageError("The event is now part of a series.")
+      }
+      try writer.remove(event, span: .thisEvent, commit: false)
+      return .pending
+    } commit: {
+      try writer.commit()
+    } discard: {
+      writer.reset()
     }
-    let outcomes = try executor.deleteEvents(requests: requests)
-    let removed = outcomes.compactMap { outcome in
-      outcome.status == .deleted || outcome.status == .alreadyAbsent ? outcome.requestID : nil
-    }
+    let removed = result.removed
     if !removed.isEmpty {
       let ids = try SQLValue.json(removed)
       try await store.database.write { db in
@@ -266,8 +296,8 @@ extension PalateCalendar {
           """, [ids])
       }
     }
-    let failures = outcomes.filter { $0.errorCode != nil }
+    let failures = result.failures
     return "\(removed.count) calendar events removed."
-      + (failures.isEmpty ? "" : " \(failures.count) failed. \(failures.first?.errorMessage ?? "")")
+      + (failures.isEmpty ? "" : " \(failures.count) failed. \(failures[0])")
   }
 }

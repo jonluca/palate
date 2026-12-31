@@ -8,22 +8,12 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     "com.jonluca.palate.photo-thumbnails.cache-invalidated"
   )
 
-  public static let shared: PhotoAssetThumbnailStore = {
-    let store = PhotoAssetThumbnailStore()
-    store.registerOnFirstFetch = true
-    return store
-  }()
-
-  public static let defaultBatchDelay: TimeInterval = 0.002
-  public static let defaultFinalImageCacheByteLimit = 32 * 1_024 * 1_024
-  public static let defaultFinalImageCacheCountLimit = 64
-  public static let defaultAssetCacheCountLimit = 256
+  public static let shared = PhotoAssetThumbnailStore(batchDelay: 0.002, observeChanges: true)
 
   private let imageManager: PHCachingImageManager
   private let preheatRuntime: PhotoAssetThumbnailPreheatRuntime
   private let stateQueue: DispatchQueue
   private let assetFetchQueue: DispatchQueue
-  private let callbackQueue: DispatchQueue
   private let batchDelay: TimeInterval
   private let finalImageCache = NSCache<PhotoAssetThumbnailCacheKey, PhotoAssetThumbnailImage>()
   private let assetCache = NSCache<NSString, PHAsset>()
@@ -32,22 +22,14 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
   private var pendingBatch = PhotoAssetThumbnailBatchAccumulator()
   private var waitingKeysByAssetIdentifier: [String: Set<PhotoAssetThumbnailRequestKey>] = [:]
   private var assetFetchScheduler = PhotoAssetThumbnailAssetFetchSchedulerState()
-  private var idleWaiters: [UUID: AsyncStream<PhotoAssetThumbnailStoreMetrics>.Continuation] = [:]
   private var cacheGeneration: UInt64 { preheatRuntime.cacheGeneration }
   // Only the process-wide store observes changes. Registering before permission is
   // granted can prompt on launch. This flag is consumed on the serial fetch queue.
-  private var registerOnFirstFetch = false
-  private var imageRequestCount = 0
+  private var registerOnFirstFetch: Bool
 
-  public init(
-    callbackQueue: DispatchQueue = .main,
-    batchDelay: TimeInterval = PhotoAssetThumbnailStore.defaultBatchDelay,
-    finalImageCacheByteLimit: Int = PhotoAssetThumbnailStore.defaultFinalImageCacheByteLimit,
-    finalImageCacheCountLimit: Int = PhotoAssetThumbnailStore.defaultFinalImageCacheCountLimit,
-    assetCacheCountLimit: Int = PhotoAssetThumbnailStore.defaultAssetCacheCountLimit
-  ) {
-    self.callbackQueue = callbackQueue
-    self.batchDelay = batchDelay.isFinite ? max(0, batchDelay) : Self.defaultBatchDelay
+  init(batchDelay: TimeInterval, observeChanges: Bool = false) {
+    self.batchDelay = batchDelay
+    registerOnFirstFetch = observeChanges
     let imageManager = PHCachingImageManager()
     self.imageManager = imageManager
     preheatRuntime = PhotoAssetThumbnailPreheatRuntime(imageManager: imageManager)
@@ -56,25 +38,13 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     assetFetchQueue = DispatchQueue(
       label: "com.jonluca.palate.photo-thumbnails.assets", qos: .userInitiated)
     super.init()
-    finalImageCache.totalCostLimit = max(1, finalImageCacheByteLimit)
-    finalImageCache.countLimit = max(1, finalImageCacheCountLimit)
-    assetCache.countLimit = max(1, assetCacheCountLimit)
+    finalImageCache.totalCostLimit = 32 * 1_024 * 1_024
+    finalImageCache.countLimit = 64
+    assetCache.countLimit = 256
   }
 
   public func photoLibraryDidChange(_: PHChange) {
     clearCaches()
-  }
-
-  @discardableResult
-  public func requestThumbnail(
-    for key: PhotoAssetThumbnailRequestKey,
-    completion: @escaping @Sendable (PhotoAssetThumbnailEvent) -> Void
-  ) -> PhotoAssetThumbnailRequestToken {
-    subscribe(to: key) { [callbackQueue] token, event in
-      callbackQueue.async {
-        if !token.isCancelled { completion(event) }
-      }
-    }
   }
 
   /// Send directly to the main queue, checking cancellation at the point of delivery.
@@ -83,22 +53,15 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     for key: PhotoAssetThumbnailRequestKey,
     completion: @escaping @MainActor @Sendable (PhotoAssetThumbnailEvent) -> Void
   ) -> PhotoAssetThumbnailRequestToken {
-    subscribe(to: key) { token, event in
-      DispatchQueue.main.async {
-        if !token.isCancelled { completion(event) }
-      }
-    }
-  }
-
-  private func subscribe(
-    to key: PhotoAssetThumbnailRequestKey,
-    deliver: @escaping @Sendable (PhotoAssetThumbnailRequestToken, PhotoAssetThumbnailEvent) -> Void
-  ) -> PhotoAssetThumbnailRequestToken {
     let id = UUID()
     let token = PhotoAssetThumbnailRequestToken { [weak self] in
       self?.cancelSubscriber(id: id, for: key)
     }
-    let subscriber = PhotoAssetThumbnailSubscriber(id: id, token: token) { deliver(token, $0) }
+    let subscriber = PhotoAssetThumbnailSubscriber(id: id, token: token) { event in
+      DispatchQueue.main.async {
+        if !token.isCancelled { completion(event) }
+      }
+    }
     stateQueue.async { [weak self] in self?.enqueue(subscriber: subscriber, for: key) }
     return token
   }
@@ -117,7 +80,6 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
         entry.deliver(.failure(.cacheCleared))
       }
       entries.removeAll()
-      imageManager.stopCachingImagesForAllAssets()
 
       DispatchQueue.main.async {
         NotificationCenter.default.post(
@@ -129,96 +91,31 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     }
   }
 
-  public func updatePreheat(
-    ownerID: UUID,
-    scopeID: String,
-    candidates: [PhotoAssetThumbnailRequestKey],
-    budget: PhotoAssetThumbnailPreheatBudget = .windowedV1
-  ) {
-    stateQueue.async { [weak self] in
-      guard let self else {
-        return
-      }
-
-      let maximumCandidateCount = assetFetchScheduler.maximumQueuedPreheatIdentifierCount
-      let boundedCandidates =
-        candidates.count <= maximumCandidateCount
-        ? candidates : Array(candidates.prefix(maximumCandidateCount))
-      var availableAssetsByIdentifier: [String: PHAsset] = [:]
-      availableAssetsByIdentifier.reserveCapacity(boundedCandidates.count)
-      for candidate in boundedCandidates
-      where availableAssetsByIdentifier[candidate.assetIdentifier] == nil {
-        if let asset = assetCache.object(forKey: candidate.assetIdentifier as NSString) {
-          availableAssetsByIdentifier[candidate.assetIdentifier] = asset
-        }
-      }
-
-      let pendingPreheatIdentifiers = preheatRuntime.update(
-        ownerID: ownerID,
-        scopeID: scopeID,
-        candidates: boundedCandidates,
-        budget: budget,
-        availableAssetsByIdentifier: availableAssetsByIdentifier
-      )
-      replacePreheatAssetFetchDemand(with: pendingPreheatIdentifiers)
-    }
-  }
-
-  public func endPreheat(ownerID: UUID, scopeID: String? = nil) {
-    stateQueue.async { [weak self] in
-      guard let self else {
-        return
-      }
-      preheatRuntime.end(ownerID: ownerID, scopeID: scopeID)
-      replacePreheatAssetFetchDemand(with: preheatRuntime.pendingAssetIdentifiers)
-    }
-  }
-
-  public func readMetrics(
-    completion: @escaping @Sendable (PhotoAssetThumbnailStoreMetrics) -> Void
-  ) {
-    stateQueue.async { [self] in completion(metrics()) }
-  }
-
-  /// The profiler waits for actual fetch completion, including an invalidated batch still in PhotoKit.
-  package func metricsWhenFetchesFinish(timeoutMilliseconds: Int) async -> PhotoAssetThumbnailStoreMetrics? {
-    let (stream, waiter) = AsyncStream<PhotoAssetThumbnailStoreMetrics>.makeStream()
-    let id = UUID()
+  public func updatePreheat(ownerID: UUID, scopeID: String, candidates: [PhotoAssetThumbnailRequestKey]) {
     stateQueue.async { [self] in
-      if assetFetchScheduler.metrics.isQuiescent {
-        waiter.yield(metrics())
-        waiter.finish()
-        return
+      let keys = candidates.prefix(assetFetchScheduler.maximumQueuedPreheatIdentifierCount)
+      var cached: [String: PHAsset] = [:]
+      for key in keys {
+        cached[key.assetIdentifier] = assetCache.object(forKey: key.assetIdentifier as NSString)
       }
-      idleWaiters[id] = waiter
-      stateQueue.asyncAfter(deadline: .now() + .milliseconds(timeoutMilliseconds)) { [weak self] in
-        self?.idleWaiters.removeValue(forKey: id)?.finish()
-      }
+      preheatRuntime.update(
+        ownerID: ownerID, scopeID: scopeID, candidates: Array(keys), availableAssetsByIdentifier: cached)
+      schedulePreheat()
     }
-    waiter.onTermination = { [weak self] reason in
-      if case .cancelled = reason {
-        self?.stateQueue.async { [weak self] in self?.idleWaiters[id] = nil }
-      }
-    }
-    defer { withExtendedLifetime(self) {} }
-    return await stream.first { _ in true }
   }
 
-  private func metrics() -> PhotoAssetThumbnailStoreMetrics {
-    let fetch = assetFetchScheduler.metrics
-    return .init(
-      assetFetchBatchCount: fetch.preheatBatchCount + fetch.visibleBatchCount,
-      assetFetchIdentifierCount: fetch.preheatBatchIdentifierCount + fetch.visibleBatchIdentifierCount,
-      imageRequestCount: imageRequestCount, assetFetchScheduler: fetch, preheat: preheatRuntime.metrics)
+  public func endPreheat(ownerID: UUID) {
+    stateQueue.async { [self] in
+      preheatRuntime.end(ownerID: ownerID)
+      schedulePreheat()
+    }
   }
 
   private func enqueue(
     subscriber: PhotoAssetThumbnailSubscriber,
     for key: PhotoAssetThumbnailRequestKey
   ) {
-    guard !subscriber.token.isCancelled else {
-      return
-    }
+    guard !subscriber.token.isCancelled else { return }
 
     if let cached = finalImageCache.object(forKey: PhotoAssetThumbnailCacheKey(key)) {
       subscriber.deliver(.image(cached, isDegraded: false))
@@ -261,18 +158,13 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     dispatchAssetFetch(assetFetchScheduler.enqueueVisibleDemand(identifiers, cacheGeneration: cacheGeneration))
   }
 
-  private func replacePreheatAssetFetchDemand(with identifiers: [String]) {
-    let batch = assetFetchScheduler.replacePreheatDemand(
-      with: identifiers,
-      cacheGeneration: cacheGeneration
-    )
-    dispatchAssetFetch(batch)
+  private func schedulePreheat() {
+    dispatchAssetFetch(assetFetchScheduler.replacePreheatDemand(
+      with: preheatRuntime.pendingAssetIdentifiers, cacheGeneration: cacheGeneration))
   }
 
   private func dispatchAssetFetch(_ batch: PhotoAssetThumbnailAssetFetchBatch?) {
-    guard let batch else {
-      return
-    }
+    guard let batch else { return }
 
     assetFetchQueue.async { [weak self] in
       guard let self else { return }
@@ -307,17 +199,7 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     result: PhotoAssetThumbnailAssetFetchResult
   ) {
     let completion = assetFetchScheduler.finish(batch)
-    defer {
-      dispatchAssetFetch(completion.nextBatch)
-      if !idleWaiters.isEmpty, assetFetchScheduler.metrics.isQuiescent {
-        let snapshot = metrics()
-        for waiter in idleWaiters.values {
-          waiter.yield(snapshot)
-          waiter.finish()
-        }
-        idleWaiters.removeAll()
-      }
-    }
+    defer { dispatchAssetFetch(completion.nextBatch) }
     guard completion.accepted else { return }
 
     let assets: [String: PHAsset]
@@ -350,7 +232,6 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
     if case .requesting = entry.phase { return }
     let entryId = entry.id
     let descriptor = key.renderDescriptor
-    imageRequestCount += 1
 
     let requestId = imageManager.requestImage(
       for: asset,
@@ -402,7 +283,7 @@ public final class PhotoAssetThumbnailStore: NSObject, PHPhotoLibraryChangeObser
           cacheGeneration: cacheGeneration
         )
         if removedVisibleDemand > 0 {
-          replacePreheatAssetFetchDemand(with: preheatRuntime.pendingAssetIdentifiers)
+          schedulePreheat()
         }
       }
       if case .requesting(let id) = entry.phase { imageManager.cancelImageRequest(id) }

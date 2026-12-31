@@ -5,44 +5,25 @@ struct AdvancedSettingsView: View {
   @Environment(PhotoScanCoordinator.self) private var scan
   @AppStorage("hideUndoBar") private var hideUndo = false
   @AppStorage("fastAnimations") private var fast = false
-  @State private var reset = false
-  @State private var recompute = false
+  private enum Action {
+    case reset, recompute, remove(Location), merge([JournalRead.MergeGroup])
+  }
+  @State private var confirmation: Action?
   @State private var busy = false
   @State private var message: String?
   @State private var hasConfirmed = false
   @State private var duplicates: [JournalRead.MergeGroup] = []
   @State private var ignored: [Location] = []
-  @State private var removing: Location?
   private struct Location: Identifiable, Sendable { let id, name, detail: String }
 
   var body: some View {
+    let blocked = scan.isWorking || store.dataOperations > 0
     SettingsUI.Page {
-      SettingsUI.Card {
-        SettingsUI.Row(
-          title: "Advanced Settings", detail: "Tuning, troubleshooting, and maintenance tools",
-          symbol: "slider.horizontal.3", color: SettingsUI.purple)
-        VStack(alignment: .leading, spacing: 6) {
-          Label("Most people can leave these settings as-is.", systemImage: "info.circle")
-          Label(
-            "Use them when you need more control or want to fix scanning/matching issues.",
-            systemImage: "gearshape.2")
-        }.font(.caption).foregroundStyle(.secondary).padding(12).frame(
-          maxWidth: .infinity, alignment: .leading
-        )
-        .background(SettingsUI.background, in: .rect(cornerRadius: 12))
-      }
       SettingsUI.Section("Interface") {
-        preference(
-          "Show Undo Banner", detail: "Let you undo review actions after each change",
-          symbol: "arrow.uturn.backward.circle.fill", tint: .teal,
-          value: hideUndo ? "Hidden" : "Shown",
-          statusColor: hideUndo ? .red : .green
-        ) { hideUndo.toggle() }
-        preference(
-          "Fast Animations", detail: "Speeds up animations for testing and power use",
-          symbol: "bolt.fill", tint: SettingsUI.amber, value: fast ? "On" : "Off",
-          statusColor: fast ? .green : .gray
-        ) { fast.toggle() }
+        SettingsUI.Card {
+          Toggle("Show Undo Banner", isOn: Binding(get: { !hideUndo }, set: { hideUndo = !$0 }))
+          Toggle("Fast Animations", isOn: $fast)
+        }
       }
       SettingsUI.Section("Scanning") {
         SettingsUI.Destination(
@@ -58,15 +39,24 @@ struct AdvancedSettingsView: View {
             title: "Refresh Suggestions",
             detail: "Rebuild nearby restaurant matches for pending visits",
             symbol: "arrow.triangle.2.circlepath", color: SettingsUI.violet)
-          SettingsUI.Action(
-            title: "Recompute Suggestions", symbol: "arrow.triangle.2.circlepath",
-            color: SettingsUI.violet
-          ) { recompute = true }
-          Label("Uses current Michelin data to find nearby restaurants", systemImage: "info.circle")
-            .font(.caption).foregroundStyle(.secondary)
+          Button("Recompute Suggestions") { confirmation = .recompute }.buttonStyle(.bordered)
+          Text("Uses the current Michelin guide.").font(.caption).foregroundStyle(.secondary)
         }
       }
-      if !duplicates.isEmpty { SettingsMergeCard(batches: duplicates) }
+      if !duplicates.isEmpty {
+        SettingsUI.Section("Cleanup") {
+          SettingsUI.Card {
+            SettingsUI.Row(
+              title: "Merge Duplicate Visits", detail: "Group visits to the same restaurant up to 12 hours apart",
+              symbol: "arrow.triangle.merge", color: .blue)
+            ForEach(duplicates.prefix(3)) { group in
+              LabeledContent(group.name, value: "\(group.sources.count + 1) visits → 1").font(.caption)
+            }
+            if duplicates.count > 3 { Text("+\(duplicates.count - 3) more groups").font(.caption) }
+            Button("Merge All") { confirmation = .merge(duplicates) }.buttonStyle(.bordered)
+          }
+        }
+      }
       SettingsUI.Section("Detection & Matching") {
         PhotoKeywordsView()
         SettingsGoogleKey()
@@ -88,7 +78,7 @@ struct AdvancedSettingsView: View {
                     }
                     Spacer()
                     Button {
-                      removing = row
+                      confirmation = .remove(row)
                     } label: {
                       Image(systemName: "xmark.circle.fill").padding(8)
                     }
@@ -107,9 +97,9 @@ struct AdvancedSettingsView: View {
             title: "Reset App Data", detail: "Delete scans, visits, and restaurant matches",
             symbol: "trash", color: .red)
           SettingsUI.Action(title: "Reset Everything", color: .red, prominent: true) {
-            reset = true
-          }.disabled(scan.isWorking || store.dataOperations > 0)
-          if scan.isWorking || store.dataOperations > 0 {
+            confirmation = .reset
+          }.disabled(blocked)
+          if blocked {
             Text("Finish the current scan or data operation before resetting.").font(.caption)
           }
         }
@@ -140,87 +130,67 @@ struct AdvancedSettingsView: View {
         }
       } catch { message = error.localizedDescription }
     }
-    .alert("Reset Everything?", isPresented: $reset) {
+    .alert("Advanced Settings", isPresented: $confirmation.isPresent(), presenting: confirmation) { action in
       Button("Cancel", role: .cancel) {}
-      Button("Reset Everything", role: .destructive) {
-        guard !scan.isWorking else { return }
-        run(isReset: true) {
-          try await scan.resetJournal(store: store)
-          return "Journal reset."
-        }
+      switch action {
+      case .reset: Button("Reset Everything", role: .destructive) { run(action) }
+      case .remove: Button("Remove", role: .destructive) { run(action) }
+      case .merge: Button("Merge All") { run(action) }
+      case .recompute: Button("Recompute") { run(action) }
       }
-    } message: {
-      Text(
-        "This removes all scans, visits, restaurant matches, and settings. Your photo library is preserved. This cannot be undone."
-      )
-    }
-    .alert("Recompute Suggestions", isPresented: $recompute) {
-      Button("Cancel", role: .cancel) {}
-      Button("Recompute") {
-        run {
-          let count = try await store.database.recomputeSuggestions()
-          store.changed()
-          return "Updated suggestions for \(count) visits."
-        }
+    } message: { action in
+      switch action {
+      case .reset:
+        Text("Delete all scans, visits, restaurant matches and settings? Your photo library is preserved. This cannot be undone.")
+      case .remove(let item):
+        Text("Stop ignoring \(item.name)? Existing rejected visits won’t be restored automatically.")
+      case .merge(let groups):
+        let count = groups.reduce(0) { $0 + $1.sources.count }
+        Text("Merge \(count) duplicate visits across \(groups.count) groups? The earliest visit in each group will keep the photos.")
+      case .recompute:
+        Text("Rebuild suggestions for all pending visits using the current Michelin guide?")
       }
-    } message: {
-      Text(
-        "Rebuild nearby restaurant suggestions for all pending visits using the current Michelin guide?"
-      )
     }
-    .alert(
-      "Remove Ignored Location",
-      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-      presenting: removing
-    ) { item in
-      Button("Cancel", role: .cancel) {}
-      Button("Remove", role: .destructive) {
-        run {
-          try await store.database.write {
-            try $0.execute("DELETE FROM ignored_locations WHERE id=?", [.text(item.id)])
-          }
-          store.changed()
-          return "Location removed from ignored list"
-        }
-      }
-    } message: { item in
-      Text("Stop ignoring \(item.name)? Existing rejected visits won’t be restored automatically.")
-    }
-    .alert(
-      "Advanced Settings",
-      isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })
-    ) {
-      Button("OK") {}
-    } message: {
-      Text(message ?? "")
-    }
+    .modifier(JournalErrorModifier(message: $message))
   }
 
-  private func preference(
-    _ title: String, detail: String, symbol: String, tint: Color,
-    value: String, statusColor: Color, toggle: @escaping () -> Void
-  ) -> some View {
-    Button(action: toggle) {
-      SettingsUI.Card {
-        HStack {
-          SettingsUI.Row(title: title, detail: detail, symbol: symbol, color: tint)
-          Text(value).font(.caption2.weight(.semibold)).foregroundStyle(statusColor)
-            .padding(.horizontal, 8).padding(.vertical, 4).background(
-              statusColor.opacity(0.15), in: .capsule)
-        }.contentShape(.rect)
-      }
-    }.buttonStyle(.plain).accessibilityLabel(title).accessibilityValue(value).accessibilityHint(
-      detail)
-  }
-
-  private func run(isReset: Bool = false, _ action: @escaping @MainActor () async throws -> String)
-  {
+  private func run(_ action: Action) {
     guard !busy else { return }
     busy = true
     Task {
       defer { busy = false }
       do {
-        message = isReset ? try await action() : try await store.withDataOperation(action)
+        switch action {
+        case .reset:
+          try await scan.resetJournal(store: store)
+          message = "Journal reset."
+        case .recompute:
+          let count = try await store.withDataOperation { try await store.database.recomputeSuggestions() }
+          store.changed()
+          message = "Updated suggestions for \(count) visits."
+        case .remove(let item):
+          try await store.withDataOperation {
+            try await store.database.write {
+              try $0.execute("DELETE FROM ignored_locations WHERE id=?", [.text(item.id)])
+            }
+          }
+          store.changed()
+          message = "Location removed from ignored list"
+        case .merge(let approved):
+          try await store.withDataOperation {
+            try await store.database.write { db in
+              guard try JournalRead.duplicateVisits(db) == approved else {
+                throw StorageError("The visits changed. Review the updated groups and try again.")
+              }
+              for group in approved {
+                for source in group.sources {
+                  try JournalWrite.merge(db, target: group.id, source: source)
+                }
+              }
+            }
+          }
+          store.changed()
+        }
       } catch { message = error.localizedDescription }
     }
   }

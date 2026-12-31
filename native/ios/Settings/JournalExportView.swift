@@ -40,7 +40,7 @@ struct JournalExportView: View {
     Task {
       defer { busy = false }
       do {
-        PalateReporting.event("export_started", fields: ["format": format.rawValue])
+        PalateReporting.event(.exportStarted(format))
         share = ExportFile(
           url: try await store.withDataOperation {
             try await store.database.export(format: format)

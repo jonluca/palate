@@ -13,22 +13,20 @@ actor PhotoLibraryReader: PhotoLibraryReading {
     let token: String?
   }
 
-  private var session: PhotoAssetScanSession?
-  private var journal: SQLiteConnection?
+  private var source: (PhotoAssetScanSession, SQLiteConnection)?
 
   func open(path: String, token: String?) throws -> Snapshot {
     try Task.checkCancellation()
-    let scan = try PhotoLibraryChangeScan(serializedToken: token)
+    let scan = try PhotoAssetScanSession(serializedToken: token)
     try Task.checkCancellation()
-    let count = scan.session.totalCount
-    journal = count > 0 ? try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true) : nil
-    session = scan.session
+    let count = scan.totalCount
+    source = count > 0 ? (scan, try SQLiteConnection(url: URL(fileURLWithPath: path), readOnly: true)) : nil
     return Snapshot(count: count, token: scan.changeToken)
   }
 
   func page(offset: Int, limit: Int) throws -> [PhotoAssetScanRecord] {
     try Task.checkCancellation()
-    guard let session, let journal else { throw PhotoScanError.invalidCheckpoint }
+    guard let (session, journal) = source else { throw PhotoScanError.invalidCheckpoint }
     return try session.page(offset: offset, limit: limit) { ids in
       guard !ids.isEmpty else { return [] }
       let placeholders = "?" + String(repeating: ",?", count: ids.count - 1)
@@ -37,7 +35,7 @@ actor PhotoLibraryReader: PhotoLibraryReading {
         if let id = $0.string("id") { saved.insert(id) }
       }
       return saved
-    }.assets
+    }
   }
 
   /// PhotoKit's synchronous reads have no cancellation handle. Bound each

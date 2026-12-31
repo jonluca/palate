@@ -2,44 +2,35 @@ import CoreLocation
 import SwiftUI
 
 struct JournalReviewCard: View {
+  enum Detail: Hashable {
+    case visit(String, asset: String? = nil)
+    case restaurant(String)
+  }
   let row: JournalReviewRow
   private var visit: JournalVisit { row.visit }
   private var exact: JournalPlace? { row.exact }
   let searchMaps: Bool
-  let loadingAction: Bool?
+  let loadingAction: JournalVisit.Status?
   let motion: ReviewMotion
   let visible: (CGSize) -> Void
-  let openVisit: () -> Void
-  let openPhoto: (String) -> Void
-  let openRestaurant: (String) -> Void
+  let open: (Detail) -> Void
   let find: () -> Void
-  let apply: (Bool, JournalPlace?, ReviewSwipeState?) -> Void
-  @State private var nearby: (request: MapRequest, options: JournalNearby.Options)?
+  let apply: (JournalReviewRow.Decision, ReviewSwipeState?) -> Void
+  @State private var nearby: (row: JournalReviewRow, options: JournalNearby.Options)?
   @State private var selectedID: String?
   @State private var expanded = false
   @State private var swipe = ReviewSwipeState()
 
   var body: some View {
-    let request = MapRequest(
-      snapshot: ObjectIdentifier(row), enabled: searchMaps && exact == nil)
-    let options = nearby.flatMap { $0.request == request ? $0.options : nil } ?? row.options
+    let request = searchMaps && exact == nil ? ObjectIdentifier(row) : nil
+    let options = nearby.flatMap { $0.row === row && request != nil ? $0.options : nil } ?? row.options
     let choice = row.choice(in: options, selectedID: selectedID)
     VStack(alignment: .leading, spacing: 0) {
       JournalPhotoStrip(
         ids: visit.preview, height: 160, cornerRadius: 0, spacing: 0,
-        openPhoto: {
-          if !swipe.blocksTap {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            openPhoto($0)
-          }
-        }, visible: visible)
+        openPhoto: { showVisit(asset: $0) }, visible: visible)
       VStack(alignment: .leading, spacing: 12) {
-        Button(action: {
-          if !swipe.blocksTap {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            openVisit()
-          }
-        }) {
+        Button { showVisit() } label: {
           VStack(alignment: .leading, spacing: 12) {
             HStack {
               VStack(alignment: .leading, spacing: 2) {
@@ -50,10 +41,9 @@ struct JournalReviewCard: View {
               }
               Spacer(minLength: 5)
               if visit.food { badge("🍽️ Food Detected", color: .orange) }
-              Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(
-                PalateStyle.muted)
+              Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(PalateStyle.muted)
             }
-            let event = row.event
+            let event = visit.eventTitle ?? ""
             if !event.isEmpty || exact != nil {
               HStack(spacing: 8) {
                 if !event.isEmpty { badge(event, symbol: "calendar", color: PalateStyle.blue) }
@@ -84,10 +74,7 @@ struct JournalReviewCard: View {
           }
         }
         HStack(spacing: 8) {
-          action("Skip", symbol: "xmark", color: .red, loading: loadingAction == false) {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            apply(false, nil, nil)
-          }
+          action("Skip", symbol: "xmark", color: .red, loading: loadingAction == .rejected) { decide(.skip) }
           Spacer(minLength: 0)
           if let choice {
             Button {
@@ -98,9 +85,8 @@ struct JournalReviewCard: View {
               Text("Search").font(.footnote).underline().foregroundStyle(PalateStyle.muted)
                 .padding(.vertical, 8)
             }.buttonStyle(.plain)
-            action("Confirm", symbol: "checkmark", color: .green, loading: loadingAction == true) {
-              UINotificationFeedbackGenerator().notificationOccurred(.success)
-              apply(true, choice, nil)
+            action("Confirm", symbol: "checkmark", color: .green, loading: loadingAction == .confirmed) {
+              decide(.confirm(choice))
             }
           } else {
             action("Find Restaurant", symbol: "magnifyingglass", color: .orange, loading: false) {
@@ -111,35 +97,35 @@ struct JournalReviewCard: View {
         }.disabled(loadingAction != nil)
       }.padding(16)
     }.palateCard()
-      .modifier(
-        ReviewSwipe(
-          state: swipe, motion: motion, enabled: loadingAction == nil, choiceID: choice?.id
-        ) {
-          confirm in
-          UINotificationFeedbackGenerator().notificationOccurred(confirm ? .success : .warning)
-          apply(confirm, confirm ? choice : nil, swipe)
-        }
-      )
-      .onChange(of: request.snapshot, initial: true) {
+      .modifier(ReviewSwipe(state: swipe, motion: motion, enabled: loadingAction == nil, choice: choice) {
+        decide($0, swipe: swipe)
+      })
+      .onChange(of: ObjectIdentifier(row), initial: true) {
         // A quick Undo can reuse the departing cell for a fresh copy of the same visit.
         if loadingAction == nil && swipe.isLeaving { swipe = ReviewSwipeState() }
       }
       .onChange(of: visit.restaurantID) { selectedID = nil }
       .task(id: request) {
-        guard request.enabled,
+        guard request != nil,
           let places = try? await JournalNearby.shared.places(
             latitude: visit.latitude, longitude: visit.longitude),
           !Task.isCancelled, !places.isEmpty
         else { return }
         let options = await row.includingNearby(places)
         guard !Task.isCancelled else { return }
-        nearby = (request, options)
+        nearby = (row, options)
       }
   }
 
-  private struct MapRequest: Equatable {
-    let snapshot: ObjectIdentifier
-    let enabled: Bool
+  private func showVisit(asset: String? = nil) {
+    guard !swipe.blocksTap else { return }
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    open(.visit(visit.id, asset: asset))
+  }
+
+  private func decide(_ decision: JournalReviewRow.Decision, swipe: ReviewSwipeState? = nil) {
+    UINotificationFeedbackGenerator().notificationOccurred(decision.status == .confirmed ? .success : .warning)
+    apply(decision, swipe)
   }
 
   private func badge(_ text: String, symbol: String? = nil, color: Color) -> some View {
@@ -180,7 +166,7 @@ struct JournalReviewCard: View {
         Button {
           guard !swipe.blocksTap else { return }
           UISelectionFeedbackGenerator().selectionChanged()
-          if selected && !maps { openRestaurant(place.id) } else { selectedID = place.id }
+          if selected && !maps { open(.restaurant(place.id)) } else { selectedID = place.id }
         } label: {
           VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
@@ -213,22 +199,20 @@ struct JournalReviewCard: View {
     }.fixedSize(horizontal: false, vertical: true)
   }
 
-  @ViewBuilder private func award(_ value: String, exact: Bool) -> some View {
+  private func award(_ value: String, exact: Bool) -> some View {
     let stars = JournalPlace.stars(value)
-    if stars > 0 {
-      Text(
-        "\(String(repeating: "⭐", count: stars))  \(stars) Michelin Star\(stars == 1 ? "" : "s")"
-      )
-      .font(.caption2).foregroundStyle(PalateStyle.secondaryText)
-    } else if value.localizedCaseInsensitiveContains("bib") {
-      Text(exact ? "🍽️  Bib Gourmand" : "🍴  Bib Gourmand").font(.caption2).foregroundStyle(
-        PalateStyle.secondaryText)
-    } else if value.localizedCaseInsensitiveContains("selected")
-      || (!exact && value.localizedCaseInsensitiveContains("guide"))
-    {
-      Text(exact ? "🏆  Michelin Selected" : "🔴  Michelin Selected").font(.caption2).foregroundStyle(
-        PalateStyle.secondaryText)
-    }
+    return Group {
+      if stars > 0 {
+        let title = JournalStats.countLabel(stars, "Michelin Star", "Michelin Stars")
+        Text("\(String(repeating: "⭐", count: stars))  \(title)")
+      } else if value.localizedCaseInsensitiveContains("bib") {
+        Text(exact ? "🍽️  Bib Gourmand" : "🍴  Bib Gourmand")
+      } else if value.localizedCaseInsensitiveContains("selected")
+        || (!exact && value.localizedCaseInsensitiveContains("guide"))
+      {
+        Text(exact ? "🏆  Michelin Selected" : "🔴  Michelin Selected")
+      }
+    }.font(.caption2).foregroundStyle(PalateStyle.secondaryText)
   }
 
   private func distance(_ place: JournalPlace) -> String {
@@ -250,9 +234,8 @@ struct JournalReviewCard: View {
           Label(title, systemImage: symbol)
         }
       }
-      .font(.subheadline.weight(.medium)).foregroundStyle(color).padding(.horizontal, 14).padding(
-        .vertical, 8
-      )
+      .font(.subheadline.weight(.medium)).foregroundStyle(color)
+      .padding(.horizontal, 14).padding(.vertical, 8)
       .background(color.opacity(color == .red ? 0.10 : 0.18), in: .capsule)
     }.buttonStyle(.plain)
   }

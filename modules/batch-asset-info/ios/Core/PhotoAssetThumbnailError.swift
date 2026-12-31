@@ -1,7 +1,6 @@
 import Foundation
 
 public enum PhotoAssetThumbnailError: Error, Equatable, LocalizedError, Sendable {
-  case invalidURI(String)
   case invalidAssetIdentifier
   case invalidTarget(width: Double, height: Double, scale: Double)
   case targetTooLarge(width: Int, height: Int, maximumDimension: Int)
@@ -13,24 +12,8 @@ public enum PhotoAssetThumbnailError: Error, Equatable, LocalizedError, Sendable
   case photoKitFailure(assetIdentifier: String, message: String)
   case cacheCleared
 
-  public var code: String {
-    switch self {
-    case .invalidURI: "ERR_THUMBNAIL_INVALID_URI"
-    case .invalidAssetIdentifier: "ERR_THUMBNAIL_INVALID_ASSET_ID"
-    case .invalidTarget, .targetTooLarge, .targetPixelCountTooLarge: "ERR_THUMBNAIL_INVALID_TARGET"
-    case .photoLibraryAccessRequired: "ERR_THUMBNAIL_PHOTOS_PERMISSION"
-    case .assetNotFound: "ERR_THUMBNAIL_ASSET_NOT_FOUND"
-    case .requestCancelled: "ERR_THUMBNAIL_CANCELLED"
-    case .imageUnavailable: "ERR_THUMBNAIL_IMAGE_UNAVAILABLE"
-    case .photoKitFailure: "ERR_THUMBNAIL_PHOTOKIT"
-    case .cacheCleared: "ERR_THUMBNAIL_CACHE_CLEARED"
-    }
-  }
-
   public var errorDescription: String? {
     switch self {
-    case .invalidURI(let uri):
-      "The photo thumbnail URI is not a valid ph:// URI: \(uri)"
     case .invalidAssetIdentifier:
       "The photo thumbnail asset identifier must not be empty."
     case .invalidTarget(let width, let height, let scale):
@@ -53,22 +36,4 @@ public enum PhotoAssetThumbnailError: Error, Equatable, LocalizedError, Sendable
       "The photo thumbnail cache was cleared while the request was active."
     }
   }
-}
-
-public struct PhotoAssetThumbnailRetryPolicy: Sendable {
-  private var retried = false
-
-  public init() {}
-
-  public mutating func consumeRetry(for error: PhotoAssetThumbnailError) -> Bool {
-    guard !retried else { return false }
-    switch error {
-    case .requestCancelled, .imageUnavailable, .photoKitFailure:
-      retried = true
-      return true
-    default: return false
-    }
-  }
-
-  public mutating func reset() { retried = false }
 }

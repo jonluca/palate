@@ -20,13 +20,11 @@ enum ReservationImport {
     let prefix = reviewPrefix(provider)
     try await database.write { db in
       try db.execute("DELETE FROM app_metadata WHERE key GLOB ?", [.text(prefix + "*")])
-      let encoder = JSONEncoder()
       for row in rows {
         try Task.checkCancellation()
-        let json = String(decoding: try encoder.encode(row), as: UTF8.self)
         try db.execute(
           "INSERT OR REPLACE INTO app_metadata(key,value) VALUES(?,?)",
-          [.text(prefix + row.id), .text(json)])
+          [.text(prefix + row.id), .json(row)])
       }
     }
   }
@@ -48,11 +46,11 @@ enum ReservationImport {
     }
   }
 
-  enum Exclusion { case confirmed, dismissed }
+  enum Action: String { case approved, dismissed }
 
   static func exclusion(
     _ booking: ProviderBooking, db: SQLiteConnection, includeNearby: Bool = false
-  ) throws -> Exclusion? {
+  ) throws -> Action? {
     let id = SQLValue.text(booking.sourceEventId)
     if let action = try db.first(
       """
@@ -62,7 +60,7 @@ enum ReservationImport {
       UNION ALL SELECT action FROM reservation_import_review_exclusions WHERE fingerprint=?2 LIMIT 1
       """, [id, .text(booking.fingerprint)]
     )?.string("action") {
-      return action == "dismissed" ? .dismissed : .confirmed
+      return Action(rawValue: action) ?? .approved
     }
     if booking.sourceName == ReservationProvider.resy.source {
       // Older readers received Resy's internal venue and reservation IDs. Its rendered
@@ -77,11 +75,11 @@ enum ReservationImport {
       if let row = previous.first(where: {
         nameMatches(booking.restaurantName, $0.string("restaurantName"))
       }) {
-        return row.string("action") == "dismissed" ? .dismissed : .confirmed
+        return row.string("action").flatMap(Action.init(rawValue:)) ?? .approved
       }
     }
     let scope: Overlap = includeNearby && booking.located ? .confirmed : .identified
-    return try bestOverlap(booking, db: db, scope: scope) == nil ? nil : .confirmed
+    return try bestOverlap(booking, db: db, scope: scope).map { _ in .approved }
   }
 
   private enum Overlap { case identified, confirmed, any }
@@ -107,23 +105,13 @@ enum ReservationImport {
     var high = 0.0
     for row in rows {
       if row.string("calendarEventId") == b.sourceEventId { return row }
-      let matches =
-        ids.contains {
-          $0 == row.string("restaurantId") || $0 == row.string("suggestedRestaurantId")
-        }
-        || ["name", "suggestedName", "calendarEventTitle"].contains {
-          nameMatches(b.restaurantName, row.string($0))
-        }
+      let matches = ids.contains { $0 == row.string("restaurantId") || $0 == row.string("suggestedRestaurantId") }
+        || ["name", "suggestedName", "calendarEventTitle"].contains { nameMatches(b.restaurantName, row.string($0)) }
       if matches && scope != .any { return row }
       if scope == .identified { continue }
       let distance = row.double("meters") ?? .infinity
-      if !matches
-        && (distance > 350
-          || (row.string("status") == "confirmed" && row.string("restaurantId") != nil
-            && distance > 100))
-      {
-        continue
-      }
+      let assigned = row.string("status") == "confirmed" && row.string("restaurantId") != nil
+      guard matches || distance <= (assigned ? 100 : 350) else { continue }
       let interval =
         min(row.double("endTime") ?? 0, b.endTime) - max(row.double("startTime") ?? 0, b.startTime)
       var score = max(0, interval) / max(1, b.endTime - b.startTime) * 100
@@ -140,7 +128,7 @@ enum ReservationImport {
   }
 
   static func apply(
-    _ bookings: [ProviderBooking], provider: ReservationProvider, dismiss: Bool,
+    _ bookings: [ProviderBooking], provider: ReservationProvider, action: Action,
     database: PalateDatabase
   ) async throws -> Set<String> {
     try await database.write { db in
@@ -152,11 +140,12 @@ enum ReservationImport {
           processed.insert(booking.id)
           continue
         }
-        if dismiss {
+        switch action {
+        case .dismissed:
           try db.execute(
             "INSERT OR IGNORE INTO dismissed_reservation_import_sources(sourceEventId,dismissedAt) VALUES (?,?)",
             [.text(booking.sourceEventId), now])
-        } else {
+        case .approved:
           guard booking.located else { continue }
           try confirm(booking, provider: provider, db: db, now: now)
         }
@@ -168,8 +157,7 @@ enum ReservationImport {
           """,
           [
             .text(booking.fingerprint), .text(booking.sourceName), .text(booking.restaurantName),
-            .real(booking.startTime),
-            .text(dismiss ? "dismissed" : "approved"), now,
+            .real(booking.startTime), .text(action.rawValue), now,
           ])
         processed.insert(booking.id)
       }
@@ -191,13 +179,9 @@ enum ReservationImport {
       (b.match?.address.isEmpty == false ? b.match?.address : b.address).map(SQLValue.text) ?? .null
     let existing = try bestOverlap(b, db: db, scope: .any)
     let visit = existing?.string("id") ?? b.id
-    let award: SQLValue
-    if let id = b.match?.id {
-      award = try JournalWrite.award(
-        db, restaurantID: id, date: b.date, latitude: lat, longitude: lon)
-    } else {
-      award = .null
-    }
+    let award = try b.match.map {
+      try JournalWrite.award(db, restaurantID: $0.id, date: b.date, latitude: lat, longitude: lon)
+    } ?? .null
     try db.execute(
       """
       INSERT INTO restaurants(id,name,latitude,longitude,address,website,cuisine) VALUES (?,?,?,?,?,?,?)
@@ -205,23 +189,20 @@ enum ReservationImport {
         address=COALESCE(excluded.address,address),website=COALESCE(excluded.website,website),cuisine=COALESCE(excluded.cuisine,cuisine)
       """,
       [
-        .text(restaurant), .text(b.match?.name ?? b.restaurantName), .real(lat), .real(lon),
-        address,
+        .text(restaurant), .text(b.match?.name ?? b.restaurantName), .real(lat), .real(lon), address,
         b.website.map(SQLValue.text) ?? .null, b.match.map { .text($0.cuisine) } ?? .null,
       ])
     if let existing {
       let oldRestaurant = existing.string("restaurantId")
-      let canAssign =
-        existing.string("status") != "confirmed" || oldRestaurant == nil
-        || oldRestaurant == restaurant
-        || (b.match != nil
-          && ReservationProvider.allCases.contains {
-            oldRestaurant?.hasPrefix($0.source + "-") == true
-          })
-      if canAssign {
+      let imported = ReservationProvider.allCases.contains { oldRestaurant?.hasPrefix($0.source + "-") == true }
+      if existing.string("status") != "confirmed" || oldRestaurant == nil || oldRestaurant == restaurant
+        || (b.match != nil && imported) {
         try db.execute(
-          "UPDATE visits SET restaurantId=?,suggestedRestaurantId=COALESCE(?,suggestedRestaurantId),status='confirmed', awardAtVisit=CASE WHEN restaurantId=? THEN COALESCE(awardAtVisit,?) ELSE ? END,updatedAt=? WHERE id=?",
-          [.text(restaurant), match, .text(restaurant), award, award, now, .text(visit)])
+          """
+          UPDATE visits SET restaurantId=?1,suggestedRestaurantId=COALESCE(?2,suggestedRestaurantId),
+            status='confirmed',awardAtVisit=CASE WHEN restaurantId=?1 THEN COALESCE(awardAtVisit,?3) ELSE ?3 END,
+            updatedAt=?4 WHERE id=?5
+          """, [.text(restaurant), match, award, now, .text(visit)])
       }
       if existing.string("calendarEventId") == nil {
         try db.execute(
@@ -241,8 +222,7 @@ enum ReservationImport {
         VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?,0,?,?,?)
         """,
         [
-          .text(visit), .text(restaurant), match, .real(b.startTime), .real(b.endTime), .real(lat),
-          .real(lon),
+          .text(visit), .text(restaurant), match, .real(b.startTime), .real(b.endTime), .real(lat), .real(lon),
           .text(b.sourceEventId), .text(b.restaurantName), b.address.map(SQLValue.text) ?? .null,
           .text(note), now, award,
         ])

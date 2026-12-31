@@ -7,19 +7,10 @@ enum ReservationFields {
   }
 
   private static func id(_ value: String) -> String {
-    String(
-      value.lowercased().replacingOccurrences(
-        of: "[^a-z0-9_-]+", with: "-", options: .regularExpression
-      )
-      .trimmingCharacters(in: CharacterSet(charactersIn: "-")).prefix(80))
-  }
-
-  static func captures(_ expression: NSRegularExpression?, _ value: String) -> [String]? {
-    guard let match = expression?.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))
-    else { return nil }
-    return (0..<match.numberOfRanges).map { i in
-      Range(match.range(at: i), in: value).map { String(value[$0]) } ?? ""
-    }
+    let normalized = value.lowercased().replacingOccurrences(
+      of: "[^a-z0-9_-]+", with: "-", options: .regularExpression
+    ).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    return normalized.isEmpty ? hash(value) : String(normalized.prefix(80))
   }
 
   static func booking(
@@ -28,50 +19,42 @@ enum ReservationFields {
     longitude: Double? = nil, website: String? = nil, localStart: String? = nil
   ) -> ProviderBooking {
     let ms = date.timeIntervalSince1970 * 1000
-    let raw = id(sourceID), venue = id(venueID)
-    let source = provider.source + ":" + (raw.isEmpty ? hash(sourceID) : raw)
+    let source = provider.source + ":" + id(sourceID)
     return ProviderBooking(
       id: provider.source + "-" + hash(source + ":" + String(Int64(ms.rounded()))),
       sourceEventId: source, sourceName: provider.source, restaurantName: name,
-      restaurantId: provider.source + "-" + (venue.isEmpty ? hash(venueID) : venue), address: address, startTime: ms,
+      restaurantId: provider.source + "-" + id(venueID), address: address, startTime: ms,
       endTime: ms + 7_200_000, partySize: seats, latitude: latitude, longitude: longitude,
       website: website, localStart: localStart)
   }
 
-  private static func formatter(_ pattern: String, zone: TimeZone = .gmt) -> DateFormatter {
+  private static func formatter(_ pattern: String) -> DateFormatter {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.timeZone = zone
+    formatter.timeZone = .gmt
     formatter.dateFormat = pattern
-    formatter.isLenient = false
     return formatter
   }
 
-  private static let patterns = [
-    "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "EEE, MMM d, yyyy h:mm a",
-    "EEEE, MMMM d, yyyy h:mm a", "MMM d yyyy h:mm a",
-  ]
-  private static let formatters = Dictionary(
-    uniqueKeysWithValues: patterns.map { ($0, formatter($0)) })
+  private static let wall = formatter("yyyy-MM-dd'T'HH:mm:ss")
+  private static let iso = [wall, formatter("yyyy-MM-dd'T'HH:mm")]
+  private static let resy = [formatter("EEE, MMM d, yyyy h:mm a"), formatter("EEEE, MMMM d, yyyy h:mm a")]
+  private static let openTable = [formatter("MMM d yyyy h:mm a")]
 
   /// Keep the venue wall clock until MapKit or the offline guide resolves its zone.
-  static func wallDate(_ text: String, patterns: [String]) -> (Date, String)? {
-    for pattern in patterns {
-      if let date = formatters[pattern]?.date(from: text),
-        let wall = formatters["yyyy-MM-dd'T'HH:mm:ss"]?.string(from: date)
-      {
-        return (date, wall)
-      }
+  static func wallDate(_ text: String, from provider: ReservationProvider) -> (Date, String)? {
+    let formats = switch provider {
+    case .tock: iso
+    case .resy: resy
+    case .openTable: openTable
     }
-    return nil
+    return formats.lazy.compactMap { $0.date(from: text) }.first.map { ($0, wall.string(from: $0)) }
   }
 
-  /// An exact offset round trip rejects skipped clocks and prefers the first occurrence of
-  /// a repeated clock. Local dates are independent of the phone’s current time zone.
+  /// Reject skipped clocks and prefer the first occurrence of a repeated clock.
   static func instant(_ local: String, in zone: TimeZone) -> Date? {
-    guard let wall = wallDate(local, patterns: ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"])?.0
-    else { return nil }
+    guard let wall = iso.lazy.compactMap({ $0.date(from: local) }).first else { return nil }
     let offsets = Set(
       [-86_400.0, 0.0, 86_400.0].map { zone.secondsFromGMT(for: wall.addingTimeInterval($0)) })
     return offsets.compactMap { offset in

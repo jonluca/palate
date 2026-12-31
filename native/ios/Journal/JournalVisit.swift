@@ -2,7 +2,8 @@ import Foundation
 
 struct JournalVisit: Identifiable, Sendable {
   let id: String
-  let status: String
+  enum Status: String, Decodable, Sendable { case pending, confirmed, rejected }
+  let status: Status
   let restaurantID: String?
   let suggestedID: String?
   let name: String?
@@ -16,7 +17,7 @@ struct JournalVisit: Identifiable, Sendable {
   let longitude: Double
   let photoCount: Int
   let food: Bool
-  let event: String?
+  let event, eventTitle: String?
   let location: String?
   let allDay: Bool
   let notes: String
@@ -24,7 +25,7 @@ struct JournalVisit: Identifiable, Sendable {
 
   init(_ row: SQLRow) {
     id = row.string("id") ?? ""
-    status = row.string("status") ?? "pending"
+    status = row.string("status").flatMap(Status.init) ?? .pending
     restaurantID = row.string("restaurantId")
     suggestedID = row.string("suggestedRestaurantId")
     name = row.string("restaurantName")
@@ -39,6 +40,7 @@ struct JournalVisit: Identifiable, Sendable {
     photoCount = row.int("photoCount") ?? 0
     food = row.int("foodProbable") == 1
     event = row.string("calendarEventTitle")
+    eventTitle = event.map(CalendarTitleCleaner.cleanEventTitle)
     location = row.string("calendarEventLocation")
     allDay = row.int("calendarEventIsAllDay") == 1
     notes = row.string("notes") ?? ""
@@ -52,7 +54,7 @@ struct JournalVisit: Identifiable, Sendable {
 
   var title: String { name ?? suggestion ?? event ?? "Restaurant visit" }
   var albumName: String {
-    name ?? suggestion ?? event.map(CalendarTitleCleaner.cleanEventTitle) ?? "Visit "
+    name ?? suggestion ?? eventTitle ?? "Visit "
       + start.formatted(date: .numeric, time: .omitted)
   }
 }

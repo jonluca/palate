@@ -9,19 +9,19 @@ struct PhotoVisitAnalysisButton: View {
   var body: some View {
     VStack(alignment: .leading) {
       Button {
-        scan.analyze(store: store, visitID: visitID)
+        scan.start(.visit(visitID), store: store)
       } label: {
         Label(
           canScan ? "Scan Photos for Food" : "No photos awaiting analysis",
           systemImage: "viewfinder")
       }.disabled(scan.isWorking || !canScan)
-      if scan.visionVisitID == visitID {
-        if scan.activity == .vision {
-          ProgressView(value: scan.fraction) { Text(scan.detail).font(.caption) }
-        } else if let message = scan.message {
+      if scan.lastScan == .visit(visitID) {
+        if scan.activity != nil {
+          ProgressView(value: scan.progress.fraction) { Text(scan.progress.detail).font(.caption) }
+        } else if case .message(let message) = scan.notice {
           Text(message).font(.footnote)
         }
-        if let failure = scan.failure { Text(failure).font(.footnote).foregroundStyle(.red) }
+        if case .failure(let failure) = scan.notice { Text(failure).font(.footnote).foregroundStyle(.red) }
       }
     }
   }

@@ -14,9 +14,9 @@ final class CalendarMatchName: Sendable {
   }
 
   func matchesExactly(_ restaurant: CalendarMatchName) -> Bool {
-    CalendarRestaurantNameMatcher.isExactMatch(
-      normalizedCalendar: exact, cleanedRestaurant: restaurant.stripped,
-      normalizedRestaurant: restaurant.exact)
+    guard exact.utf16.count >= 3, restaurant.exact.utf16.count >= 3 else { return false }
+    return exact == restaurant.exact ||
+      (restaurant.stripped.utf16.count >= 8 && exact.split(separator: " ").contains { $0 == restaurant.exact })
   }
 
   func matchesFuzzily(_ restaurant: CalendarMatchName) -> Bool {

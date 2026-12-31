@@ -29,55 +29,30 @@ enum CatalogProjection {
       )
       LEFT JOIN catalog.current_listings current ON current.restaurant_id = r.id AND r.active = 1
     ), parsed_source AS (
-      SELECT
-        *,
-        CAST(latitude_text AS REAL) AS parsed_latitude,
-        CAST(longitude_text AS REAL) AS parsed_longitude
-      FROM raw_source
-      WHERE \(numeric("latitude_text")) AND \(numeric("longitude_text"))
-    ), importable AS (
-      SELECT *
-      FROM parsed_source
-      WHERE parsed_latitude BETWEEN -90.0 AND 90.0
-        AND parsed_longitude BETWEEN -180.0 AND 180.0
-        AND NOT (parsed_latitude = 0.0 AND parsed_longitude = 0.0)
-    )
-    INSERT INTO michelin_restaurants
-      (id, name, latitude, longitude, address, location, cuisine, latestAwardYear, award, datasetVersion)
-    SELECT
-      'michelin-' || CAST(id AS TEXT),
-      COALESCE(name, ''),
-      parsed_latitude,
-      parsed_longitude,
-      address,
-      location,
-      cuisine,
-      latest_year,
-      CASE
-        WHEN CASE typeof(has_green_star)
+      SELECT *, CAST(latitude_text AS REAL) AS latitude, CAST(longitude_text AS REAL) AS longitude,
+        COALESCE(latest_distinction, '') AS distinction,
+        CASE typeof(has_green_star)
           WHEN 'null' THEN 0
           WHEN 'text' THEN length(has_green_star) != 0
           WHEN 'blob' THEN 1
           ELSE has_green_star != 0
-        END THEN
-          CASE
-            WHEN COALESCE(latest_distinction, '') != '' THEN latest_distinction || ', Green Star'
-            ELSE 'Green Star'
-          END
-        ELSE COALESCE(latest_distinction, '')
-      END,
+        END AS green
+      FROM raw_source WHERE \(numeric("latitude_text")) AND \(numeric("longitude_text"))
+    )
+    INSERT INTO michelin_restaurants
+      (id, name, latitude, longitude, address, location, cuisine, latestAwardYear, award, datasetVersion)
+    SELECT 'michelin-' || CAST(id AS TEXT), COALESCE(name, ''), latitude, longitude,
+      address, location, cuisine, latest_year,
+      CASE WHEN NOT green THEN distinction
+           WHEN distinction = '' THEN 'Green Star'
+           ELSE distinction || ', Green Star' END,
       CASE WHEN is_active THEN ?1 ELSE 'historical-' || ?1 END
-    FROM importable
-    WHERE TRUE
+    FROM parsed_source
+    WHERE latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180
+      AND NOT (latitude = 0 AND longitude = 0)
     ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
-      latitude = excluded.latitude,
-      longitude = excluded.longitude,
-      address = excluded.address,
-      location = excluded.location,
-      cuisine = excluded.cuisine,
-      latestAwardYear = excluded.latestAwardYear,
-      award = excluded.award,
-      datasetVersion = excluded.datasetVersion
+      (name, latitude, longitude, address, location, cuisine, latestAwardYear, award, datasetVersion) =
+      (excluded.name, excluded.latitude, excluded.longitude, excluded.address, excluded.location,
+       excluded.cuisine, excluded.latestAwardYear, excluded.award, excluded.datasetVersion)
     """
 }

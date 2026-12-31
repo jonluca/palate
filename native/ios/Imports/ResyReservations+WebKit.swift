@@ -12,7 +12,8 @@ extension ResyReservations {
     // Observe card counts in the isolated content world, including fixed-height pages.
     // Only the origin-checked archive below supplies reservation fields.
     func status(after count: Int, scrollToEnd: Bool) async throws -> Page? {
-      let (stream, result) = AsyncStream<Page>.makeStream()
+      // Cancellation must release the import even when WebKit suspends an offscreen page.
+      let (pages, sender) = AsyncStream<Page>.makeStream()
       webView.callAsyncJavaScript(
         """
         const target = new URL(account);
@@ -64,15 +65,13 @@ extension ResyReservations {
         ],
         in: nil, in: .defaultClient
       ) { response in
-        if case .success(let value) = response, let status = value as? [String: Any],
-          let count = status["count"] as? Int, count >= 0,
-          let loading = status["loading"] as? Bool
-        {
-          result.yield(Page(bookings: [], count: count, loading: loading))
-        }
-        result.finish()
+        defer { sender.finish() }
+        guard case .success(let value) = response, let status = value as? [String: NSNumber],
+              let count = status["count"]?.intValue, count >= 0,
+              let loading = status["loading"]?.boolValue else { return }
+        sender.yield(Page(bookings: [], count: count, loading: loading))
       }
-      var iterator = stream.makeAsyncIterator()
+      var iterator = pages.makeAsyncIterator()
       let state = await iterator.next()
       try checkAccount()
       return state
@@ -84,18 +83,34 @@ extension ResyReservations {
         webView.createWebArchiveData { continuation.resume(with: $0) }
       }
       return try await Task.detached(priority: .userInitiated) {
-        guard
-          let snapshot = try PropertyListSerialization.propertyList(from: data, format: nil)
-            as? [String: Any],
-          let resource = snapshot["WebMainResource"] as? [String: Any],
-          let address = resource["WebResourceURL"] as? String,
-          ReservationProvider.resy.isAccount(URL(string: address)),
-          let html = resource["WebResourceData"] as? Data
-        else { throw ReservationHTTP.signIn(.resy) }
-        return try Self.page(html: html, skipping: skipping)
+        struct Archive: Decodable {
+          let WebMainResource: Resource
+          struct Resource: Decodable {
+            let WebResourceURL: String
+            let WebResourceData: Data
+          }
+        }
+        let resource = try PropertyListDecoder().decode(Archive.self, from: data).WebMainResource
+        guard ReservationProvider.resy.isAccount(URL(string: resource.WebResourceURL)) else {
+          throw ReservationHTTP.signIn(.resy)
+        }
+        return try Self.page(html: resource.WebResourceData, skipping: skipping)
       }.value
     }
     let scroll = webView.scrollView
+    func scrollToEnd() async throws {
+      var bottom: CGFloat {
+        scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
+      }
+      if scroll.contentOffset.y >= bottom - 2 {
+        scroll.setContentOffset(CGPoint(x: 0, y: max(0, bottom - 32)), animated: false)
+        try await Task.sleep(for: .milliseconds(80))
+      }
+      guard bottom > 0 else {
+        throw StorageError("Wait for Resy’s past reservations to finish displaying, then try again.")
+      }
+      scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+    }
     let originalOffset = scroll.contentOffset
     defer { scroll.setContentOffset(originalOffset, animated: false) }
     var bookings = [ProviderBooking]()
@@ -131,19 +146,7 @@ extension ResyReservations {
       }
       if state == nil {
         // With the status probe unavailable, poll the validated archive at a bounded rate.
-        if advance {
-          var bottom: CGFloat {
-            scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
-          }
-          if scroll.contentOffset.y >= bottom - 2 {
-            scroll.setContentOffset(CGPoint(x: 0, y: max(0, bottom - 32)), animated: false)
-            try await Task.sleep(for: .milliseconds(80))
-          }
-          guard bottom > 0 else {
-            throw StorageError("Wait for Resy’s past reservations to finish displaying, then try again.")
-          }
-          scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
-        }
+        if advance { try await scrollToEnd() }
         try await Task.sleep(for: .milliseconds(350))
       }
       page = try await snapshot(skipping: previous)

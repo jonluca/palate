@@ -4,8 +4,7 @@ extension PalateDatabase {
   func export(
     format: ExportWriter.Format, status: ExportWriter.Filter = .confirmed, includePhotos: Bool = true
   ) async throws -> URL {
-    _ = try open()
-    guard let databaseURL else { throw StorageError("Journal unavailable.") }
+    let databaseURL = try open().url
     let directory = databaseURL.deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent("exports")
     // A separate, pinned WAL snapshot leaves the journal actor available for interactive queries.

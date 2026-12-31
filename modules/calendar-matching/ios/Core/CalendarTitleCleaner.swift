@@ -1,26 +1,19 @@
 import Foundation
 
-internal enum CalendarTitleCleaner {
+enum CalendarTitleCleaner {
   private static let dashPattern = CalendarMatchingRegularExpression(#"[–—−‐‑‒―-]"#)
   private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
+
+  private static let providers = [
+    "resy", "opentable", "yelp", "tock", "seated", "bookatable", "quandoo", #"the\s+fork"#,
+    "exploretock", "sevenrooms", "tripleseat", "tablein", #"eat\s*app"#,
+  ].map { #"^\#($0)\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"# }
 
   private static let title = Affixes(prefixes: [
     #"^resevervation\s+(at|for|@)\s+"#,
     #"^reservation\s+(at|for|@)\s+"#,
     #"^booking\s+appointment\s+(at|for|@)\s+"#,
-    #"^resy\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^opentable\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^yelp\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^tock\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^seated\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^bookatable\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^quandoo\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^the\s+fork\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^exploretock\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^sevenrooms\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^tripleseat\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^tablein\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
-    #"^eat\s*app\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"#,
+  ] + providers + [
     #"^via\s+(resy|opentable|tock|yelp)\s*[-:@]?\s*"#,
     #"^(dinner|lunch|brunch|breakfast|supper|tea|coffee|happy\s*hour|drinks|appetizers)\s+(at|@)\s+"#,
     #"^(dinner|lunch|brunch|breakfast|supper)\s+reservation\s+(at|for|@)?\s*"#,
@@ -86,19 +79,13 @@ internal enum CalendarTitleCleaner {
   ])
 
   private static let descriptorTerms = [
-    #"wine\s+bar"#,
-    #"cocktail\s+bar"#,
-    #"steak\s?house"#,
+    #"wine\s+bar"#, #"cocktail\s+bar"#, #"steak\s?house"#,
     "restaurant", "gourmet", "cafe", "café", "bar", "bistro", "kitchen", "grill", "company",
     "brewing", "house", "japanese", "farm", "inn", "room", "place", "experience", "eatery",
-    "dining",
-    "tavern", "pub", "pizzeria", "trattoria", "osteria", "ristorante", "brasserie", "chophouse",
-    "seafood",
-    "sushi", "ramen", "izakaya", "taqueria", "cantina", "bodega", "diner", "lounge", "gastropub",
-    "bakery",
-    "patisserie", "delicatessen", "deli", "creamery", "rooftop", "terrace", "garden", "spot",
-    "joint", "shack",
-    "club",
+    "dining", "tavern", "pub", "pizzeria", "trattoria", "osteria", "ristorante", "brasserie", "chophouse",
+    "seafood", "sushi", "ramen", "izakaya", "taqueria", "cantina", "bodega", "diner", "lounge", "gastropub",
+    "bakery", "patisserie", "delicatessen", "deli", "creamery", "rooftop", "terrace", "garden", "spot",
+    "joint", "shack", "club",
   ]
 
   private static let comparisonSuffixes: [String] = {
@@ -145,7 +132,7 @@ internal enum CalendarTitleCleaner {
     #"^via\s+(resy|opentable|tock|yelp)\s*[-:@]?\s*"#,
   ], suffixes: comparisonSuffixes)
 
-  internal static func cleanEventTitle(_ title: String) -> String {
+  static func cleanEventTitle(_ title: String) -> String {
     guard !title.isEmpty else { return "" }
     let stripped = Self.title.strip(normalizeWhitespace(title))
     // Keep party-size separators until after the first pass.
@@ -153,7 +140,7 @@ internal enum CalendarTitleCleaner {
     return normalized == stripped ? stripped : Self.title.strip(normalized)
   }
 
-  internal static func stripComparisonAffixes(_ value: String) -> String {
+  static func stripComparisonAffixes(_ value: String) -> String {
     comparison.strip(normalizeSpacing(value))
   }
 

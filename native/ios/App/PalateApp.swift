@@ -46,7 +46,7 @@ final class PalateApp: UIResponder, UIApplicationDelegate {
   func sceneDidBecomeActive(_ scene: UIScene) { session?.active = true }
   func sceneWillResignActive(_ scene: UIScene) { session?.active = false }
   func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-    if let url = contexts.first?.url { session?.receive(url) }
+    if let url = contexts.first?.url { session?.request = url }
   }
   func sceneDidDisconnect(_ scene: UIScene) { opening?.cancel() }
 }

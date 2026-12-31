@@ -6,12 +6,18 @@ import SwiftUI
 struct PhotoGalleryView: View {
   let assetIDs: [String]
   @State private var selected: String
-  @State private var player: AVPlayer?
-  @State private var loop: AVPlayerLooper?
-  @State private var playerID: String?
-  @State private var videoRequest: PHImageRequestID?
-  @State private var generation = UUID()
-  @State private var labels: [PhotoFoodAnalyzer.Label] = []
+  private enum Media {
+    case photo([PhotoFoodAnalyzer.Label])
+    case loading(UUID, PHImageRequestID)
+    case video(String, AVQueuePlayer, AVPlayerLooper)
+
+    var playerID: String? {
+      guard case .video(let id, _, _) = self else { return nil }
+      return id
+    }
+  }
+
+  @State private var media = Media.photo([])
   @State private var direction = 1
   @State private var zoomed = false
   @State private var preheatOwner = UUID()
@@ -30,7 +36,7 @@ struct PhotoGalleryView: View {
         Color.black.ignoresSafeArea()
         TabView(selection: $selected) {
           ForEach(assetIDs, id: \.self) { id in
-            if let player, playerID == id {
+            if case .video(id, let player, _) = media {
               VideoPlayer(player: player).tag(id)
             } else {
               PhotoGalleryPage(assetID: id, viewport: geometry.size, selected: id == selected) {
@@ -41,7 +47,7 @@ struct PhotoGalleryView: View {
         }.tabViewStyle(.page(indexDisplayMode: .never))
           .simultaneousGesture(
             DragGesture().onEnded { motion in
-              if !zoomed, playerID != selected, motion.translation.height > 120,
+              if !zoomed, media.playerID != selected, motion.translation.height > 120,
                 abs(motion.translation.width) < 100
               {
                 dismiss()
@@ -54,14 +60,10 @@ struct PhotoGalleryView: View {
               Text("\(i+1) of \(assetIDs.count)").font(.caption)
             }
             Spacer()
-            Button {
-              dismiss()
-            } label: {
-              Image(systemName: "xmark.circle.fill").font(.title)
-            }
-            .accessibilityLabel("Close gallery")
+            Button("Close gallery", systemImage: "xmark.circle.fill") { dismiss() }
+              .labelStyle(.iconOnly).font(.title)
           }
-          if !labels.isEmpty {
+          if case .photo(let labels) = media, !labels.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
               Label("Detected in this photo", systemImage: "fork.knife").font(.footnote)
                 .foregroundStyle(.white.opacity(0.75))
@@ -70,9 +72,9 @@ struct PhotoGalleryView: View {
                 alignment: .leading
               ) {
                 ForEach(labels, id: \.label) { label in
-                  Text("\(label.label) \(Int((label.confidence*100).rounded()))%").font(
-                    .caption.weight(.semibold)
-                  ).foregroundStyle(.yellow).padding(.horizontal, 9).padding(.vertical, 4)
+                  Text("\(label.label) \(Int((label.confidence * 100).rounded()))%")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.yellow)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
                     .background(.orange.opacity(0.25), in: .capsule)
                 }
               }
@@ -97,22 +99,17 @@ struct PhotoGalleryView: View {
           preheat(size: geometry.size)
         }
       }
-      .onAppear { preheat(size: geometry.size) }
-      .onChange(of: geometry.size) { _, size in preheat(size: size) }
-      .onReceive(
-        NotificationCenter.default.publisher(
-          for: PhotoAssetThumbnailStore.cacheInvalidatedNotification)
-      ) { _ in
+      .onChange(of: geometry.size, initial: true) { _, size in preheat(size: size) }
+      .onReceive(NotificationCenter.default.publisher(for: PhotoAssetThumbnailStore.cacheInvalidatedNotification)) { _ in
         preheat(size: geometry.size)
       }
       .task(id: selected) {
-        stopVideo()
-        labels = []
+        resetMedia()
         await loadMedia(selected)
       }
     }
     .onDisappear {
-      stopVideo()
+      resetMedia()
       PhotoAssetThumbnailStore.shared.endPreheat(ownerID: preheatOwner)
     }
   }
@@ -149,35 +146,35 @@ struct PhotoGalleryView: View {
       guard let asset, !Task.isCancelled, selected == id else { return }
       let options = PHVideoRequestOptions()
       options.isNetworkAccessAllowed = true
-      let token = generation
-      videoRequest = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) {
-        item, _ in
+      let token = UUID()
+      let request = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
         Task { @MainActor in
-          guard generation == token, selected == id else { return }
-          videoRequest = nil
-          guard let item else { return }
-          playerID = id
-          let playback = AVQueuePlayer()
-          loop = AVPlayerLooper(player: playback, templateItem: item)
-          player = playback
-          playback.play()
+          guard case .loading(token, _) = media, selected == id else { return }
+          guard let item else {
+            media = .photo([])
+            return
+          }
+          let player = AVQueuePlayer()
+          media = .video(id, player, AVPlayerLooper(player: player, templateItem: item))
+          player.play()
         }
       }
+      media = .loading(token, request)
     } else if let text = row.string("foodLabels") {
       var seen = Set<String>()
       let decoded = try? JSONDecoder().decode([PhotoFoodAnalyzer.Label].self, from: Data(text.utf8))
-      labels = decoded?.filter { (0...1).contains($0.confidence) && seen.insert($0.label).inserted } ?? []
+      media = .photo(decoded?.filter { (0...1).contains($0.confidence) && seen.insert($0.label).inserted } ?? [])
     }
   }
 
-  private func stopVideo() {
-    generation = UUID()
-    if let videoRequest { PHImageManager.default().cancelImageRequest(videoRequest) }
-    videoRequest = nil
-    player?.pause()
-    loop?.disableLooping()
-    loop = nil
-    player = nil
-    playerID = nil
+  private func resetMedia() {
+    switch media {
+    case .loading(_, let request): PHImageManager.default().cancelImageRequest(request)
+    case .video(_, let player, let loop):
+      player.pause()
+      loop.disableLooping()
+    case .photo: break
+    }
+    media = .photo([])
   }
 }

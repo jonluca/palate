@@ -1,400 +1,240 @@
 import MapKit
 import SwiftUI
 
-struct JournalVisitView: View {
+struct JournalVisitView: View, Hashable {
+  enum Photo: Hashable { case asset(String), index(Int) }
   let id: String
-  var initialPhotoIndex: Int?
-  var initialAssetID: String?
+  let photo: Photo?
 
-  private struct Destination: Hashable {
-    let visit: String, index: Int?, asset: String?
+  init(id: String, initialPhotoIndex: Int? = nil) {
+    self.id = id
+    photo = initialPhotoIndex.map(Photo.index)
   }
 
-  var body: some View {
-    JournalVisitContent(
-      id: id, initialPhotoIndex: initialPhotoIndex, initialAssetID: initialAssetID
-    )
-    .id(Destination(visit: id, index: initialPhotoIndex, asset: initialAssetID))
+  init(id: String, initialAssetID: String?) {
+    self.id = id
+    photo = initialAssetID.map(Photo.asset)
   }
+
+  var body: some View { JournalVisitContent(id: id, initialPhoto: photo).id(self) }
 }
 
 private struct JournalVisitContent: View {
+  private enum Load {
+    case loading, failed, missing
+    case ready(JournalVisitDetails, revision: Int)
+  }
+  private enum Sheet: Identifiable {
+    case search, merge
+    var id: Self { self }
+  }
+  private struct GalleryPhoto: Identifiable { let id: String }
+  private struct Draft {
+    let original: String
+    var text: String
+  }
   private static let locationNames: NSCache<NSString, NSString> = {
     let cache = NSCache<NSString, NSString>()
     cache.countLimit = 512
     return cache
   }()
-  private struct VisitLabel: Decodable {
-    let label: String
-    let confidence: Double
-  }
-  private struct GalleryPhoto: Identifiable {
-    let id: String
-  }
-  @Environment(PalateStore.self) private var store
-  @Environment(\.dismiss) private var dismiss
+
   let id: String
-  let initialPhotoIndex: Int?
-  let initialAssetID: String?
-  @State private var details: JournalVisitDetails?
-  private var visit: JournalVisit? { details?.visit }
-  private var ids: [String] { details?.ids ?? [] }
+  @State var initialPhoto: JournalVisitView.Photo?
+  private var editor = JournalEditor()
+  @State private var state = Load.loading
   @State private var gallery: GalleryPhoto?
-  @State private var openedInitialPhoto = false
   @State private var selectedID: String?
   @State private var labelDetails = false
   @State private var showAllLabels = false
   @State private var events: [CalendarMatchingEvent] = []
-  @State private var labels: [String] = []
-  @State private var foodLabels: [String] = []
-  @State private var notes = ""
-  @State private var search = false
-  @State private var merge = false
+  @State private var labels = (food: [String](), other: [String]())
+  @State private var draft: Draft?
+  @State private var sheet: Sheet?
   @State private var ignore = false
-  @State private var loadedRevision: Int?
-  @State private var loadFailed = false
-  @State private var saving = false
-  @State private var originalNotes: String?
   @State private var locality: String?
   @FocusState private var notesFocused: Bool
-  @State private var error: String?
-  @State private var feedback: String?
+  @Environment(JournalToastCenter.self) private var feedback
 
   var body: some View {
     ScrollView {
-      if let details {
-        let v = details.visit
-        VStack(alignment: .leading, spacing: 18) {
-          VStack(alignment: .leading, spacing: 10) {
-            HStack {
-              badge(
-                v.status.capitalized,
-                v.status == "pending" ? .orange : v.status == "confirmed" ? .green : .red)
-              if v.food { badge("🍽️ Food", .orange) }
-            }
-            let name =
-              v.name ?? v.suggestion ?? v.event.map(CalendarTitleCleaner.cleanEventTitle)
-              ?? locality ?? "Unknown Location"
-            if let id = v.restaurantID {
-              NavigationLink {
-                JournalRestaurantView(id: id)
-              } label: {
-                Text(name).font(.largeTitle.bold()).multilineTextAlignment(.leading)
-              }.buttonStyle(.plain)
-            } else {
-              Text(name).font(.largeTitle.bold())
-            }
-            let award = details.award
-            if let display = awardLabel(award) {
-              Label(
-                display,
-                systemImage: JournalPlace.stars(award) > 0 ? "star.fill" : "fork.knife"
-              ).font(.subheadline).foregroundStyle(.orange)
-            }
-            Text(dateLabel(v)).font(.body).foregroundStyle(.secondary)
-          }
-          if v.status == "pending" {
-            if !events.isEmpty
-              || !(v.event ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-              calendarCard(v)
-            }
-            pendingCards(details)
-          }
-          JournalVisitPhotos(
-            visit: v, ids: ids, videos: details.videos, feedback: { feedback = $0 }
-          ) {
-            gallery = GalleryPhoto(id: $0)
-          }
-          notesCard(v)
-          if v.status != "pending" {
-            HStack(spacing: 20) {
-              Button {
-                mutate(success: "Visit returned to review") {
-                  try JournalWrite.reset($0, visit: v)
-                }
-              } label: {
-                Label("Reset to Pending", systemImage: "arrow.clockwise")
-              }
-              Button {
-                merge = true
-              } label: {
-                Label("Merge Visits", systemImage: "arrow.triangle.merge")
-              }
-            }.font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain).disabled(saving)
-              .frame(maxWidth: .infinity)
-          }
-          if details.unscanned > 0 || details.hasLabels {
-            Button {
-              withAnimation { labelDetails.toggle() }
-            } label: {
-              HStack {
-                Text("Advanced")
-                Image(systemName: labelDetails ? "chevron.up" : "chevron.down")
-              }.font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
-            }.buttonStyle(.plain)
-            if labelDetails {
-              if details.unscanned > 0 {
-                VStack(alignment: .leading, spacing: 8) {
-                  Label("Food Detection", systemImage: "viewfinder").font(.subheadline)
-                  PhotoVisitAnalysisButton(visitID: v.id, canScan: details.canScan)
-                  Text("\(details.unscanned) of \(ids.count) photos haven't been scanned for food")
-                    .font(
-                      .caption
-                    ).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
-              }
-              if v.food && !foodLabels.isEmpty {
-                labelCard("Food Detected", "fork.knife", foodLabels, .orange)
-              }
-              if !labels.isEmpty {
-                Button {
-                  withAnimation { showAllLabels.toggle() }
-                } label: {
-                  VStack {
-                    labelCard(
-                      "All Image Labels (\(labels.count))", "photo.stack",
-                      showAllLabels ? labels : Array(labels.prefix(5)), .purple)
-                    if !showAllLabels && labels.count > 5 {
-                      Text("Tap to see \(labels.count-5) more labels").font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                  }
-                }.buttonStyle(.plain)
-              }
-            }
-          }
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-      } else if loadFailed {
-        Button("Retry loading visit") { Task { await load() } }.buttonStyle(.bordered)
-      } else if loadedRevision != nil {
+      switch state {
+      case .loading: ProgressView().padding()
+      case .failed: Button("Retry loading visit") { Task { await load() } }.buttonStyle(.bordered)
+      case .missing:
         ContentUnavailableView {
           Label("Visit Not Found", systemImage: "fork.knife")
         } description: {
           Text("This visit doesn't exist or has been deleted.")
         } actions: {
-          Button("Go Back") { dismiss() }
+          Button("Go Back") { editor.dismiss() }
         }
-      } else {
-        ProgressView().padding()
+      case .ready(let details, let revision):
+        content(details).task(id: revision) { await nearby(details, revision: revision) }
       }
     }.scrollDismissesKeyboard(.interactively).navigationTitle("Visit Details")
-      .navigationBarTitleDisplayMode(.inline).toolbar(
-        .hidden, for: .tabBar
-      )
-      .fullScreenCover(item: $gallery) { PhotoGalleryView(assetIDs: ids, initialID: $0.id) }
-      .onChange(of: loadedRevision, initial: true) {
-        guard !openedInitialPhoto, !ids.isEmpty else { return }
-        if let initialAssetID, ids.contains(initialAssetID) {
-          gallery = GalleryPhoto(id: initialAssetID)
-          openedInitialPhoto = true
-        } else if let initialPhotoIndex, ids.indices.contains(initialPhotoIndex) {
-          gallery = GalleryPhoto(id: ids[initialPhotoIndex])
-          openedInitialPhoto = true
-        }
+      .navigationBarTitleDisplayMode(.inline).toolbar(.hidden, for: .tabBar)
+      .task(id: editor.store.revision) { await load() }
+      .task {
+        PalateReporting.event(.screen("visit"))
+        PalateReporting.event(.visitViewed)
       }
-      .task(id: visit.map { [$0.latitude, $0.longitude] }) {
-        locality = nil
-        guard let v = visit, v.name == nil, v.suggestion == nil, v.event == nil,
-          CLLocationCoordinate2DIsValid(.init(latitude: v.latitude, longitude: v.longitude))
-        else { return }
-        let key = "\(Locale.current.identifier)/\(v.latitude)/\(v.longitude)" as NSString
-        if let cached = Self.locationNames.object(forKey: key) {
-          locality = cached as String
-          return
-        }
-        let location = CLLocation(latitude: v.latitude, longitude: v.longitude)
-        if let name = await JournalNearby.locality(location), !Task.isCancelled {
-          Self.locationNames.setObject(name as NSString, forKey: key)
-          locality = name
-        }
+      .modifier(editor.alert)
+  }
+
+  private func content(_ details: JournalVisitDetails) -> some View {
+    let v = details.visit
+    return VStack(alignment: .leading, spacing: 18) {
+      header(details).task(id: [v.latitude, v.longitude]) { await locate(v) }
+      if v.status == .pending {
+        pendingCards(details).task(id: [v.start, v.end]) { await calendar(v) }
       }
-      .task(id: store.revision) { await load() }
-      .task(id: id) {
-        PalateReporting.screen("visit")
-        PalateReporting.event("visit_viewed")
+      JournalVisitPhotos(visit: v, ids: details.ids, videos: details.videos, feedback: { feedback.show($0) }) {
+        gallery = GalleryPhoto(id: $0)
       }
-      .task(id: labelDetails ? store.revision : nil) {
-        if labelDetails { await loadLabels() }
+      notesCard(v)
+      if v.status != .pending {
+        HStack(spacing: 20) {
+          Button("Reset to Pending", systemImage: "arrow.clockwise") {
+            editor.update { try JournalWrite.reset($0, visit: v) } then: {
+              feedback.show("Visit returned to review")
+            }
+          }
+          Button("Merge Visits", systemImage: "arrow.triangle.merge") { sheet = .merge }
+        }.font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
+          .disabled(editor.saving).frame(maxWidth: .infinity)
       }
-      .task(id: visit.flatMap { $0.status == "pending" ? [$0.start, $0.end] : nil }) {
-        events = []
-        guard let v = visit, v.status == "pending", PalateCalendar.authorized else { return }
-        let candidates = await PalateCalendar.shared.records(
-          start: v.start.timeIntervalSince1970 * 1000 - 1_800_000,
-          end: v.end.timeIntervalSince1970 * 1000 + 1_800_000)
-        guard !Task.isCancelled else { return }
-        var seen = Set<String>()
-        events = candidates.filter {
-          seen.insert(CalendarTitleCleaner.cleanEventTitle($0.title).lowercased()).inserted
-        }
-      }
-      .task(id: loadedRevision) {
-        guard let revision = loadedRevision, let details,
-          details.visit.status == "pending", details.visit.restaurantID == nil,
-          let maps = try? await JournalNearby.shared.places(
-            latitude: details.visit.latitude, longitude: details.visit.longitude),
-          !maps.isEmpty, !Task.isCancelled
-        else { return }
-        let ranked = await details.includingNearby(maps)
-        if !Task.isCancelled, revision == loadedRevision { self.details = ranked }
-      }
-      .sheet(isPresented: $search) {
-        if let visit {
+      if details.unscanned > 0 || details.hasLabels { advanced(details) }
+    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+      .fullScreenCover(item: $gallery) { PhotoGalleryView(assetIDs: details.ids, initialID: $0.id) }
+      .sheet(item: $sheet) { action in
+        switch action {
+        case .merge: JournalMergeView(visit: v)
+        case .search:
           JournalPlacePicker(
-            latitude: visit.latitude, longitude: visit.longitude, calendarTitle: visit.event,
-            suggested: details?.guide
-          ) { p in
-            search = false
-            mutate(leave: true, event: "visit_confirmed") { db in
-              try JournalWrite.confirm(db, visitID: visit.id, date: visit.start, place: p)
-            }
+            latitude: v.latitude, longitude: v.longitude, calendarTitle: v.event, suggested: details.guide
+          ) { place in
+            sheet = nil
+            confirm(v, at: place)
           }
         }
       }
-      .sheet(isPresented: $merge) { if let visit { JournalMergeView(visit: visit) } }
-      .confirmationDialog(
-        "Ignore visits within 100 meters?", isPresented: $ignore, titleVisibility: .visible
-      ) {
-        Button("Ignore location", role: .destructive) {
-          if let visit { mutate(leave: true) { try JournalWrite.ignore($0, visit: visit) } }
-        }
-      } message: {
-        Text("Palate will skip pending and future visits at this location.")
-      }
-      .overlay(alignment: .bottom) {
-        if let feedback {
-          Text(feedback).font(.footnote.weight(.medium)).padding(.horizontal, 16).padding(
-            .vertical, 10
-          ).background(.regularMaterial, in: .capsule).padding(.bottom, 6).accessibilityAddTraits(
-            .isStaticText)
-        }
-      }
-      .task(id: feedback) {
-        guard feedback != nil else { return }
-        try? await Task.sleep(for: .seconds(2))
-        if !Task.isCancelled { feedback = nil }
-      }
-      .modifier(JournalErrorModifier(message: $error))
+      .confirmationDialog("Ignore visits within 100 meters?", isPresented: $ignore, titleVisibility: .visible) {
+        Button("Ignore location", role: .destructive) { editor.save { try JournalWrite.ignore($0, visit: v) } }
+      } message: { Text("Palate will skip pending and future visits at this location.") }
   }
-  private func mutate(
-    leave: Bool = false, event: String? = nil, success: String? = nil, onSave: (() -> Void)? = nil,
-    _ body: @escaping @Sendable (SQLiteConnection) throws -> Void
-  ) {
-    guard !saving else { return }
-    saving = true
-    Task {
-      defer { saving = false }
-      do {
-        try await store.database.write(body)
-        onSave?()
-        store.changed()
-        if let event { PalateReporting.event(event) }
-        if let success { feedback = success }
-        if leave { dismiss() }
-      } catch { self.error = error.localizedDescription }
+
+  private func confirm(_ visit: JournalVisit, at place: JournalPlace) {
+    editor.save(event: .visitConfirmed) {
+      try JournalWrite.confirm($0, visitID: visit.id, date: visit.start, place: place)
     }
   }
+
   private func load() async {
-    let revision = store.revision
-    guard loadedRevision != revision else { return }
-    loadFailed = false
-    let id = id
+    let revision = editor.store.revision
+    if case .ready(_, revision) = state { return }
     do {
-      let loaded = try await store.database.read { try JournalVisitDetails.load($0, id: id) }
-      try Task.checkCancellation()
-      guard revision == store.revision else { return }
-      details = loaded
-      loadedRevision = revision
+      let details = try await editor.store.database.read { [id] in try JournalVisitDetails.load($0, id: id) }
+      guard !Task.isCancelled, revision == editor.store.revision else { return }
+      guard let details else {
+        state = .missing
+        return
+      }
+      state = .ready(details, revision: revision)
+      switch initialPhoto {
+      case .asset(let id) where details.ids.contains(id): gallery = GalleryPhoto(id: id)
+      case .index(let i) where details.ids.indices.contains(i): gallery = GalleryPhoto(id: details.ids[i])
+      default: return
+      }
+      initialPhoto = nil
     } catch {
-      guard !Task.isCancelled, revision == store.revision else { return }
-      loadFailed = true
-      self.error = error.localizedDescription
+      guard !Task.isCancelled, revision == editor.store.revision else { return }
+      editor.error = error.localizedDescription
+      if case .ready = state { return }
+      state = .failed
     }
   }
-  private func loadLabels() async {
-    let visitID = id
-    do {
-      let (food, all) = try await store.database.read { db in
-        var food = [String: Double]()
-        var other = [String: Double]()
-        var foodOrder = [String]()
-        var otherOrder = [String]()
-        var foodNames = Set<String>()
-        let decoder = JSONDecoder()
-        func decode(_ row: SQLRow, _ column: String) -> [VisitLabel] {
-          guard let data = row.string(column) else { return [] }
-          return (try? decoder.decode([VisitLabel].self, from: Data(data.utf8))) ?? []
-        }
-        try db.forEach(
-          """
-          SELECT p.foodDetected,p.foodLabels,p.allLabels FROM photos p WHERE p.visitId=?
-          ORDER BY \(JournalRead.photoOrder)
-          """, [.text(visitID)]
-        ) { row in
-          try Task.checkCancellation()
-          let detected = row.int("foodDetected") == 1
-          for item in decode(row, "foodLabels") {
-            foodNames.insert(item.label.lowercased())
-            if detected {
-              if food[item.label] == nil { foodOrder.append(item.label) }
-              food[item.label] = max(food[item.label] ?? item.confidence, item.confidence)
-            }
-          }
-          for item in decode(row, "allLabels") {
-            if other[item.label] == nil { otherOrder.append(item.label) }
-            other[item.label] = max(other[item.label] ?? item.confidence, item.confidence)
-          }
-        }
-        func formatted(_ order: [String], _ values: [String: Double], limit: Int) -> [String] {
-          order.sorted { (values[$0] ?? 0) > (values[$1] ?? 0) }.prefix(limit).map {
-            "\($0) \(Int((min(1, max(0, values[$0] ?? 0)) * 100).rounded()))%"
-          }
-        }
-        return (
-          formatted(foodOrder, food, limit: 8),
-          formatted(
-            otherOrder.filter { !foodNames.contains($0.lowercased()) }, other, limit: other.count)
-        )
+
+  private func nearby(_ details: JournalVisitDetails, revision: Int) async {
+    let visit = details.visit
+    guard visit.status == .pending, visit.restaurantID == nil,
+      let maps = try? await JournalNearby.shared.places(latitude: visit.latitude, longitude: visit.longitude),
+      !maps.isEmpty, !Task.isCancelled else { return }
+    let ranked = await details.includingNearby(maps)
+    if !Task.isCancelled, revision == editor.store.revision { state = .ready(ranked, revision: revision) }
+  }
+
+  private func locate(_ visit: JournalVisit) async {
+    locality = nil
+    guard visit.name == nil, visit.suggestion == nil, visit.event == nil,
+      CLLocationCoordinate2DIsValid(.init(latitude: visit.latitude, longitude: visit.longitude)) else { return }
+    let key = "\(Locale.current.identifier)/\(visit.latitude)/\(visit.longitude)" as NSString
+    if let cached = Self.locationNames.object(forKey: key) {
+      locality = cached as String
+      return
+    }
+    let location = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
+    if let name = await JournalNearby.locality(location), !Task.isCancelled {
+      Self.locationNames.setObject(name as NSString, forKey: key)
+      locality = name
+    }
+  }
+
+  private func calendar(_ visit: JournalVisit) async {
+    events = []
+    guard PalateCalendar.authorized else { return }
+    let candidates = await PalateCalendar.shared.records(
+      start: visit.start.timeIntervalSince1970 * 1000 - 1_800_000,
+      end: visit.end.timeIntervalSince1970 * 1000 + 1_800_000)
+    guard !Task.isCancelled else { return }
+    var seen = Set<String>()
+    events = candidates.filter { seen.insert(CalendarTitleCleaner.cleanEventTitle($0.title).lowercased()).inserted }
+  }
+
+  private func header(_ details: JournalVisitDetails) -> some View {
+    let v = details.visit
+    let name = Text(v.name ?? v.suggestion ?? v.eventTitle ?? locality ?? "Unknown Location")
+      .font(.largeTitle.bold()).multilineTextAlignment(.leading)
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        badge(v.status.rawValue.capitalized, v.status.color)
+        if v.food { badge("🍽️ Food", .orange) }
       }
-      try Task.checkCancellation()
-      foodLabels = food
-      labels = all
-    } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+      if let id = v.restaurantID {
+        NavigationLink { JournalRestaurantView(id: id) } label: { name }.buttonStyle(.plain)
+      } else {
+        name
+      }
+      if let display = awardLabel(details.award) {
+        Label(display, systemImage: JournalPlace.stars(details.award) > 0 ? "star.fill" : "fork.knife")
+          .font(.subheadline).foregroundStyle(.orange)
+      }
+      Text(dateLabel(v, zone: details.timeZone ?? .current)).foregroundStyle(.secondary)
+    }
   }
 
   private func badge(_ text: String, _ color: Color) -> some View {
     Text(text).font(.caption.weight(.semibold)).foregroundStyle(color).padding(.horizontal, 9)
       .padding(.vertical, 4).background(color.opacity(0.14), in: .capsule)
   }
+
   private func awardLabel(_ text: String) -> String? {
     let count = JournalPlace.stars(text)
-    if count > 0 { return "\(count) Michelin \(count == 1 ? "Star" : "Stars")" }
+    if count > 0 { return JournalStats.countLabel(count, "Michelin Star", "Michelin Stars") }
     if text.localizedCaseInsensitiveContains("bib") { return "Bib Gourmand" }
     if text.localizedCaseInsensitiveContains("selected") { return "Michelin Selected" }
     if text.localizedCaseInsensitiveContains("green star") { return "Michelin Green Star" }
     return nil
   }
-  private func dateLabel(_ v: JournalVisit) -> String {
-    var date = Date.FormatStyle(date: .complete, time: .omitted)
-    var hour = Date.FormatStyle(date: .omitted, time: .shortened)
-    if let zone = details?.timeZone {
-      date.timeZone = zone
-      hour.timeZone = zone
-    }
-    let day = v.start.formatted(date)
-    guard !v.allDay else { return day }
-    let start = day + " · " + v.start.formatted(hour)
-    return v.start == v.end ? start : start + " – " + v.end.formatted(hour)
+
+  private func dateLabel(_ visit: JournalVisit, zone: TimeZone) -> String {
+    let day = visit.start.formatted(Date.FormatStyle(date: .complete, time: .omitted, timeZone: zone))
+    guard !visit.allDay else { return day }
+    let hour = Date.FormatStyle(date: .omitted, time: .shortened, timeZone: zone)
+    let start = day + " · " + visit.start.formatted(hour)
+    return visit.start == visit.end ? start : start + " – " + visit.end.formatted(hour)
   }
-  private func calendarCard(_ v: JournalVisit) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Label("Calendar Events at This Time", systemImage: "calendar").font(.footnote)
-        .foregroundStyle(.secondary)
-      if events.isEmpty, let event = v.event { eventLine(event, v.location) }
-      ForEach(events, id: \.id) { event in eventLine(event.title, event.location) }
-    }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
-  }
+
   private func eventLine(_ title: String, _ location: String?) -> some View {
     VStack(alignment: .leading) {
       Text(CalendarTitleCleaner.cleanEventTitle(title)).font(.headline).foregroundStyle(.blue)
@@ -403,143 +243,195 @@ private struct JournalVisitContent: View {
       }
     }
   }
-  @ViewBuilder private func pendingCards(_ details: JournalVisitDetails) -> some View {
+
+  private func pendingCards(_ details: JournalVisitDetails) -> some View {
     let v = details.visit
-    let primary = details.primary
-    let options = details.options
     let choice = details.choice(selectedID: selectedID)
-    if v.restaurantID != nil, let primary {
-      Button("Change restaurant") { search = true }.font(.footnote)
-        .accessibilityLabel("Change restaurant from \(primary.name)")
-    } else if options.places.isEmpty && primary == nil {
-      VStack(alignment: .leading, spacing: 10) {
-        Label("No Michelin match found", systemImage: "magnifyingglass").font(.subheadline)
-        Text(
-          "We couldn't find a Michelin restaurant near this location. You can search for one manually."
-        ).font(.subheadline).foregroundStyle(.secondary)
+    let places = details.options.places
+    let single = places.count <= 1 ? details.primary : nil
+    return VStack(alignment: .leading, spacing: 18) {
+      if !events.isEmpty || !(v.event ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          Label("Calendar Events at This Time", systemImage: "calendar").font(.footnote).foregroundStyle(.secondary)
+          if events.isEmpty, let event = v.event { eventLine(event, v.location) }
+          ForEach(events, id: \.id) { event in eventLine(event.title, event.location) }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
       }
-      .frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
-    } else if options.places.count <= 1, let place = primary {
-      VStack(alignment: .leading, spacing: 7) {
-        Label("Michelin Match Found", systemImage: "star.fill").font(.subheadline).foregroundStyle(
-          .green)
-        Text(place.name).font(.headline)
-        if let label = awardLabel(place.award) {
-          Text(label).font(.caption).foregroundStyle(.orange)
-        }
-        if !place.cuisine.isEmpty {
-          Text(place.cuisine).font(.footnote).foregroundStyle(.secondary)
-        }
-        Button("Not this restaurant?") { search = true }.font(.footnote).frame(
-          maxWidth: .infinity, alignment: .trailing)
-      }.padding().palateCard()
-    } else if !options.places.isEmpty {
-      VStack(alignment: .leading, spacing: 10) {
-        Label("Nearby Restaurants", systemImage: "mappin.and.ellipse").font(.subheadline)
-          .foregroundStyle(.secondary)
-        ForEach(options.places) { place in
-          Button {
-            selectedID = place.id
-          } label: {
-            HStack {
-              JournalPlaceRow(place: place)
-              Spacer()
-              Image(systemName: choice?.id == place.id ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(.blue)
+      if v.restaurantID != nil, let primary = details.primary {
+        Button("Change restaurant") { sheet = .search }.font(.footnote)
+          .accessibilityLabel("Change restaurant from \(primary.name)")
+      } else {
+        VStack(alignment: .leading, spacing: 10) {
+          if let primary = single {
+            Label("Michelin Match Found", systemImage: "star.fill").font(.subheadline).foregroundStyle(.green)
+            Text(primary.name).font(.headline)
+            if let label = awardLabel(primary.award) { Text(label).font(.caption).foregroundStyle(.orange) }
+            if !primary.cuisine.isEmpty { Text(primary.cuisine).font(.footnote).foregroundStyle(.secondary) }
+          } else if places.isEmpty {
+            Label("No Michelin match found", systemImage: "magnifyingglass").font(.subheadline)
+            Text("We couldn't find a Michelin restaurant near this location. You can search for one manually.")
+              .font(.subheadline).foregroundStyle(.secondary)
+          } else {
+            Label("Nearby Restaurants", systemImage: "mappin.and.ellipse").font(.subheadline).foregroundStyle(.secondary)
+            ForEach(places) { place in
+              Button { selectedID = place.id } label: {
+                HStack {
+                  JournalPlaceRow(place: place)
+                  Spacer()
+                  Image(systemName: choice?.id == place.id ? "checkmark.circle.fill" : "circle").foregroundStyle(.blue)
+                }
+              }.buttonStyle(.plain)
             }
-          }.buttonStyle(.plain)
-        }
-        Button("Not in the list?") { search = true }.font(.footnote).frame(
-          maxWidth: .infinity, alignment: .trailing)
-      }.padding().palateCard()
-    }
-    VStack(spacing: 11) {
-      Text(choice == nil ? "Is this a restaurant visit?" : "Confirm this restaurant?").font(
-        .subheadline
-      ).foregroundStyle(.secondary)
-      HStack(spacing: 12) {
-        Button {
-          mutate(leave: true, event: "visit_rejected") {
-            try JournalWrite.reject($0, id: v.id)
           }
-        } label: {
-          Text("Not a Visit").frame(maxWidth: .infinity)
-        }.tint(.red)
-        if let p = choice {
+          if choice != nil {
+            Button(single == nil ? "Not in the list?" : "Not this restaurant?") {
+              sheet = .search
+            }.font(.footnote).frame(maxWidth: .infinity, alignment: .trailing)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
+      }
+      VStack(spacing: 11) {
+        Text(choice == nil ? "Is this a restaurant visit?" : "Confirm this restaurant?")
+          .font(.subheadline).foregroundStyle(.secondary)
+        HStack(spacing: 12) {
           Button {
-            mutate(leave: true, event: "visit_confirmed") {
-              try JournalWrite.confirm($0, visitID: v.id, date: v.start, place: p)
-            }
-          } label: {
-            Text("Confirm").frame(maxWidth: .infinity)
-          }.tint(.green)
-        } else {
+            editor.save(event: .visitRejected) { try JournalWrite.reject($0, id: v.id) }
+          } label: { Text("Not a Visit").frame(maxWidth: .infinity) }.tint(.red)
           Button {
-            search = true
+            if let choice { confirm(v, at: choice) } else { sheet = .search }
           } label: {
-            Text("Find Restaurant").frame(maxWidth: .infinity)
-          }.tint(.gray)
-        }
-      }.buttonStyle(.borderedProminent).controlSize(.large)
-      Button {
-        ignore = true
-      } label: {
-        Label("Ignore this location", systemImage: "location.slash")
-      }.font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
-    }.disabled(saving)
+            Text(choice == nil ? "Find Restaurant" : "Confirm").frame(maxWidth: .infinity)
+          }.tint(choice == nil ? .gray : .green)
+        }.buttonStyle(.borderedProminent).controlSize(.large)
+        Button("Ignore this location", systemImage: "location.slash") { ignore = true }
+          .font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
+      }.disabled(editor.saving)
+    }
   }
-  private func notesCard(_ v: JournalVisit) -> some View {
+
+  private func notesCard(_ visit: JournalVisit) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let original = originalNotes {
-        let value = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let draft {
+        let value = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // SwiftUI can read the field once more while the keyboard dismisses.
+        let text = Binding(get: { self.draft?.text ?? draft.text }, set: { self.draft?.text = $0 })
         Label("Notes", systemImage: "note.text").font(.footnote).foregroundStyle(.orange)
-        TextField("Add notes about this visit...", text: $notes, axis: .vertical).lineLimit(4...12)
-          .disabled(saving).focused($notesFocused).padding(8).background(
-            .secondary.opacity(0.1), in: .rect(cornerRadius: 8))
+        TextField("Add notes about this visit...", text: text, axis: .vertical).lineLimit(4...12)
+          .focused($notesFocused).padding(8).background(.secondary.opacity(0.1), in: .rect(cornerRadius: 8))
         HStack {
-          Button("Cancel") { originalNotes = nil }.disabled(saving)
+          Button("Cancel") { self.draft = nil }
           Spacer()
-          Button(saving ? "Saving..." : "Save") {
-            mutate(onSave: { originalNotes = nil }) {
-              try JournalWrite.saveNotes($0, visitID: v.id, original: original, value: value)
-            }
-          }.disabled(saving || value == original)
+          Button(editor.saving ? "Saving..." : "Save") {
+            editor.update {
+              try JournalWrite.saveNotes($0, visitID: visit.id, original: draft.original, value: value)
+            } then: { self.draft = nil }
+          }.disabled(value == draft.original)
         }.buttonStyle(.bordered)
       } else {
         Button {
-          notes = v.notes
-          originalNotes = v.notes
+          draft = Draft(original: visit.notes, text: visit.notes)
           notesFocused = true
         } label: {
           VStack(alignment: .leading, spacing: 7) {
             HStack {
               Label("Notes", systemImage: "note.text").foregroundStyle(.orange)
               Spacer()
-              Label(v.notes.isEmpty ? "Add" : "Edit", systemImage: "pencil").foregroundStyle(
-                .secondary)
+              Label(visit.notes.isEmpty ? "Add" : "Edit", systemImage: "pencil").foregroundStyle(.secondary)
             }.font(.footnote)
-            if v.notes.isEmpty {
+            if visit.notes.isEmpty {
               Text("Tap to add notes about this visit...").italic().foregroundStyle(.secondary)
             } else {
-              Text(v.notes)
+              Text(visit.notes)
             }
-          }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+          }.contentShape(.rect)
         }.buttonStyle(.plain)
       }
-    }.padding().palateCard()
+    }.disabled(editor.saving).padding().palateCard()
   }
-  private func labelCard(_ title: String, _ icon: String, _ values: [String], _ tint: Color)
-    -> some View
-  {
+
+  private func advanced(_ details: JournalVisitDetails) -> some View {
+    DisclosureGroup("Advanced", isExpanded: $labelDetails) {
+      if details.unscanned > 0 {
+        VStack(alignment: .leading, spacing: 8) {
+          Label("Food Detection", systemImage: "viewfinder")
+          PhotoVisitAnalysisButton(visitID: id, canScan: details.canScan)
+          Text("\(details.unscanned) of \(details.ids.count) photos haven't been scanned for food")
+            .font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
+      }
+      if details.visit.food && !labels.food.isEmpty {
+        labelCard("Food Detected", "fork.knife", labels.food, .orange)
+      }
+      let other = labels.other
+      if !other.isEmpty {
+        Button { withAnimation { showAllLabels.toggle() } } label: {
+          VStack {
+            labelCard("All Image Labels (\(other.count))", "photo.stack", showAllLabels ? other : Array(other.prefix(5)), .purple)
+            if !showAllLabels && other.count > 5 {
+              Text("Tap to see \(other.count - 5) more labels").font(.caption).foregroundStyle(.secondary)
+            }
+          }
+        }.buttonStyle(.plain)
+      }
+    }.font(.subheadline).task(id: labelDetails ? editor.store.revision : nil) {
+      if labelDetails { await loadLabels() }
+    }
+  }
+
+  private func labelCard(_ title: String, _ icon: String, _ values: [String], _ tint: Color) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Label(title, systemImage: icon).font(.footnote).foregroundStyle(tint)
-      LazyVGrid(
-        columns: [GridItem(.adaptive(minimum: 130), alignment: .leading)], alignment: .leading
-      ) {
+      LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), alignment: .leading)], alignment: .leading) {
         ForEach(values, id: \.self) {
           Text($0).font(.caption).padding(5).background(tint.opacity(0.14), in: .capsule)
         }
       }
     }.frame(maxWidth: .infinity, alignment: .leading).padding().palateCard()
+  }
+
+  private struct Scores {
+    var order: [String] = []
+    var scores: [String: Float] = [:]
+
+    mutating func record(_ item: PhotoFoodAnalyzer.Label) {
+      if scores[item.label] == nil { order.append(item.label) }
+      scores[item.label] = max(scores[item.label, default: 0], item.confidence)
+    }
+
+    func formatted(excluding: Set<String> = [], limit: Int = .max) -> [String] {
+      order.filter { !excluding.contains($0.lowercased()) }
+        .sorted { scores[$0, default: 0] > scores[$1, default: 0] }.prefix(limit).map {
+          "\($0) \(Int((min(1, scores[$0, default: 0]) * 100).rounded()))%"
+        }
+    }
+  }
+
+  private func loadLabels() async {
+    do {
+      let result = try await editor.store.database.read { [id] db in
+        var food = Scores(), other = Scores()
+        var foodNames = Set<String>()
+        let decoder = JSONDecoder()
+        func decode(_ value: String?) -> [PhotoFoodAnalyzer.Label] {
+          guard let value else { return [] }
+          return (try? decoder.decode([PhotoFoodAnalyzer.Label].self, from: Data(value.utf8))) ?? []
+        }
+        try db.forEach(
+          "SELECT p.foodDetected,p.foodLabels,p.allLabels FROM photos p WHERE p.visitId=? ORDER BY \(JournalRead.photoOrder)",
+          [.text(id)]
+        ) { row in
+          try Task.checkCancellation()
+          let detected = row.int("foodDetected") == 1
+          for item in decode(row.string("foodLabels")) {
+            foodNames.insert(item.label.lowercased())
+            if detected { food.record(item) }
+          }
+          for item in decode(row.string("allLabels")) { other.record(item) }
+        }
+        return (food.formatted(limit: 8), other.formatted(excluding: foodNames))
+      }
+      try Task.checkCancellation()
+      labels = result
+    } catch { if !Task.isCancelled { editor.error = error.localizedDescription } }
   }
 }

@@ -1,11 +1,4 @@
-import Foundation
-
-public struct CalendarMatchingRestaurant: Equatable, Sendable {
-  public let id: String
-  public let name: String
-
-  public init(id: String, name: String) {
-    self.id = id
-    self.name = name
-  }
+struct CalendarMatchingRestaurant: Decodable, Equatable, Sendable {
+  let id: String
+  let name: String
 }

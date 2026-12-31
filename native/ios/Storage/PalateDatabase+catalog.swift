@@ -2,54 +2,33 @@ import Foundation
 
 extension PalateDatabase {
   func immutableURL(_ url: URL) throws -> String {
-    guard FileManager.default.fileExists(atPath: url.path),
-      var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-    else {
+    guard FileManager.default.fileExists(atPath: url.path) else {
       throw StorageError("Missing local database: " + url.lastPathComponent)
     }
-    components.queryItems = [
-      URLQueryItem(name: "mode", value: "ro"), URLQueryItem(name: "immutable", value: "1"),
-    ]
-    guard let uri = components.string else { throw StorageError("Invalid local database URL.") }
-    return uri
+    return url.appending(queryItems: [
+      .init(name: "mode", value: "ro"), .init(name: "immutable", value: "1"),
+    ]).absoluteString
   }
 
-  func catalogURL() throws -> URL {
-    _ = try open()
-    guard let activeCatalogURL else { throw StorageError("Michelin guide unavailable.") }
-    return activeCatalogURL
-  }
-
-  func catalogVersion() throws -> String {
-    let db = try open()
-    guard let version = try Self.installedVersion(db) else {
-      throw StorageError("Michelin guide unavailable.")
-    }
-    return version
-  }
+  func catalog() throws -> GuideRelease.Installation { try open().guide }
+  func catalogVersion() throws -> String { try catalog().receipt.version }
 
   static func installedVersion(_ db: SQLiteConnection) throws -> String? {
-    try db.first("SELECT value FROM app_metadata WHERE key='michelin_dataset_version'")?
-      .string("value")
+    try metadata(db, "michelin_dataset_version")
   }
 
   // EXISTS resolves every required column without scanning the guide at launch.
   private func attachDownloadedCatalog(_ file: URL, to db: SQLiteConnection) -> Bool {
     do {
       try db.execute("ATTACH DATABASE ? AS catalog", [.text(try immutableURL(file))])
-    } catch {
-      return false
-    }
-    do {
       guard try db.first("PRAGMA catalog.user_version")?.int("user_version") == 1,
-        try db.hasRow(
-        """
-        SELECT 1 FROM catalog.catalog_metadata WHERE key='schema_version' AND value='1'
-          AND EXISTS(SELECT id,active,name,latitude,longitude,address,location,cuisine,
-                            description,facilities_and_services,url FROM catalog.restaurants)
-          AND EXISTS(SELECT id,restaurant_id,year,distinction,green_star,price FROM catalog.restaurant_awards)
-          AND EXISTS(SELECT restaurant_id,distinction,green_star,price FROM catalog.current_listings)
-        """) else { throw GuideDelta.Failure.invalidRelease }
+        try db.hasRow("""
+          SELECT 1 FROM catalog.catalog_metadata WHERE key='schema_version' AND value='1'
+            AND EXISTS(SELECT id,active,name,latitude,longitude,address,location,cuisine,
+                              description,facilities_and_services,url FROM catalog.restaurants)
+            AND EXISTS(SELECT id,restaurant_id,year,distinction,green_star,price FROM catalog.restaurant_awards)
+            AND EXISTS(SELECT restaurant_id,distinction,green_star,price FROM catalog.current_listings)
+          """) else { throw GuideDelta.Failure.invalidRelease }
       return true
     } catch {
       try? db.execute("DETACH DATABASE catalog")
@@ -57,44 +36,45 @@ extension PalateDatabase {
     }
   }
 
-  func prepareCatalog(_ db: SQLiteConnection) throws {
+  func prepareCatalog(_ db: SQLiteConnection) throws -> GuideRelease.Installation {
     let manifest = try GuideRelease.decode(
       Data(contentsOf: resourcesURL.appendingPathComponent("michelin-catalog.json")))
     let committed = try Self.installedVersion(db)
-    var receipt = manifest.receipt()
-    var file = resourcesURL.appendingPathComponent("michelin-catalog.sqlite")
-    if let committed, committed != receipt.version, GuideRelease.isDataset(committed) {
-      let downloaded = catalogDirectory.appendingPathComponent(committed + ".sqlite")
-      let saved = try Self.receipt(db, version: committed)
-      let size = try? downloaded.resourceValues(forKeys: [.fileSizeKey]).fileSize
-      if let size, size > 0, saved?.byteLength.map({ $0 == size }) ?? true,
-        (saved?.publication ?? .distantFuture) >= (receipt.publication ?? .distantPast),
-        attachDownloadedCatalog(downloaded, to: db)
-      {
-        file = downloaded
-        receipt = .init(version: committed, publishedAt: saved?.publishedAt, byteLength: size, etag: saved?.etag)
-      }
-    }
-    let version = receipt.version
-    if version == manifest.datasetVersion {
+    let guide: GuideRelease.Installation
+    if let committed, committed != manifest.datasetVersion, GuideRelease.isDataset(committed),
+      let cached = try cachedGuide(db, version: committed, bundled: manifest.receipt())
+    {
+      guide = cached
+    } else {
+      let file = resourcesURL.appendingPathComponent("michelin-catalog.sqlite")
       try db.execute("ATTACH DATABASE ? AS catalog", [.text(try immutableURL(file))])
+      guide = .init(url: file, receipt: manifest.receipt())
     }
+    let version = guide.receipt.version
     if try committed != version || !Self.isProjected(db, version: version) {
-      try Self.project(db, receipt: receipt)
-    } else if try !Self.suggestionsCurrent(db, version: version) {
+      try Self.project(db, receipt: guide.receipt)
+    } else if try Self.metadata(db, "michelin_suggestion_version") != Self.suggestionGeneration(version) {
       try db.transaction { try Self.refreshSuggestions(db, version: version) }
     }
-    activeCatalogURL = file
+    return guide
   }
 
-  static func receipt(_ db: SQLiteConnection, version: String) throws -> GuideRelease.Receipt? {
-    guard let text = try db.first(
-      "SELECT value FROM app_metadata WHERE key='michelin_catalog_receipt'"
-    )?.string("value"),
-      let saved = try? JSONDecoder().decode(GuideRelease.Receipt.self, from: Data(text.utf8)),
-      saved.version == version
+  private func cachedGuide(_ db: SQLiteConnection, version: String, bundled: GuideRelease.Receipt)
+    throws -> GuideRelease.Installation?
+  {
+    let url = catalogDirectory.appendingPathComponent(version + ".sqlite")
+    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { return nil }
+    let saved = try Self.metadata(db, "michelin_catalog_receipt").flatMap {
+      try? JSONDecoder().decode(GuideRelease.Receipt.self, from: Data($0.utf8))
+    }
+    // Older installations can have a valid guide without a matching receipt.
+    let receipt = saved?.version == version ? saved : nil
+    guard (receipt?.byteLength ?? size) == size,
+      (receipt?.publication ?? .distantFuture) >= (bundled.publication ?? .distantPast),
+      attachDownloadedCatalog(url, to: db)
     else { return nil }
-    return saved
+    return .init(url: url, receipt: .init(
+      version: version, publishedAt: receipt?.publishedAt, byteLength: size, etag: receipt?.etag))
   }
 
   // Switch connections only after the new guide and suggestions commit together.
@@ -106,8 +86,7 @@ extension PalateDatabase {
     let candidate = try journalConnection(at: databaseURL)
     guard attachDownloadedCatalog(url, to: candidate) else { throw GuideDelta.Failure.invalidRelease }
     try Self.project(candidate, receipt: receipt)
-    connection = candidate
-    activeCatalogURL = url
+    journal = Journal(db: candidate, url: databaseURL, guide: .init(url: url, receipt: receipt))
   }
 
   private static func isProjected(_ db: SQLiteConnection, version: String) throws -> Bool {
@@ -130,22 +109,17 @@ extension PalateDatabase {
   }
 
   func recomputeSuggestions() throws -> Int {
-    let db = try open()
-    let version = try catalogVersion()
+    let journal = try open()
+    let db = journal.db
     return try db.transaction {
-      try Self.refreshSuggestions(db, version: version, force: true)
-      return try db.first("SELECT COUNT(*) AS count FROM visits WHERE status='pending'")?.int(
-        "count") ?? 0
+      try db.execute("DELETE FROM legacy_review_selections")
+      try Self.refreshSuggestions(db, version: journal.guide.receipt.version)
+      return try db.first("SELECT COUNT(*) AS count FROM visits WHERE status='pending'")?.int("count") ?? 0
     }
   }
 
   private static func suggestionGeneration(_ version: String) -> String {
     version + ":geodesic-v1-r100-r200-l5"
-  }
-
-  private static func suggestionsCurrent(_ db: SQLiteConnection, version: String) throws -> Bool {
-    try db.first("SELECT value FROM app_metadata WHERE key='michelin_suggestion_version'")?
-      .string("value") == suggestionGeneration(version)
   }
 
   // Keep the R-tree ahead of the edition lookup: searching the guide first touches every
@@ -168,10 +142,7 @@ extension PalateDatabase {
       )
       """
 
-  private static func refreshSuggestions(
-    _ db: SQLiteConnection, version: String, force: Bool = false
-  ) throws {
-    if force { try db.execute("DELETE FROM legacy_review_selections") }
+  private static func refreshSuggestions(_ db: SQLiteConnection, version: String) throws {
     let eligible =
       "v.status='pending' AND NOT EXISTS(SELECT 1 FROM legacy_review_selections saved WHERE saved.visitId=v.id)"
     try db.execute(

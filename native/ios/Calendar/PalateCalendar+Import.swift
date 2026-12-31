@@ -39,7 +39,7 @@ extension PalateCalendar {
     }
     let prepared = try Self.deduplicate(recent.filter { $0.startDateMs <= now && !excluded.contains($0.id) })
     guard !prepared.isEmpty else { return [] }
-    let names = Set(prepared.map { $0.1 })
+    let names = Set(prepared.map(\.name))
     let version = try await store.database.catalogVersion()
     let index = try await guideNames(store: store, version: version)
     let requested = names.flatMap { index[$0] ?? [] }
@@ -90,7 +90,7 @@ extension PalateCalendar {
       let json =
         try db.first(
           """
-          SELECT json_group_array(json_array(id,name)) pairs FROM (
+          SELECT json_group_array(json_object('id',id,'name',name)) pairs FROM (
             SELECT id,name FROM michelin_restaurants WHERE datasetVersion IN (?,?)
             AND typeof(id)='text' AND typeof(name)='text' ORDER BY rowid)
           """, [.text(version), .text("historical-" + version)]
@@ -121,11 +121,10 @@ extension PalateCalendar {
       return index
     }
     var index: [String: [String]] = [:]
-    for pair in try JSONDecoder().decode([[String]].self, from: source) {
+    for place in try JSONDecoder().decode([CalendarMatchingRestaurant].self, from: source) {
       try Task.checkCancellation()
-      let name = CalendarNameNormalizer.normalize(
-        CalendarTitleCleaner.stripComparisonAffixes(pair[1]))
-      index[name, default: []].append(pair[0])
+      let name = CalendarNameNormalizer.normalize(CalendarTitleCleaner.stripComparisonAffixes(place.name))
+      index[name, default: []].append(place.id)
     }
     nameIndex = (key, index)
     if let json = try? JSONEncoder().encode(index),
@@ -146,7 +145,7 @@ extension PalateCalendar {
     return a.startDateMs <= b.endDateMs + buffer && a.endDateMs >= b.startDateMs - buffer
   }
 
-  static func deduplicate(_ events: [CalendarMatchingEvent]) throws -> [(CalendarMatchingEvent, String)] {
+  static func deduplicate(_ events: [CalendarMatchingEvent]) throws -> [(event: CalendarMatchingEvent, name: String)] {
     typealias Candidate = (event: CalendarMatchingEvent, name: CalendarMatchName)
     var best: [String: Candidate] = [:]
     var distinct: [Candidate] = []

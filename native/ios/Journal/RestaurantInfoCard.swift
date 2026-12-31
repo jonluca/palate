@@ -33,10 +33,8 @@ struct RestaurantInfoCard: View {
       VStack(alignment: .leading, spacing: 4) {
         Text(place.name).font(.largeTitle.bold())
         let price = String(repeating: "$", count: max(0, min(place.price ?? 0, 5)))
-        if !place.cuisine.isEmpty || !price.isEmpty {
-          Text([place.cuisine, price].filter { !$0.isEmpty }.joined(separator: "   ·  ")).font(.subheadline)
-            .foregroundStyle(PalateStyle.secondaryText)
-        }
+        let subtitle = [place.cuisine, price].filter { !$0.isEmpty }.joined(separator: "   ·  ")
+        if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(PalateStyle.secondaryText) }
       }
       if !place.address.isEmpty {
         Button(action: place.openInMaps) { row("Address", place.address, "location.fill", .blue) }
@@ -46,19 +44,16 @@ struct RestaurantInfoCard: View {
       }
       if let url = place.websiteURL {
         Link(destination: url) {
-          row(
-            "Website",
-            place.website.replacingOccurrences(
-              of: "^https?://", with: "", options: .regularExpression), "globe", .purple)
+          let host = place.website.replacingOccurrences(of: "^https?://", with: "", options: .regularExpression)
+          row("Website", host, "globe", .purple)
         }
       }
       if !place.notes.isEmpty {
         Divider()
-        row("Notes", place.notes, "note.text", .orange)
+        row("Notes", place.notes, "note.text", .orange, text: PalateStyle.secondaryText)
       }
-      if place.address.isEmpty && place.cuisine.isEmpty && (place.price ?? 0) == 0 && place.phone.isEmpty
-        && place.website.isEmpty && place.notes.isEmpty
-      {
+      let details = [place.address, place.cuisine, place.phone, place.website, place.notes]
+      if details.allSatisfy(\.isEmpty), (place.price ?? 0) == 0 {
         Button(action: edit) {
           VStack(spacing: 8) {
             Image(systemName: "plus.circle").font(.title2)
@@ -70,15 +65,14 @@ struct RestaurantInfoCard: View {
       }
     }.frame(maxWidth: .infinity, alignment: .leading).padding(16).palateCard()
   }
-  private func row(_ label: String, _ value: String, _ icon: String, _ tint: Color) -> some View {
+  private func row(_ label: String, _ value: String, _ icon: String, _ tint: Color, text: Color? = nil) -> some View {
     HStack(spacing: 12) {
       Image(systemName: icon).font(.system(size: 14)).foregroundStyle(tint).frame(
         width: 32, height: 32
       ).background(tint.opacity(0.15), in: .circle)
       VStack(alignment: .leading, spacing: 2) {
         Text(label).font(.footnote).foregroundStyle(PalateStyle.muted)
-        Text(value).font(.subheadline).foregroundStyle(
-          label == "Notes" ? PalateStyle.secondaryText : tint)
+        Text(value).font(.subheadline).foregroundStyle(text ?? tint)
       }
     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
   }

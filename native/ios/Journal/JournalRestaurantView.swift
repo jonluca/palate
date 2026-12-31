@@ -3,14 +3,31 @@ import SwiftUI
 struct JournalRestaurantView: View {
   @Environment(PalateStore.self) private var store
   let id: String
-  @State private var place: JournalPlace?
-  @State private var guide = JournalGuideDetails()
+  private enum Sheet: Identifiable {
+    case edit, add
+    var id: Self { self }
+  }
+  private struct Restaurant: Sendable {
+    let place: JournalPlace
+    let guide: JournalGuideDetails
+    let count: Int
+
+    init?(_ db: SQLiteConnection, id: String) throws {
+      guard let place = try JournalRead.place(db, id: id) else { return nil }
+      self.place = place
+      guide = try JournalGuideDetails.load(db, id: id)
+      count = try db.first(
+        "SELECT count(*) AS n FROM visits WHERE restaurantId=? AND status='confirmed'", [.text(id)]
+      )?.int("n") ?? 0
+    }
+  }
+
+  @State private var restaurant: Restaurant?
+  @State private var sheet: Sheet?
   @State private var visits: [JournalVisit] = []
   @State private var pages = JournalPageWindow<String>()
-  @State private var edit = false
-  @State private var add = false
-  @State private var count = 0
   @State private var videos = [String: Double]()
+  private var more: Bool { visits.count < (restaurant?.count ?? 0) }
 
   private var request: JournalPageWindow<String>.Request {
     pages.request(filter: id, revision: store.revision)
@@ -19,21 +36,16 @@ struct JournalRestaurantView: View {
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 16) {
-        if let place {
-          RestaurantInfoCard(place: place) { edit = true }
-          RestaurantGuideCards(guide: guide)
+        if let restaurant {
+          RestaurantInfoCard(place: restaurant.place) { sheet = .edit }
+          RestaurantGuideCards(guide: restaurant.guide)
           HStack {
             Text("VISIT HISTORY").fontWeight(.semibold).tracking(0.5)
             Spacer()
-            Text("\(count.formatted()) \(count == 1 ? "visit" : "visits")")
-            Button {
-              add = true
-            } label: {
-              Image(systemName: "plus").font(.subheadline).foregroundStyle(PalateStyle.blue)
-                .frame(width: 28, height: 28).background(PalateStyle.blue.opacity(0.2), in: .circle)
-            }.accessibilityLabel("Add Visit")
-          }.font(.footnote).foregroundStyle(PalateStyle.muted).padding(.horizontal, 4).padding(
-            .top, 6)
+            Text(JournalStats.visitCount(restaurant.count))
+            Button("Add Visit", systemImage: "plus") { sheet = .add }
+              .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle).tint(PalateStyle.blue)
+          }.font(.footnote).foregroundStyle(PalateStyle.muted).padding(.horizontal, 4).padding(.top, 6)
           ForEach(JournalIndexedRows(values: visits)) { item in
             historyCard(item.value)
               .onAppear { requestNextPage(near: item.index) }
@@ -42,33 +54,33 @@ struct JournalRestaurantView: View {
         if pages.hasFailed(request) {
           Button("Retry loading restaurant and visits") { Task { await load(request) } }
             .buttonStyle(.bordered).frame(maxWidth: .infinity)
-        } else if pages.displayed == nil {
-          ProgressView().frame(maxWidth: .infinity)
-        } else if place == nil {
-          ContentUnavailableView("Restaurant unavailable", systemImage: "fork.knife")
-        } else if visits.count < count {
+        } else if pages.displayed == nil || more {
           ProgressView().frame(maxWidth: .infinity)
             .task(id: pages.displayed) { requestNextPage(near: visits.count) }
+        } else if restaurant == nil {
+          ContentUnavailableView("Restaurant unavailable", systemImage: "fork.knife")
         }
       }.padding(16)
     }.buttonStyle(.plain)
-      .navigationTitle(place?.name ?? "Restaurant").navigationBarTitleDisplayMode(.inline)
+      .navigationTitle(restaurant?.place.name ?? "Restaurant").navigationBarTitleDisplayMode(.inline)
       .toolbar(.visible, for: .navigationBar).toolbar(.hidden, for: .tabBar)
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            edit = true
-          } label: {
-            Image(systemName: "pencil")
-          }.disabled(place == nil).accessibilityLabel("Edit Restaurant")
+          Button("Edit Restaurant", systemImage: "pencil") { sheet = .edit }.disabled(restaurant == nil)
         }
       }
-      .sheet(isPresented: $edit) { if let place { JournalRestaurantEditView(place: place) } }
-      .sheet(isPresented: $add) { if let place { JournalAddVisitView(place: place) } }
+      .sheet(item: $sheet) { action in
+        if let place = restaurant?.place {
+          switch action {
+          case .edit: JournalRestaurantEditView(place: place)
+          case .add: JournalAddVisitView(place: place)
+          }
+        }
+      }
       .modifier(JournalPageTask(request: { request }) { await load($0) })
       .task(id: id) {
-        PalateReporting.screen("restaurant")
-        PalateReporting.event("restaurant_viewed")
+        PalateReporting.event(.screen("restaurant"))
+        PalateReporting.event(.restaurantViewed)
       }
   }
 
@@ -97,48 +109,30 @@ struct JournalRestaurantView: View {
   }
 
   private func requestNextPage(near index: Int) {
-    guard visits.count < count else { return }
+    guard more else { return }
     pages.advance(near: index, loadedCount: visits.count, request: request)
   }
 
   private func load(_ key: JournalPageWindow<String>.Request) async {
-    guard !Task.isCancelled, key == request, let token = pages.begin(key) else { return }
-    let append = pages.isAppend(key)
-    let after = append ? visits.last : nil
-    let limit = key.count - (append ? visits.count : 0)
-    let id = key.filter
-    do {
-      let (p, g, page, number, media) = try await store.database.read { db in
+    await pages.load(key, current: request) { append in
+      let after = append ? visits.last : nil
+      let limit = key.count - (append ? visits.count : 0)
+      return try await store.database.read { db in
         try Task.checkCancellation()
-        let p = append ? nil : try JournalRead.place(db, id: id)
-        let g = append ? JournalGuideDetails() : try JournalGuideDetails.load(db, id: id)
-        let page = try JournalRead.visits(
-          db, after: after, restaurantID: id, limit: limit)
-        let number =
-          append
-          ? 0
-          : try db.first(
-            "SELECT count(*) AS n FROM visits WHERE restaurantId=? AND status='confirmed'",
-            [.text(id)]
-          )?.int("n") ?? 0
-        return (p, g, page, number, try JournalReviewManifest.previewVideos(db, visits: page))
+        let info = append ? nil : try Restaurant(db, id: key.filter)
+        let page = try JournalRead.visits(db, after: after, restaurantID: key.filter, limit: limit)
+        return (info, page, try JournalReviewManifest.previewVideos(db, visits: page))
       }
-      try Task.checkCancellation()
-      guard pages.accepts(token), key == request else { return }
+    } apply: { result, append in
+      let (info, page, media) = result
       if append {
         visits += page
         videos.merge(media) { _, new in new }
       } else {
-        count = number
-        videos = media
-        place = p
-        guide = g
+        restaurant = info
         visits = page
+        videos = media
       }
-      pages.succeed(key)
-    } catch {
-      guard !Task.isCancelled, pages.accepts(token), key == request else { return }
-      pages.fail(key)
     }
   }
 }

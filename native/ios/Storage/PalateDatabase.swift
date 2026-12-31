@@ -1,11 +1,15 @@
 import Foundation
 
 actor PalateDatabase {
-  var connection: SQLiteConnection?
+  struct Journal {
+    let db: SQLiteConnection
+    let url: URL
+    let guide: GuideRelease.Installation
+  }
+  var journal: Journal?
   private let documentsURL: URL
   let resourcesURL: URL
-  private(set) var databaseURL: URL?
-  var activeCatalogURL: URL?
+  var databaseURL: URL? { journal?.url }
 
   init(documentsURL: URL? = nil, resourcesURL: URL? = nil) {
     self.documentsURL =
@@ -17,8 +21,8 @@ actor PalateDatabase {
     documentsURL.appendingPathComponent("michelin-catalog", isDirectory: true)
   }
 
-  func open() throws -> SQLiteConnection {
-    if let connection { return connection }
+  func open() throws -> Journal {
+    if let journal { return journal }
     let directory = documentsURL.appendingPathComponent("SQLite", isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let production = directory.appendingPathComponent("photo_foodie.db")
@@ -33,10 +37,9 @@ actor PalateDatabase {
     let db = try journalConnection(at: url)
     try Self.migrate(db)
     try db.execute(PalateSchema.photoExclusions)
-    try prepareCatalog(db)
-    databaseURL = url
-    connection = db
-    return db
+    let opened = Journal(db: db, url: url, guide: try prepareCatalog(db))
+    journal = opened
+    return opened
   }
 
   func journalConnection(at url: URL) throws -> SQLiteConnection {
@@ -58,21 +61,20 @@ actor PalateDatabase {
   }
 
   func read<T: Sendable>(_ body: @Sendable (SQLiteConnection) throws -> T) throws -> T {
-    try body(open())
+    try body(open().db)
   }
 
   func write<T: Sendable>(_ body: @Sendable (SQLiteConnection) throws -> T) throws -> T {
-    let db = try open()
+    let db = try open().db
     return try db.transaction { try body(db) }
   }
 
   func prepare() throws {
-    _ = try open()
-    try migratePreferences()
+    try migratePreferences(open())
   }
 
   func reset() throws {
-    let db = try open()
+    let db = try open().db
     try db.transaction {
       // Foreign keys remain enabled throughout. Keep the installed, read-only guide ready.
       for table in [
@@ -92,15 +94,10 @@ actor PalateDatabase {
         """)
       try Self.seedKeywords(db)
     }
-    let defaults = UserDefaults.standard
-    for key in Self.preferenceKeys {
-      if key == "hasCompletedOnboarding" || key == "hasCompletedInitialScan" {
-        defaults.set(false, forKey: key)
-      } else {
-        defaults.removeObject(forKey: key)
-      }
-    }
-    defaults.set(true, forKey: Self.preferencesMigratedKey)
+    for key in ExpoSnapshot.Key.allCases { UserDefaults.standard.removeObject(forKey: key.rawValue) }
+    UserDefaults.standard.set(false, forKey: "hasCompletedOnboarding")
+    UserDefaults.standard.set(false, forKey: "hasCompletedInitialScan")
+    UserDefaults.standard.set(true, forKey: Self.preferencesMigratedKey)
     try db.execute("PRAGMA wal_checkpoint(PASSIVE)")
   }
 }

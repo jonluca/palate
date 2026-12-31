@@ -5,20 +5,16 @@ enum TockReservations {
     let value: String
     init(from decoder: Decoder) throws {
       let c = try decoder.singleValueContainer()
-      if let text = try? c.decode(String.self) {
-        value = text
-      } else {
-        value = String(try c.decode(Int64.self))
-      }
+      value = try (try? c.decode(String.self)) ?? String(c.decode(Int64.self))
     }
   }
   private struct Envelope<T: Decodable>: Decodable {
-    let data: T?
+    let data: T
     let errors: [Failure]?
     struct Failure: Decodable {}
   }
   private struct Count: Decodable {
-    let reservationHistoryCount: HistoryCount?
+    let reservationHistoryCount: HistoryCount
     struct HistoryCount: Decodable { let pastBookingsCount: Int }
   }
   private struct Page: Decodable { let purchases: [Purchase] }
@@ -34,36 +30,41 @@ enum TockReservations {
     }
   }
 
+  private struct Query<Variables: Encodable>: Encodable {
+    let operationName, query: String
+    let variables: Variables
+  }
+  private struct Pagination: Encodable {
+    let offset, limit: Int
+    let selection = "PAST"
+  }
+
   private static func request<T: Decodable>(
-    _ operation: String, _ query: String, variables: [String: Any],
-    with http: ReservationHTTP, as: T.Type
+    _ query: Query<some Encodable>, with http: ReservationHTTP
   ) async throws -> T {
     let endpoint = ReservationProvider.tock.account.deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-      .appending(path: "api/graphql/" + operation)
+      .appending(path: "api/graphql/" + query.operationName)
     var request = URLRequest(url: endpoint)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
-    request.httpBody = try JSONSerialization.data(withJSONObject: [
-      "operationName": operation, "query": query, "variables": variables,
-    ])
+    request.httpBody = try JSONEncoder().encode(query)
     let (data, status) = try await http.data(request)
     guard (200..<300).contains(status),
       let envelope = try? JSONDecoder().decode(Envelope<T>.self, from: data),
-      envelope.errors?.isEmpty != false, let value = envelope.data
+      envelope.errors?.isEmpty != false
     else { throw ReservationHTTP.signIn(.tock) }
-    return value
+    return envelope.data
   }
 
   static func read(with http: ReservationHTTP) async throws -> [ProviderBooking] {
-    let count = try await request(
-      "ReservationHistoryCount",
-      "query ReservationHistoryCount { reservationHistoryCount { pastBookingsCount } }",
-      variables: [:], with: http, as: Count.self)
-    guard let total = count.reservationHistoryCount?.pastBookingsCount, total >= 0 else {
-      throw ReservationHTTP.signIn(.tock)
-    }
+    let count: Count = try await request(.init(
+      operationName: "ReservationHistoryCount",
+      query: "query ReservationHistoryCount { reservationHistoryCount { pastBookingsCount } }",
+      variables: [String: String]()), with: http)
+    let total = count.reservationHistoryCount.pastBookingsCount
+    guard total >= 0 else { throw ReservationHTTP.signIn(.tock) }
     let query = """
       query PatronReservationHistory($offset: Int!, $limit: Int!, $selection: String!) {
         purchases(offset: $offset, limit: $limit, selection: $selection) {
@@ -78,10 +79,9 @@ enum TockReservations {
     let fractional = ISO8601DateFormatter()
     fractional.formatOptions.insert(.withFractionalSeconds)
     while offset < total {
-      let page = try await request(
-        "PatronReservationHistory", query,
-        variables: ["offset": offset, "limit": min(1000, total - offset), "selection": "PAST"],
-        with: http, as: Page.self)
+      let page: Page = try await request(.init(
+        operationName: "PatronReservationHistory", query: query,
+        variables: Pagination(offset: offset, limit: min(1000, total - offset))), with: http)
       guard !page.purchases.isEmpty else {
         throw StorageError("Tock returned an incomplete reservation history. Please try again.")
       }
@@ -97,10 +97,7 @@ enum TockReservations {
           let time = purchase.ticketDateTime
         else { continue }
         let absolute = fractional.date(from: time) ?? iso.date(from: time)
-        let local =
-          absolute == nil
-          ? ReservationFields.wallDate(
-            time, patterns: ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"]) : nil
+        let local = absolute == nil ? ReservationFields.wallDate(time, from: .tock) : nil
         guard let date = absolute ?? local?.0, absolute == nil || date <= .now else { continue }
         let fallback = ReservationFields.hash(
           name + ":" + String(Int64((date.timeIntervalSince1970 * 1000).rounded())))

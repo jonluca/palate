@@ -7,19 +7,19 @@ struct JournalPlace: Identifiable, Sendable {
   var latitude: Double
   var longitude: Double
   var address: String
-  var cuisine: String
+  var cuisine = ""
   var phone: String
   var website: String
-  var notes: String
+  var notes = ""
   var price: Int?
-  let location: String
-  let award: String
-  let visitedAwardBadge: String?
-  let visitCount: Int
-  var suggestedDistance: Double?
-  var matchCount = 0
-  let lastVisit: Date?
-  let preview: [String]
+  private(set) var location = ""
+  private(set) var award = ""
+  private(set) var visitedAwardBadge: String?
+  private(set) var visitCount = 0
+  private(set) var suggestedDistance: Double?
+  private(set) var matchCount = 0
+  private(set) var lastVisit: Date?
+  private(set) var preview: [String] = []
 
   init(_ row: SQLRow) {
     id = row.string("id") ?? ""
@@ -38,8 +38,6 @@ struct JournalPlace: Identifiable, Sendable {
       let badge = Self.awardBadge(previous), badge != Self.awardBadge(award)
     {
       visitedAwardBadge = badge
-    } else {
-      visitedAwardBadge = nil
     }
     visitCount = row.int("visitCount") ?? 0
     lastVisit = row.double("lastVisit").map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -48,7 +46,7 @@ struct JournalPlace: Identifiable, Sendable {
     preview = JournalVisit.photoIDs(row)
   }
 
-  init(mapItem: MKMapItem) {
+  init(mapItem: MKMapItem, distanceFrom center: CLLocation) {
     let (coordinate, street, city) = mapItem.journalLocation
     name = mapItem.name ?? "Restaurant"
     latitude = coordinate.latitude
@@ -58,17 +56,10 @@ struct JournalPlace: Identifiable, Sendable {
       coordinate.longitude)
     id = "mapkit-\(position)-\(name.lowercased().trimmingCharacters(in:.whitespacesAndNewlines))"
     address = street ?? ""
-    cuisine = ""
     phone = mapItem.phoneNumber ?? ""
     website = mapItem.url?.absoluteString ?? ""
-    notes = ""
-    price = nil
     location = city ?? ""
-    award = ""
-    visitedAwardBadge = nil
-    visitCount = 0
-    lastVisit = nil
-    preview = []
+    suggestedDistance = center.distance(from: mapLocation)
   }
 
   var lastVisitLabel: String? {

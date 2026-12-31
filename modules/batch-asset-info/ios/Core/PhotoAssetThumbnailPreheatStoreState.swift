@@ -1,171 +1,129 @@
-public struct PhotoAssetThumbnailPreheatStoreState<
-  OwnerID: Hashable & Sendable, ScopeID: Hashable & Sendable, Asset
-> {
-  public private(set) var cacheGeneration: UInt64
-  public private(set) var activeLease: PhotoAssetThumbnailPreheatLease<OwnerID, ScopeID>?
-  public private(set) var desiredKeys: [PhotoAssetThumbnailRequestKey] = []
-  public private(set) var pendingKeys: [PhotoAssetThumbnailRequestKey] = []
-  public private(set) var activeKeys: [PhotoAssetThumbnailRequestKey] = []
+import Foundation
 
-  public var pendingAssetIdentifiers: [String] {
-    pendingKeys.map(\.assetIdentifier)
+struct PhotoAssetThumbnailPreheatStoreState<Asset> {
+  typealias Key = PhotoAssetThumbnailRequestKey
+
+  struct Lease: Equatable {
+    let ownerID: UUID
+    let scopeID: String
+    let sequence: UInt64
   }
 
-  private var nextLeaseSequence: UInt64 = 0
-  private var pendingAssetIdentifierSet: Set<String> = []
-  private var activeBindingsByKey:
-    [PhotoAssetThumbnailRequestKey: PhotoAssetThumbnailPreheatAssetBinding<Asset>] = [:]
+  enum Operation {
+    case start(Key, Asset)
+    case stop(Key, Asset)
+  }
 
-  public init(cacheGeneration: UInt64 = 0) {
+  struct Change {
+    let accepted: Bool
+    let cacheGeneration: UInt64
+    let activeLease: Lease?
+    var operations: [Operation] = []
+    var identifiersToFetch: [String] = []
+  }
+
+  private enum Load {
+    case pending, missing, active(Asset)
+  }
+
+  private var window: [(key: Key, load: Load)] = []
+  private var sequence: UInt64 = 0
+  private(set) var cacheGeneration: UInt64
+  private(set) var activeLease: Lease?
+
+  init(cacheGeneration: UInt64 = 0) {
     self.cacheGeneration = cacheGeneration
   }
 
-  /// Replaces the one active lease. A fresh sequence makes callbacks and `endLease` calls from
-  /// every previous lease harmless, including when the owner and scope values are reused.
-  public mutating func beginLease(
-    ownerID: OwnerID,
-    scopeID: ScopeID,
-    candidates: [PhotoAssetThumbnailRequestKey],
-    budget: PhotoAssetThumbnailPreheatBudget,
+  var desiredKeys: [Key] { window.map(\.key) }
+  var pendingKeys: [Key] {
+    window.compactMap { key, load in if case .pending = load { key } else { nil } }
+  }
+  var activeKeys: [Key] {
+    window.compactMap { key, load in if case .active = load { key } else { nil } }
+  }
+  var pendingAssetIdentifiers: [String] { pendingKeys.map(\.assetIdentifier) }
+
+  mutating func beginLease(
+    ownerID: UUID, scopeID: String, candidates: [Key], budget: PhotoAssetThumbnailPreheatBudget,
     availableAssetsByIdentifier: [String: Asset] = [:]
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    nextLeaseSequence &+= 1
-    activeLease = PhotoAssetThumbnailPreheatLease(
-      ownerID: ownerID,
-      scopeID: scopeID,
-      sequence: nextLeaseSequence
-    )
-
-    return apply(
-      candidates: candidates, budget: budget,
-      availableAssetsByIdentifier: availableAssetsByIdentifier, replacingLease: true)
+  ) -> Change {
+    sequence &+= 1
+    activeLease = Lease(ownerID: ownerID, scopeID: scopeID, sequence: sequence)
+    return apply(budget.select(candidates), availableAssetsByIdentifier, replacingLease: true)
   }
 
-  /// Updates only the matching active lease. Stale lease tokens cannot replace current state.
-  public mutating func updateLease(
-    _ lease: PhotoAssetThumbnailPreheatLease<OwnerID, ScopeID>,
-    candidates: [PhotoAssetThumbnailRequestKey],
-    budget: PhotoAssetThumbnailPreheatBudget,
+  mutating func updateLease(
+    _ lease: Lease, candidates: [Key], budget: PhotoAssetThumbnailPreheatBudget,
     availableAssetsByIdentifier: [String: Asset] = [:]
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    guard lease == activeLease else {
-      return makeChange(accepted: false)
-    }
-
-    return apply(
-      candidates: candidates, budget: budget,
-      availableAssetsByIdentifier: availableAssetsByIdentifier, replacingLease: false)
+  ) -> Change {
+    guard lease == activeLease else { return change(accepted: false) }
+    return apply(budget.select(candidates), availableAssetsByIdentifier, replacingLease: false)
   }
 
-  /// Ends only the matching active lease. An end arriving after replacement is a no-op.
-  public mutating func endLease(
-    _ lease: PhotoAssetThumbnailPreheatLease<OwnerID, ScopeID>
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    guard lease == activeLease else {
-      return makeChange(accepted: false)
-    }
-
-    return clear()
+  mutating func endLease(_ lease: Lease) -> Change {
+    lease == activeLease ? clear() : change(accepted: false)
   }
 
-  /// Resolves one completed asset fetch. Results are accepted only for the exact generation and
-  /// lease that initiated the fetch, and only while each identifier remains pending and desired.
-  public mutating func resolveAssetFetch(
-    identifiers: [String],
-    assetsByIdentifier: [String: Asset],
-    cacheGeneration requestedGeneration: UInt64,
-    lease: PhotoAssetThumbnailPreheatLease<OwnerID, ScopeID>
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    guard requestedGeneration == cacheGeneration, lease == activeLease else {
-      return makeChange(accepted: false)
+  mutating func resolveAssetFetch(
+    identifiers: [String], assetsByIdentifier: [String: Asset], cacheGeneration: UInt64, lease: Lease
+  ) -> Change {
+    guard cacheGeneration == self.cacheGeneration, lease == activeLease else { return change(accepted: false) }
+    var result = change()
+    let resolved = Set(identifiers)
+    for index in window.indices {
+      let (key, load) = window[index]
+      guard case .pending = load, resolved.contains(key.assetIdentifier) else { continue }
+      if let asset = assetsByIdentifier[key.assetIdentifier] {
+        window[index].load = .active(asset)
+        result.operations.append(.start(key, asset))
+      } else {
+        window[index].load = .missing
+      }
     }
-
-    let resolved = pendingAssetIdentifierSet.intersection(identifiers)
-    guard !resolved.isEmpty else { return makeChange(accepted: true) }
-    pendingAssetIdentifierSet.subtract(resolved)
-    var operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = []
-    for key in pendingKeys where resolved.contains(key.assetIdentifier) {
-      guard let asset = assetsByIdentifier[key.assetIdentifier] else { continue }
-      let binding = PhotoAssetThumbnailPreheatAssetBinding(key: key, asset: asset)
-      activeBindingsByKey[key] = binding
-      operations.append(.start(binding))
-    }
-    pendingKeys.removeAll { resolved.contains($0.assetIdentifier) }
-    activeKeys = desiredKeys.filter { activeBindingsByKey[$0] != nil }
-    return makeChange(accepted: true, operations: operations)
+    return result
   }
 
-  /// Clears lease state without changing the cache generation. The next lease still receives a
-  /// new sequence, so callbacks from the cleared lease cannot attach to it.
-  public mutating func clear() -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    let stops = activeKeys.compactMap { key in
-      activeBindingsByKey[key].map(PhotoAssetThumbnailPreheatStoreOperation.stop)
-    }
+  mutating func clear() -> Change {
     activeLease = nil
-    desiredKeys = []
-    pendingKeys = []
-    activeKeys = []
-    pendingAssetIdentifierSet = []
-    activeBindingsByKey = [:]
-    return makeChange(accepted: true, operations: stops)
+    return apply([], [:], replacingLease: true)
   }
 
-  /// Invalidate both the current lease and any fetches started before this generation.
-  public mutating func invalidateCache()
-    -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset>
-  {
+  mutating func invalidateCache() -> Change {
     cacheGeneration &+= 1
     return clear()
   }
 
-  private mutating func apply(
-    candidates: [PhotoAssetThumbnailRequestKey],
-    budget: PhotoAssetThumbnailPreheatBudget,
-    availableAssetsByIdentifier: [String: Asset],
-    replacingLease: Bool
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    // The first rendering requested for each asset wins, before applying the budget.
-    var seen = Set<String>(minimumCapacity: candidates.count)
-    let selection = PhotoAssetThumbnailPreheatPlanner.boundedSelection(
-      candidates.filter { seen.insert($0.assetIdentifier).inserted }, budget: budget)
-    desiredKeys = selection.keys
-    var operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = []
-    var reusable = availableAssetsByIdentifier
-    for key in activeKeys where replacingLease || !selection.membership.contains(key) {
-      guard let binding = activeBindingsByKey.removeValue(forKey: key) else { continue }
-      operations.append(.stop(binding))
-      if reusable[key.assetIdentifier] == nil { reusable[key.assetIdentifier] = binding.asset }
-    }
+  private mutating func apply(_ keys: [Key], _ cached: [String: Asset], replacingLease: Bool) -> Change {
+    var result = change()
+    var available = cached
+    var retained: [Key: Asset] = [:]
+    let desired = Set(keys)
+    let pending = replacingLease ? [] : Set(pendingAssetIdentifiers)
 
-    let previouslyPending = replacingLease ? [] : pendingAssetIdentifierSet
-    activeKeys.removeAll(keepingCapacity: true)
-    pendingKeys.removeAll(keepingCapacity: true)
-    pendingAssetIdentifierSet.removeAll(keepingCapacity: true)
-    var fetch: [String] = []
-    for key in desiredKeys {
-      let id = key.assetIdentifier
-      if activeBindingsByKey[key] == nil {
-        guard let asset = reusable[id] else {
-          pendingKeys.append(key)
-          pendingAssetIdentifierSet.insert(id)
-          if !previouslyPending.contains(id) { fetch.append(id) }
-          continue
-        }
-        let binding = PhotoAssetThumbnailPreheatAssetBinding(key: key, asset: asset)
-        activeBindingsByKey[key] = binding
-        operations.append(.start(binding))
+    // Stop old renderings before starting new ones, reusing already fetched assets.
+    for (key, load) in window {
+      guard case .active(let asset) = load else { continue }
+      if !replacingLease, desired.contains(key) {
+        retained[key] = asset
+      } else {
+        result.operations.append(.stop(key, asset))
+        if available[key.assetIdentifier] == nil { available[key.assetIdentifier] = asset }
       }
-      activeKeys.append(key)
     }
-    return makeChange(accepted: true, operations: operations, identifiersToFetch: fetch)
+    window = keys.map { key in
+      if let asset = retained[key] { return (key, .active(asset)) }
+      if let asset = available[key.assetIdentifier] {
+        result.operations.append(.start(key, asset))
+        return (key, .active(asset))
+      }
+      if !pending.contains(key.assetIdentifier) { result.identifiersToFetch.append(key.assetIdentifier) }
+      return (key, .pending)
+    }
+    return result
   }
 
-  private func makeChange(
-    accepted: Bool,
-    operations: [PhotoAssetThumbnailPreheatStoreOperation<Asset>] = [],
-    identifiersToFetch: [String] = []
-  ) -> PhotoAssetThumbnailPreheatStoreChange<OwnerID, ScopeID, Asset> {
-    .init(accepted: accepted, cacheGeneration: cacheGeneration, activeLease: activeLease,
-      operations: operations, identifiersToFetch: identifiersToFetch)
+  private func change(accepted: Bool = true) -> Change {
+    .init(accepted: accepted, cacheGeneration: cacheGeneration, activeLease: activeLease)
   }
 }

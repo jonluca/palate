@@ -4,10 +4,8 @@ import UIKit
 // Visible requests and preheating use the same pixel-size key.
 final class ThumbnailImageView: UIImageView {
   var onImageSize: ((CGSize) -> Void)?
-  private var id = ""
-  private var scale: CGFloat = 1
-  private var fill = true
-  private var requestSize: CGSize?
+  private var source = (id: "", scale: CGFloat(1), fill: true, size: CGSize?.none)
+  private var mode: ContentMode { source.fill ? .scaleAspectFill : .scaleAspectFit }
   private var lastSize: CGSize?
   private var key: PhotoAssetThumbnailRequestKey?
   private var request: PhotoAssetThumbnailRequestToken?
@@ -32,15 +30,11 @@ final class ThumbnailImageView: UIImageView {
   @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
   func configure(id: String, scale: CGFloat, fill: Bool, size: CGSize?) {
-    guard self.id != id || self.scale != scale || self.fill != fill || requestSize != size
-    else { return }
-    if self.id != id { stop() }
-    self.id = id
-    self.scale = scale
-    self.fill = fill
-    requestSize = size
+    guard source != (id, scale, fill, size) else { return }
+    if source.id != id { stop() }
+    source = (id, scale, fill, size)
     lastSize = nil
-    if hasImage { contentMode = fill ? .scaleAspectFill : .scaleAspectFit }
+    if hasImage { contentMode = mode }
     setNeedsLayout()
   }
 
@@ -78,9 +72,9 @@ final class ThumbnailImageView: UIImageView {
   }
 
   private func load() {
-    let size = requestSize ?? bounds.size
-    guard window != nil, !id.isEmpty, lastSize != size,
-      let next = PhotoThumbnail.key(id, size: size, scale: scale, fill: fill)
+    let size = source.size ?? bounds.size
+    guard window != nil, !source.id.isEmpty, lastSize != size,
+      let next = PhotoThumbnail.key(source.id, size: size, scale: source.scale, fill: source.fill)
     else { return }
     lastSize = size
     guard key != next else { return }
@@ -105,7 +99,7 @@ final class ThumbnailImageView: UIImageView {
           retry.reset()
         }
         hasImage = true
-        contentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        contentMode = mode
         image = result
         onImageSize?(result.size)
       case .failure(let error):

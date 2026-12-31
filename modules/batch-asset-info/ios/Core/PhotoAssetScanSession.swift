@@ -1,182 +1,98 @@
 import Foundation
 import Photos
 
+/// Retains one PhotoKit snapshot. The journal saves the token only after all pages commit.
 public final class PhotoAssetScanSession {
   public static let maximumPageSize = 5_000
+  public let changeToken: String?
+  private let assets: PHFetchResult<PHAsset>?
+  public var totalCount: Int { assets?.count ?? 0 }
 
-  private enum ExclusionSource {
-    case none
-    case identifiers([String])
-    case database(PhotoAssetDatabaseIndex)
-
-    init(databasePath: String, identifiers: [String]? = nil) throws {
-      let index = try PhotoAssetDatabaseIndex(databasePath: databasePath, identifiers: identifiers)
-      // Without exclusions, page directly from the retained PhotoKit result.
-      self = index.metricsByIdentifier.isEmpty ? .none : .database(index)
-    }
-  }
-
-  private let fetchResult: PHFetchResult<PHAsset>?
-  private let assetIndexes: [Int]?
-
-  public let libraryTotalCount: Int
-  public let excludedVisibleCount: Int
-  public let excludedPhotosWithLocation: Int
-  public let excludedSkippedAssets: Int
-
-  public var totalCount: Int {
-    assetIndexes?.count ?? libraryTotalCount
-  }
-
-  public convenience init() throws {
-    try self.init(exclusionSource: .none)
-  }
-
-  convenience init(assetIdentifiers: [String]) throws {
-    try self.init(exclusionSource: .none, assetIdentifiers: assetIdentifiers)
-  }
-
-  public convenience init(existingAssetIdentifiers: [String]) throws {
-    try self.init(
-      exclusionSource: existingAssetIdentifiers.isEmpty ? .none : .identifiers(existingAssetIdentifiers)
-    )
-  }
-
-  public convenience init(databasePath: String) throws {
-    try self.init(exclusionSource: ExclusionSource(databasePath: databasePath))
-  }
-
-  public convenience init(databasePath: String, assetIdentifiers: [String]) throws {
-    try self.init(
-      exclusionSource: ExclusionSource(databasePath: databasePath, identifiers: assetIdentifiers),
-      assetIdentifiers: assetIdentifiers)
-  }
-
-  private init(exclusionSource: ExclusionSource, assetIdentifiers: [String]? = nil) throws {
-    let authorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    guard authorizationStatus == .authorized || authorizationStatus == .limited else {
-      throw PhotoAssetScanError.photoLibraryAccessRequired(status: authorizationStatus.rawValue)
-    }
-
-    if assetIdentifiers?.isEmpty == true {
-      fetchResult = nil
-      assetIndexes = nil
-      libraryTotalCount = 0
-      excludedVisibleCount = 0
-      excludedPhotosWithLocation = 0
-      excludedSkippedAssets = 0
-      return
+  public init(serializedToken: String?) throws {
+    try Task.checkCancellation()
+    let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    guard status == .authorized || status == .limited else {
+      throw PhotoAssetScanError.photoLibraryAccessRequired(status: status.rawValue)
     }
 
     let options = PHFetchOptions()
     options.predicate = NSPredicate(
-      format: "mediaType IN %@",
-      [
-        NSNumber(value: PHAssetMediaType.image.rawValue),
-        NSNumber(value: PHAssetMediaType.video.rawValue),
-      ]
-    )
+      format: "mediaType IN %@ AND hidden == NO",
+      [PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue])
     options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
     options.includeAssetSourceTypes = .typeUserLibrary
     options.includeAllBurstAssets = false
-    options.includeHiddenAssets = false
 
-    if assetIdentifiers != nil, let mediaPredicate = options.predicate {
-      // Identifier fetches include hidden assets by default; enforce the full-library visibility rule explicitly.
-      options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-        mediaPredicate, NSPredicate(format: "hidden == NO"),
-      ])
+    let checkpoint: String?
+    let library = PHPhotoLibrary.shared()
+    // Expired or oversized history and limited access all require full reconciliation.
+    if status == .authorized, let serializedToken,
+      let delta = try? Self.changes(in: library, since: serializedToken)
+    {
+      checkpoint = delta.token
+      assets = delta.ids.isEmpty ? nil : PHAsset.fetchAssets(withLocalIdentifiers: delta.ids, options: options)
+    } else {
+      try Task.checkCancellation()
+      // Capture before the full snapshot so concurrent additions remain replayable.
+      checkpoint = status == .authorized ? try? Self.serialize(library.currentChangeToken) : nil
+      try Task.checkCancellation()
+      assets = PHAsset.fetchAssets(with: options)
     }
-
-    let fetchedAssets = assetIdentifiers.map { PHAsset.fetchAssets(withLocalIdentifiers: $0, options: options) }
-      ?? PHAsset.fetchAssets(with: options)
-    fetchResult = fetchedAssets
-    libraryTotalCount = fetchedAssets.count
-
-    let plan: PhotoAssetIncrementalScanPlan?
-    switch exclusionSource {
-    case .none:
-      plan = nil
-    case .identifiers(let existingAssetIdentifiers):
-      plan = PhotoAssetIncrementalScanPlan(
-        assetCount: fetchedAssets.count,
-        existingAssetIdentifiers: existingAssetIdentifiers,
-        assetAt: { index in
-          let asset = fetchedAssets.object(at: index)
-          return (
-            identifier: asset.localIdentifier,
-            excludedMetrics: {
-              let creationTime = asset.creationDate.map { $0.timeIntervalSince1970 * 1_000 }
-              return PhotoAssetScanStoredMetrics(
-                hasUsableCreationTime: creationTime?.isFinite == true,
-                hasValidLocation: PhotoAssetLocation(asset.location) != nil
-              )
-            }
-          )
-        }
-      )
-    case .database(let databaseIndex):
-      plan = PhotoAssetIncrementalScanPlan(
-        assetCount: fetchedAssets.count,
-        storedMetricsByIdentifier: databaseIndex.metricsByIdentifier,
-        identifierAt: { index in
-          fetchedAssets.object(at: index).localIdentifier
-        }
-      )
-    }
-    assetIndexes = plan?.unknownAssetIndexes
-    excludedVisibleCount = plan?.excludedVisibleCount ?? 0
-    excludedPhotosWithLocation = plan?.excludedPhotosWithLocation ?? 0
-    excludedSkippedAssets = plan?.excludedSkippedAssets ?? 0
+    changeToken = PHPhotoLibrary.authorizationStatus(for: .readWrite) == status ? checkpoint : nil
   }
 
-  /// An optional lookup skips metadata for saved assets. Offsets always count
-  /// examined assets, so a page can be empty and still have a following page.
-  public func page(
-    offset: Int, limit: Int, knownIdentifiers: (([String]) throws -> Set<String>)? = nil
-  ) throws -> PhotoAssetScanPage {
+  private static func changes(in library: PHPhotoLibrary, since serialized: String) throws
+    -> (ids: [String], token: String)?
+  {
+    guard let checkpoint = PhotoLibraryChangeCheckpoint.decode(
+      serialized, authorizationStatus: PHAuthorizationStatus.authorized.rawValue),
+      var token = try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: PHPersistentChangeToken.self, from: checkpoint.archive)
+    else { return nil }
+
+    var changes = PhotoLibraryAssetChanges()
+    for (index, change) in try library.fetchPersistentChanges(since: token).enumerated() {
+      try Task.checkCancellation()
+      guard index < 256 else { return nil }
+      let details = try change.changeDetails(for: .asset)
+      changes.apply(
+        inserted: details.insertedLocalIdentifiers, updated: details.updatedLocalIdentifiers,
+        deleted: details.deletedLocalIdentifiers)
+      guard changes.candidateIdentifiers.count <= maximumPageSize else { return nil }
+      token = change.changeToken
+    }
     try Task.checkCancellation()
-    guard offset >= 0, offset <= totalCount else {
+    return (Array(changes.candidateIdentifiers), try serialize(token))
+  }
+
+  private static func serialize(_ token: PHPersistentChangeToken) throws -> String {
+    let archive = try NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true)
+    return try PhotoLibraryChangeCheckpoint(
+      archive: archive, authorizationStatus: PHAuthorizationStatus.authorized.rawValue).serialized()
+  }
+
+  /// Offsets count examined assets, including those already in the journal.
+  public func page(
+    offset: Int, limit: Int, knownIdentifiers: ([String]) throws -> Set<String>
+  ) throws -> [PhotoAssetScanRecord] {
+    try Task.checkCancellation()
+    guard (0...totalCount).contains(offset) else {
       throw PhotoAssetScanError.invalidOffset(offset: offset, totalCount: totalCount)
     }
-    guard limit > 0, limit <= Self.maximumPageSize else {
+    guard (1...Self.maximumPageSize).contains(limit) else {
       throw PhotoAssetScanError.invalidLimit(limit: limit, maximum: Self.maximumPageSize)
     }
-
-    let pageCount = min(limit, totalCount - offset)
-    let endOffset = offset + pageCount
-    var assets: [PhotoAssetScanRecord] = []
-    assets.reserveCapacity(pageCount)
-
-    if pageCount > 0, let fetchResult, let knownIdentifiers {
-      try autoreleasepool {
-        let indexes = assetIndexes.map { IndexSet($0[offset..<endOffset]) }
-          ?? IndexSet(integersIn: offset..<endOffset)
-        let batch = fetchResult.objects(at: indexes)
+    guard let assets, offset < totalCount else { return [] }
+    return try autoreleasepool {
+      let end = offset + min(limit, totalCount - offset)
+      let batch = assets.objects(at: IndexSet(integersIn: offset..<end))
+      try Task.checkCancellation()
+      let identifiers = batch.map(\.localIdentifier)
+      let known = try knownIdentifiers(identifiers)
+      return try zip(batch, identifiers).compactMap { asset, id in
         try Task.checkCancellation()
-        let identifiers = batch.map(\.localIdentifier)
-        let known = try knownIdentifiers(identifiers)
-        for (asset, id) in zip(batch, identifiers) where !known.contains(id) {
-          try Task.checkCancellation()
-          assets.append(try PhotoAssetScanRecord(asset: asset, identifier: id))
-        }
-      }
-    } else if let fetchResult {
-      for index in offset..<endOffset {
-        try Task.checkCancellation()
-        let record = try autoreleasepool {
-          let assetIndex = assetIndexes?[index] ?? index
-          return try PhotoAssetScanRecord(asset: fetchResult.object(at: assetIndex))
-        }
-        assets.append(record)
+        return known.contains(id) ? nil : try PhotoAssetScanRecord(asset: asset, id: id)
       }
     }
-
-    return PhotoAssetScanPage(
-      assets: assets,
-      offset: offset,
-      nextOffset: endOffset < totalCount ? endOffset : nil,
-      totalCount: totalCount
-    )
   }
 }

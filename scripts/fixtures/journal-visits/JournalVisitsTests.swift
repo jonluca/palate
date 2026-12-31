@@ -3,7 +3,6 @@ import Foundation
 @main
 struct JournalVisitsTests {
   static func main() async throws {
-    JournalSwipeTests.run()
     let root = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let db = try SQLiteConnection(url: root.appendingPathComponent("fixture.db"))
     try checkStatements(db)
@@ -40,7 +39,7 @@ struct JournalVisitsTests {
     precondition(
       counts == [.all: 384, .confirmed: 128, .pending: 128, .rejected: 128, .food: 192])
     for (filter, expected) in counts {
-      var visits = [JournalVisitSummary]()
+      var visits = [JournalVisit]()
       while visits.count < expected {
         let page = try JournalRead.history(
           db, filter: filter, after: visits.last, limit: 64)
@@ -78,6 +77,7 @@ struct JournalVisitsTests {
     // Confirm B instead of the suggested Michelin restaurant A, then reset to pending.
     let b = try JournalRead.place(db, id: "B")!
     let c = try JournalRead.place(db, id: "C")!
+    JournalSwipeTests.run(b, c)
     let pending = try JournalVisitDetails.load(db, id: "v001")!
     precondition(pending.choice(selectedID: nil)?.id == "A" && pending.award == "3 Stars")
     try JournalWrite.confirm(db, visitID: "v001", date: pending.visit.start, place: b)

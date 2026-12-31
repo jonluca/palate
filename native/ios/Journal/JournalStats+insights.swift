@@ -5,23 +5,22 @@ extension JournalStats {
     "\(value.formatted()) \(value == 1 ? singular : plural)"
   }
 
-  static func visitCount(_ value: Int) -> String {
-    countLabel(value, "visit", "visits")
-  }
+  static func visitCount(_ value: Int) -> String { countLabel(value, "visit", "visits") }
 
-  func averagePerMonth(year: Int) -> String {
+  private func averagePerMonth(year: Int?) -> String {
     guard let start else { return "—" }
     let calendar = Calendar(identifier: .gregorian)
-    let end =
-      year > 0 && year < calendar.component(.year, from: .now)
-      ? calendar.date(from: .init(year: year, month: 12, day: 31)) ?? .now : .now
-    let months =
-      (calendar.component(.year, from: end) - calendar.component(.year, from: start)) * 12
-      + calendar.component(.month, from: end) - calendar.component(.month, from: start) + 1
-    return (Double(count) / Double(max(1, months))).formatted(
-      .number.precision(.fractionLength(0...1)))
+    func month(_ date: Date) -> Int {
+      calendar.component(.year, from: date) * 12 + calendar.component(.month, from: date)
+    }
+    let end = min(month(.now), year.map { $0 * 12 + 12 } ?? .max)
+    return (Double(count) / Double(max(1, end - month(start) + 1)))
+      .formatted(.number.precision(.fractionLength(0...1)))
   }
-  func fourthHighlight(year: Int) -> (label: String, value: String, icon: String) {
+
+  typealias Highlight = (label: String, value: String, icon: String)
+
+  func fourthHighlight(year: Int?) -> Highlight {
     if countries.count > 1 { return ("Countries", countries.count.formatted(), "globe") }
     if stars > 0 { return ("Michelin Stars", stars.formatted(), "star.fill") }
     if photos > 0 { return ("Photos", photos.formatted(), "camera.fill") }
@@ -29,32 +28,23 @@ extension JournalStats {
     if streak > 1 { return ("Day Streak", streak.formatted(), "flame.fill") }
     return ("Per Month", averagePerMonth(year: year), "calendar")
   }
-  var seasonTotals: [Ranked] {
-    let calendar = Calendar(identifier: .gregorian)
-    let names = ["Winter", "Spring", "Summer", "Fall"]
-    var totals = [Int](repeating: 0, count: 4)
-    for (date, n) in months {
-      totals[(calendar.component(.month, from: date) % 12) / 3] += n
-    }
-    return zip(names, totals).map { Ranked(label: $0.0, count: $0.1) }
-  }
 
   struct Insight {
-    let label: String, value: String, detail: String, symbol: String
-    init(_ label: String, _ value: String, _ detail: String, _ symbol: String) {
-      self.label = label
-      self.value = value
-      self.detail = detail
-      self.symbol = symbol
-    }
+    let label, value, detail, symbol: String
   }
 
-  func insightCards(year: Int) -> [Insight] {
+  func insightCards(year: Int?) -> [Insight] {
     guard count > 0 else { return [] }
-    func ratio(_ numerator: Int, _ denominator: Int, percent: Bool = false) -> String {
+    var cards = [Insight]()
+    func add(_ label: String, _ value: String, _ detail: String, _ symbol: String) {
+      cards.append(Insight(label: label, value: value, detail: detail, symbol: symbol))
+    }
+    func percent(_ n: Int, _ total: Int) -> String {
+      "\(Int((Double(n) / Double(total) * 100).rounded()))%"
+    }
+    func ratio(_ numerator: Int, _ denominator: Int) -> String {
+      // Preserve toFixed(1), including binary values just below a half.
       let n = Double(numerator) / Double(max(1, denominator))
-      if percent { return "\(Int((n * 100).rounded()))%" }
-      // Preserve toFixed(1) on the actual binary ratio, including exact half and just-below-half values.
       let scaled = n * 10
       let lower = scaled.rounded(.down)
       let residual = (-scaled).addingProduct(n, 10)
@@ -62,59 +52,33 @@ extension JournalStats {
       return (rounded / 10).formatted(.number.precision(.fractionLength(0...1)))
     }
     let spots = uniqueRestaurants
-    let returning = returningVisits
-    var cards = [Insight]()
     if spots > 0 {
-      cards.append(
-        .init(
-          "Avg visits per spot", ratio(visitsWithRestaurant, spots),
-          Self.countLabel(spots, "restaurant", "restaurants"), "fork.knife"))
-      cards.append(
-        .init(
-          "Revisit rate", ratio(returning, visitsWithRestaurant, percent: true),
-          Self.visitCount(returning) + " to favorites",
-          "arrow.triangle.2.circlepath"))
-      cards.append(
-        .init(
-          "Discovery rate", ratio(spots, visitsWithRestaurant, percent: true),
+      add("Avg visits per spot", ratio(visitsWithRestaurant, spots),
+          Self.countLabel(spots, "restaurant", "restaurants"), "fork.knife")
+      add("Revisit rate", percent(returningVisits, visitsWithRestaurant),
+          Self.visitCount(returningVisits) + " to favorites", "arrow.triangle.2.circlepath")
+      add("Discovery rate", percent(spots, visitsWithRestaurant),
           Self.countLabel(spots, "new spot", "new spots"), "safari.fill")
-      )
     }
-    cards.append(
-      .init(
-        "Michelin Guide share", ratio(guideVisits, count, percent: true),
-        Self.countLabel(guideVisits, "guide visit", "guide visits"), "star.fill"))
+    add("Michelin Guide share", percent(guideVisits, count),
+        Self.countLabel(guideVisits, "guide visit", "guide visits"), "star.fill")
     if starredVisits > 0 {
-      cards.append(
-        .init(
-          "Avg star rating", ratio(stars, starredVisits),
-          Self.countLabel(starredVisits, "starred visit", "starred visits"),
-          "sparkles"))
+      add("Avg star rating", ratio(stars, starredVisits),
+          Self.countLabel(starredVisits, "starred visit", "starred visits"), "sparkles")
     }
-    cards.append(
-      .init("Photos per visit", ratio(photos, count), Self.countLabel(photos, "photo", "photos"), "camera.fill")
-    )
-    if let top = favorite {
-      cards.append(
-        .init("Top spot share", ratio(top.count, count, percent: true), top.name, "heart.fill"))
-    }
-    let period = year > 0 ? " in \(year)" : ""
+    add("Photos per visit", ratio(photos, count), Self.countLabel(photos, "photo", "photos"), "camera.fill")
+    if let top = favorite { add("Top spot share", percent(top.count, count), top.name, "heart.fill") }
+    let period = year.map { " in \($0)" } ?? ""
     if !months.isEmpty {
-      cards.append(
-        .init("Active months", months.count.formatted(), "months with dining" + period, "calendar"))
+      add("Active months", months.count.formatted(), "months with dining" + period, "calendar")
     }
-    if !cities.isEmpty && spots > 0 {
-      cards.append(
-        .init(
-          "Restaurants per city", ratio(restaurantsWithCity, cities.count),
-          Self.countLabel(cities.count, "city", "cities"),
-          "building.2.fill"))
+    if !cities.isEmpty {
+      add("Restaurants per city", ratio(restaurantsWithCity, cities.count),
+          Self.countLabel(cities.count, "city", "cities"), "building.2.fill")
     }
     if !cards.count.isMultiple(of: 2) {
-      cards.append(
-        .init(
-          "Visits per active month", ratio(count, months.count),
-          Self.countLabel(months.count, "active month", "active months") + period, "calendar"))
+      add("Visits per active month", ratio(count, months.count),
+          Self.countLabel(months.count, "active month", "active months") + period, "calendar")
     }
     return cards
   }

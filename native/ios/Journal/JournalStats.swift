@@ -3,7 +3,7 @@ import Foundation
 struct JournalStats: Sendable {
   struct Ranked: Identifiable, Sendable {
     let label: String
-    let count: Int
+    var count: Int
     var id: String { label }
   }
   struct Destination: Identifiable, Sendable, Equatable {
@@ -32,15 +32,21 @@ struct JournalStats: Sendable {
 
   struct Year: Sendable {
     let visits, restaurantCount: Int
-    let topRestaurantID: String?
-    let topVisitCount: Int
+    let top: (id: String, name: String, visits: Int)?
+    var topRestaurantID: String? { top?.id }
   }
   private(set) var years = [Int: Year]()
   var cities = [String: Int](), countries = [String: Int](), cuisines = [String: Int]()
   private(set) var topCities = [Ranked](), topCountries = [Ranked](), topCuisines = [Ranked]()
   var months = [Date: Int](), hours = [Int: Int](), days = [Int: Int](), meals = [String: Int]()
-  var weekends = 0, photos = 0, maxPhotos = 0, streak = 0, stars = 0, green = 0
-  var mostPhotographed = "", start: Date?, streakStart: Date?, streakEnd: Date?
+  var monthlyVisits = [Int](repeating: 0, count: 12)
+  var weekends: Int { days[1, default: 0] + days[7, default: 0] }
+  var photos = 0, stars = 0, green = 0
+  var start: Date?, longestRun: (length: Int, first: Date, last: Date)?
+  var streak: Int { longestRun?.length ?? 0 }
+  private(set) var photoLeader: Ranked?
+  var mostPhotographed: String { photoLeader?.label ?? "" }
+  var maxPhotos: Int { photoLeader?.count ?? 0 }
   private(set) var guideVisits = 0, starredVisits = 0, guideRestaurants = 0
   private(set) var awards = [String: [AwardRestaurant]]()
 
@@ -73,21 +79,24 @@ struct JournalStats: Sendable {
     }
   }
 
+  enum Distinction: String, CaseIterable {
+    case three = "3 Stars", two = "2 Stars", one = "1 Star", bib = "Bib Gourmand", selected = "Selected"
+  }
+
   private struct Award {
     let stars: Int
-    let bucket: String?
+    let bucket: Distinction?
     let isGreen: Bool
 
     init(_ award: String) {
       stars = JournalPlace.stars(award)
-      if stars > 0 {
-        bucket = stars == 1 ? "1 Star" : "\(stars) Stars"
-      } else if award.localizedCaseInsensitiveContains("bib") {
-        bucket = "Bib Gourmand"
-      } else if award.localizedCaseInsensitiveContains("selected") {
-        bucket = "Selected"
-      } else {
-        bucket = nil
+      bucket = switch stars {
+      case 3: .three
+      case 2: .two
+      case 1: .one
+      case _ where award.localizedCaseInsensitiveContains("bib"): .bib
+      case _ where award.localizedCaseInsensitiveContains("selected"): .selected
+      default: nil
       }
       isGreen = award.localizedCaseInsensitiveContains("Green Star")
     }
@@ -102,12 +111,10 @@ struct JournalStats: Sendable {
     var awards = [String: Int]()
     private var fallbackAwards = [Int: String]()
 
-    mutating func record(
-      _ row: SQLRow, photoCount: Int, year: Int, fallback: () -> String
-    ) {
+    mutating func record(_ row: SQLRow, photoCount: Int, year: Int, fallback: () -> String) {
       visits += 1
       photos += photoCount
-      if let time = row.double("startTime") { lastVisit = max(lastVisit, time) }
+      lastVisit = max(lastVisit, row.double("startTime") ?? -.infinity)
       if let saved = row.string("awardAtVisit") {
         awards[saved, default: 0] += 1
       } else {
@@ -127,9 +134,17 @@ struct JournalStats: Sendable {
     }
   }
 
-  private static func ranking(_ dictionary: [String: Int]) -> [Ranked] {
-    dictionary.map { Ranked(label: $0.key, count: $0.value) }.sorted {
-      $0.count == $1.count ? $0.label < $1.label : $0.count > $1.count
+  // Keep the first spelling in restaurant ID order while counting tags case-insensitively.
+  private struct Ranking {
+    private var entries = [String: Ranked]()
+
+    mutating func add(_ label: String, _ visits: Int) {
+      entries[label.lowercased(), default: Ranked(label: label, count: 0)].count += visits
+    }
+
+    func summarize(limit: Int) -> ([String: Int], [Ranked]) {
+      let sorted = entries.values.sorted { (-$0.count, $0.label) < (-$1.count, $1.label) }
+      return (Dictionary(sorted.map { ($0.label, $0.count) }, uniquingKeysWith: +), Array(sorted.prefix(limit)))
     }
   }
 
@@ -155,9 +170,7 @@ struct JournalStats: Sendable {
       if result.count.isMultiple(of: 256) { try Task.checkCancellation() }
       var day = calendar.components(row)
       guard let y = day.year, year == nil || year == y else { return }
-      if let hour = day.hour, row.int("calendarEventIsAllDay") != 1,
-        row.string("id")?.hasPrefix("manual-") != true
-      {
+      if let hour = day.hour, row.int("calendarEventIsAllDay") != 1, row.string("id")?.hasPrefix("manual-") != true {
         result.recordHour(hour)
       }
       day.hour = nil
@@ -179,21 +192,17 @@ struct JournalStats: Sendable {
     result.summarizeRestaurants(places)
     for (year, visits) in yearCounts {
       let frequencies = yearlyPlaces[year] ?? [:]
-      let favorite = frequencies.lazy.filter { result.restaurants[$0.key] != nil }.min {
-        $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
-      }
-      result.years[year] = Year(
-        visits: visits, restaurantCount: frequencies.count,
-        topRestaurantID: favorite?.key, topVisitCount: favorite?.value ?? 0)
+      let top = frequencies.lazy.compactMap { id, visits in
+        result.restaurants[id].map { (id: id, name: $0.name, visits: visits) }
+      }.min { (-$0.visits, $0.id) < (-$1.visits, $1.id) }
+      result.years[year] = Year(visits: visits, restaurantCount: frequencies.count, top: top)
     }
     return result
   }
 
   private mutating func summarizeRestaurants(_ places: [String: Place]) {
     uniqueRestaurants = places.count
-    var cityNames = [String: String]()
-    var countryNames = [String: String]()
-    var cuisineNames = [String: String]()
+    var city = Ranking(), country = Ranking(), cuisine = Ranking()
     var awardTypes = [String: Award]()
     // Iterate in ID order so ties in yearly and overall favorites resolve the same way.
     for (id, place) in places.sorted(by: { $0.key < $1.key }) {
@@ -205,49 +214,28 @@ struct JournalStats: Sendable {
         restaurants[id] = destination
         if destination.isMapPoint { pins.append(destination) }
         if place.visits > (favorite?.count ?? 1) { favorite = destination }
-        if place.photos > maxPhotos {
-          maxPhotos = place.photos
-          mostPhotographed = name
-        }
+        if place.photos > maxPhotos { photoLeader = Ranked(label: name, count: place.photos) }
       }
       if let locality = Locality(place.location) {
         restaurantsWithCity += 1
-        let key = locality.display.lowercased()
-        let name = cityNames[key] ?? locality.display
-        cityNames[key] = name
-        cities[name, default: 0] += place.visits
-        if let country = locality.country {
-          let key = country.lowercased()
-          let name = countryNames[key] ?? country
-          countryNames[key] = name
-          countries[name, default: 0] += place.visits
-        }
+        city.add(locality.display, place.visits)
+        if let name = locality.country { country.add(name, place.visits) }
       }
       var tags = Set<String>()
       for part in place.cuisine.split(separator: ",") {
         let label = part.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = label.lowercased()
-        guard !key.isEmpty, tags.insert(key).inserted else { continue }
-        let name = cuisineNames[key] ?? label
-        cuisineNames[key] = name
-        cuisines[name, default: 0] += place.visits
+        guard !label.isEmpty, tags.insert(label.lowercased()).inserted else { continue }
+        cuisine.add(label, place.visits)
       }
-      if !place.awards.isEmpty {
-        addAwards(id: id, place: place, types: &awardTypes)
-      }
+      addAwards(id: id, place: place, types: &awardTypes)
     }
-    pins.sort {
-      if $0.count != $1.count { return $0.count > $1.count }
-      return $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name
-    }
-    topCities = Array(Self.ranking(cities).prefix(10))
-    topCountries = Array(Self.ranking(countries).prefix(5))
-    topCuisines = Array(Self.ranking(cuisines).prefix(5))
+    pins.sort { (-$0.count, $0.name, $0.id) < (-$1.count, $1.name, $1.id) }
+    (cities, topCities) = city.summarize(limit: 10)
+    (countries, topCountries) = country.summarize(limit: 5)
+    (cuisines, topCuisines) = cuisine.summarize(limit: 5)
     for bucket in awards.keys {
       awards[bucket]?.sort {
-        if $0.visitCount != $1.visitCount { return $0.visitCount > $1.visitCount }
-        if $0.lastVisit != $1.lastVisit { return $0.lastVisit > $1.lastVisit }
-        return $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name
+        (-$0.visitCount, -$0.lastVisit, $0.name, $0.id) < (-$1.visitCount, -$1.lastVisit, $1.name, $1.id)
       }
     }
   }
@@ -255,13 +243,14 @@ struct JournalStats: Sendable {
   // The same restaurant can appear at different ratings. Each visit contributes
   // stars once, while each expanded row also shows the full period's visit count.
   private mutating func addAwards(id: String, place: Place, types: inout [String: Award]) {
-    var counts = [String: Int]()
+    guard !place.awards.isEmpty else { return }
+    var counts = [Distinction: Int]()
     var isGreen = false
     for (award, count) in place.awards {
       let category = types[award] ?? Award(award)
       types[award] = category
       if let bucket = category.bucket { counts[bucket, default: 0] += count }
-      if category.isGreen { isGreen = true }
+      isGreen = isGreen || category.isGreen
       guideVisits += count
       if category.stars > 0 { starredVisits += count }
       stars += category.stars * count
@@ -271,10 +260,9 @@ struct JournalStats: Sendable {
     let city = place.location.split(separator: ",").first.map(String.init) ?? ""
     let subtitle = [place.cuisine, city].filter { !$0.isEmpty }.joined(separator: " • ")
     for (bucket, visits) in counts {
-      awards[bucket, default: []].append(
-        AwardRestaurant(
-          id: id, name: place.name ?? "Unknown restaurant", subtitle: subtitle,
-          visitCount: place.visits, visitsAtAward: visits, lastVisit: place.lastVisit))
+      awards[bucket.rawValue, default: []].append(AwardRestaurant(
+        id: id, name: place.name ?? "Unknown restaurant", subtitle: subtitle,
+        visitCount: place.visits, visitsAtAward: visits, lastVisit: place.lastVisit))
     }
   }
 }

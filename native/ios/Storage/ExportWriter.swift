@@ -11,12 +11,10 @@ final class ExportWriter {
   private var buffer = Data()
   private let dateFormatter = DateFormatter()
   private let timeFormatter = DateFormatter()
-  private let iso = ISO8601DateFormatter()
 
   init(file: FileHandle, status: Filter) {
     self.file = file
-    predicate = status == .all ? "1" : "v.status=?"
-    arguments = status == .all ? [] : [.text(status.rawValue)]
+    (predicate, arguments) = status == .all ? ("1", []) : ("v.status=?", [.text(status.rawValue)])
     dateFormatter.locale = Locale(identifier: "en_US_POSIX")
     dateFormatter.calendar = Calendar(identifier: .gregorian)
     dateFormatter.dateFormat = "yyyy-MM-dd"
@@ -24,7 +22,6 @@ final class ExportWriter {
     timeFormatter.locale = Locale(
       identifier: Locale.preferredLanguages.first ?? Locale.current.identifier)
     timeFormatter.setLocalizedDateFormatFromTemplate("jmm")
-    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
   }
 
   private func append(_ text: String) throws {
@@ -80,24 +77,27 @@ final class ExportWriter {
   }
 
   func write(_ db: SQLiteConnection, format: Format, includePhotos: Bool) throws {
-    let isJSON = format == .json
-    if isJSON {
-      let stats =
-        try db.first(
-          """
-          SELECT json_object('totalVisits',COUNT(*),'confirmedVisits',COALESCE(SUM(status='confirmed'),0),
-            'totalPhotos',COALESCE(SUM((SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id)),0),
-            'uniqueRestaurants',COUNT(DISTINCT r.id)) stats FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId WHERE \(predicate)
-          """, arguments
-        )?.string("stats") ?? "{}"
-      try append("{\"exportedAt\":\"\(iso.string(from: Date()))\",\"stats\":\(stats),\"visits\":[")
-    } else {
+    let fields: String
+    switch format {
+    case .json:
+      fields = Self.visitFields
+      let exported = Date.now.ISO8601Format(.init(includingFractionalSeconds: true))
+      let stats = try db.first(
+        """
+        SELECT json_object('totalVisits',COUNT(*),'confirmedVisits',COALESCE(SUM(status='confirmed'),0),
+          'totalPhotos',COALESCE(SUM((SELECT COUNT(*) FROM photos p WHERE p.visitId=v.id)),0),
+          'uniqueRestaurants',COUNT(DISTINCT r.id)) stats FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId WHERE \(predicate)
+        """, arguments
+      )?.string("stats") ?? "{}"
+      try append("{\"exportedAt\":\"\(exported)\",\"stats\":\(stats),\"visits\":[")
+    case .csv:
+      fields = "v.status,r.id resolvedRestaurantId,COALESCE(NULLIF(r.name,''),'Unknown') restaurantName"
       try append(
         "Visit Date,Start Time,End Time,Duration,Restaurant Name,Restaurant ID,Status,Photo Count,Latitude,Longitude,Visit ID"
       )
     }
     var first = true
-    let fields = isJSON ? Self.visitFields : "v.status,r.id resolvedRestaurantId,r.name restaurantName"
+    let photos = includePhotos ? db : nil
     try db.forEach(
       """
       SELECT v.id,v.startTime,v.endTime,v.centerLat,v.centerLon,\(fields),
@@ -107,13 +107,11 @@ final class ExportWriter {
       """, arguments
     ) { row in
       try Task.checkCancellation()
-      if isJSON && !first { try append(",") }
-      try autoreleasepool {
-        try writeVisit(row, db: db, isJSON: isJSON, includePhotos: includePhotos)
-      }
+      if format == .json && !first { try append(",") }
+      try autoreleasepool { try writeVisit(row, format: format, photos: photos) }
       first = false
     }
-    if isJSON {
+    if format == .json {
       try append("],\"restaurants\":[")
       try writeObjects(db,
         """
@@ -126,9 +124,7 @@ final class ExportWriter {
     try flush()
   }
 
-  private func writeVisit(_ row: SQLRow, db: SQLiteConnection, isJSON: Bool, includePhotos: Bool)
-    throws
-  {
+  private func writeVisit(_ row: SQLRow, format: Format, photos: SQLiteConnection?) throws {
     let startStamp = row.double("startTime") ?? 0
     let endStamp = row.double("endTime") ?? startStamp
     let start = Date(timeIntervalSince1970: startStamp / 1000)
@@ -148,7 +144,8 @@ final class ExportWriter {
     let count = row.int("exactCount") ?? 0
     let latitude = row.double("centerLat") ?? 0
     let longitude = row.double("centerLon") ?? 0
-    if isJSON {
+    switch format {
+    case .json:
       let fields = DisplayFields(
         visitDate: date, startTime: from, endTime: to, duration: duration,
         location: ["latitude": latitude, "longitude": longitude], photoCount: count)
@@ -157,20 +154,17 @@ final class ExportWriter {
       buffer.append(UInt8(ascii: ","))
       buffer.append(try encoder.encode(fields).dropFirst().dropLast())
       try append(",\"photos\":[")
-      if includePhotos { try writeObjects(db, Self.photosSQL, [.text(id)]) }
+      if let photos { try writeObjects(photos, Self.photosSQL, [.text(id)]) }
       try append("]}")
-    } else {
+    case .csv:
       let values = [
-        date, from, to, duration,
-        row.string("restaurantName").flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown",
+        date, from, to, duration, row.string("restaurantName") ?? "Unknown",
         row.string("resolvedRestaurantId") ?? "",
         row.string("status") ?? "", String(count), String(format: "%.6f", latitude),
         String(format: "%.6f", longitude), id,
       ]
-      try append(
-        "\n"
-          + values.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(
-            separator: ","))
+      let quoted = values.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+      try append("\n" + quoted.joined(separator: ","))
     }
   }
 

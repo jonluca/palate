@@ -2,17 +2,20 @@ import SwiftUI
 
 struct JournalQuickActionsView: View {
   @Environment(PalateStore.self) private var store
-  @State private var entries: [JournalReviewManifest.Entry] = []
-  @State private var labels: [String: Set<String>] = [:]
-  @State private var orderedLabels: [String] = []
-  @State private var selected = [String]()
-  @State private var threshold = 2
-  @State private var action: BulkAction?
-  @State private var targets: [JournalReviewManifest.Entry] = []
-  @State private var busy = false
-  @State private var loading = true
   @Environment(JournalToastCenter.self) private var toasts
+  private typealias Entry = JournalReviewManifest.Entry
+  @State private var snapshot: (entries: [Entry], labels: [String: Set<String>], order: [String])?
+  @State private var selected = Set<String>()
+  @State private var threshold = 2
+  @State private var confirmation: Confirmation?
+  @State private var busy = false
   @State private var error: String?
+
+  private struct Confirmation {
+    let action: BulkAction
+    let records: [Entry]
+    let message, success: String
+  }
 
   private enum BulkAction: String {
     case approve = "Auto-Approve Calendar Matches"
@@ -27,22 +30,15 @@ struct JournalQuickActionsView: View {
   }
 
   var body: some View {
+    let entries = snapshot?.entries ?? []
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
         VStack(alignment: .leading, spacing: 6) {
           Text("Quick Actions").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-          Text("Bulk operations to speed up your review process").foregroundStyle(
-            PalateStyle.secondaryText)
+          Text("Bulk operations to speed up your review process").foregroundStyle(PalateStyle.secondaryText)
         }
-        HStack(spacing: 16) {
-          icon("list.bullet.clipboard", .blue)
-          VStack(alignment: .leading) {
-            Text(loading ? "…" : entries.count.formatted()).font(.title3.bold())
-            Text("Pending visits to review").font(.footnote).foregroundStyle(
-              PalateStyle.secondaryText)
-          }
-          Spacer()
-        }.padding(16).palateCard()
+        title(snapshot?.entries.count.formatted() ?? "…", "Pending visits to review", "list.bullet.clipboard", .blue)
+          .frame(maxWidth: .infinity, alignment: .leading).padding(16).palateCard()
         let exact = entries.filter { $0.exact != nil }
         if !exact.isEmpty {
           section("Auto-Approve") {
@@ -51,18 +47,13 @@ struct JournalQuickActionsView: View {
               "checkmark.circle.fill", .green)
             VStack(alignment: .leading, spacing: 8) {
               ForEach(exact.prefix(3)) { match in
-                HStack {
-                  Image(systemName: "calendar").foregroundStyle(.green)
-                  Text(match.exact?.name ?? "").lineLimit(1)
-                  Spacer()
-                }
-                .font(.caption).padding(8).background(
-                  .white.opacity(0.05), in: .rect(cornerRadius: 8))
+                Label(match.exact?.name ?? "", systemImage: "calendar").lineLimit(1).font(.caption)
+                  .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                  .background(.white.opacity(0.05), in: .rect(cornerRadius: 8))
               }
               if exact.count > 3 {
-                Text("+\(exact.count - 3) more \(exact.count == 4 ? "match" : "matches")").font(
-                  .caption2
-                ).foregroundStyle(PalateStyle.muted)
+                Text("+\(exact.count - 3) more \(exact.count == 4 ? "match" : "matches")")
+                  .font(.caption2).foregroundStyle(PalateStyle.muted)
               }
             }
             actionRow(.approve, records: exact, caption: "Ready to auto-approve")
@@ -73,26 +64,12 @@ struct JournalQuickActionsView: View {
             "Skip Low-Photo Visits", "Mark low-photo visits as rejected", "photo.stack", .orange)
           VStack(alignment: .leading, spacing: 8) {
             Text("Minimum photos required:").font(.caption).foregroundStyle(PalateStyle.muted)
-            HStack(spacing: 8) {
+            PalateWrapLayout {
               ForEach([2, 3, 5, 10, 20], id: \.self) { n in
-                let available = entries.contains { $0.photoCount < n }
-                Button {
-                  UISelectionFeedbackGenerator().selectionChanged()
-                  threshold = n
-                } label: {
-                  Text(n.formatted()).font(.subheadline.bold()).frame(
-                    maxWidth: .infinity, minHeight: 38
-                  )
-                  .foregroundStyle(threshold == n ? Color.black : Color.primary)
-                  .background(
-                    threshold == n ? Color.orange : Color.white.opacity(0.05),
-                    in: .rect(cornerRadius: 10))
-                }.buttonStyle(.plain).disabled(!available).opacity(
-                  available || threshold == n ? 1 : 0.3
-                )
-                .accessibilityAddTraits(threshold == n ? .isSelected : [])
+                PalateFilterButton(title: n.formatted(), selected: threshold == n, tint: .orange) { threshold = n }
+                  .disabled(!entries.contains { $0.photoCount < n })
               }
-            }
+            }.sensoryFeedback(.selection, trigger: threshold)
           }
           actionRow(
             .threshold, records: entries.filter { $0.photoCount < threshold },
@@ -113,7 +90,8 @@ struct JournalQuickActionsView: View {
             .unmatched, records: entries.filter { !$0.matched },
             caption: "No Michelin restaurant nearby")
         }
-        if !labels.isEmpty {
+        if let snapshot, !snapshot.labels.isEmpty {
+          let labels = snapshot.labels
           section("Filter by Food Label") {
             title(
               "Skip by Detected Food", "Ignore visits with specific food types detected",
@@ -121,34 +99,24 @@ struct JournalQuickActionsView: View {
             VStack(alignment: .leading, spacing: 8) {
               Text("Select food labels to skip:").font(.caption).foregroundStyle(PalateStyle.muted)
               PalateWrapLayout(spacing: 6, fillWidth: false) {
-                ForEach(orderedLabels, id: \.self) { label in
-                  let active = selected.contains(label)
-                  Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    if active { selected.removeAll { $0 == label } } else { selected.append(label) }
-                  } label: {
-                    Text("\(label) (\(labels[label]?.count ?? 0))").font(.caption.weight(.medium))
-                      .padding(.horizontal, 10).padding(.vertical, 6)
-                      .foregroundStyle(active ? Color.black : Color.primary)
-                      .background(active ? Color.mint : Color.white.opacity(0.1), in: .capsule)
-                  }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+                ForEach(snapshot.order, id: \.self) { label in
+                  PalateFilterButton(
+                    title: "\(label) (\(labels[label]?.count ?? 0))", selected: selected.contains(label), tint: .mint
+                  ) { selected.formSymmetricDifference([label]) }
                 }
-              }
+              }.sensoryFeedback(.selection, trigger: selected)
             }
             let ids = selected.reduce(into: Set<String>()) { $0.formUnion(labels[$1] ?? []) }
             actionRow(
               .labels, records: entries.filter { ids.contains($0.id) },
               caption: selected.isEmpty
                 ? "Select labels above"
-                : "With \(selected.count) \(selected.count == 1 ? "label" : "labels") selected")
+                : "With \(JournalStats.countLabel(selected.count, "label", "labels")) selected")
           }
         }
         section("Danger Zone") {
           title("Skip All Pending", "Clear your entire pending queue at once", "trash", .red)
-          Button {
-            targets = entries
-            action = .all
-          } label: {
+          Button { confirm(.all, records: entries) } label: {
             Text("Skip All \(entries.count.formatted()) Visits").font(.subheadline.bold())
               .foregroundStyle(.white)
               .frame(maxWidth: .infinity, minHeight: 44).background(
@@ -167,34 +135,26 @@ struct JournalQuickActionsView: View {
     )
     .task(id: store.revision) {
       do {
-        let (rows, counts, labelOrder) = try await store.database.read { db in
-          try JournalReviewManifest.quickActions(db)
-        }
+        let data = try await store.database.read(JournalReviewManifest.quickActions)
         try Task.checkCancellation()
-        entries = rows
-        labels = counts
-        orderedLabels = labelOrder
-        selected.removeAll { counts[$0] == nil }
-        loading = false
+        snapshot = data
+        selected.formIntersection(data.labels.keys)
       } catch {
-        if !Task.isCancelled {
-          self.error = error.localizedDescription
-          loading = false
-        }
+        guard !Task.isCancelled else { return }
+        snapshot = snapshot ?? ([], [:], [])
+        self.error = error.localizedDescription
       }
     }
     .alert(
-      action?.rawValue ?? "",
-      isPresented: Binding(get: { action != nil }, set: { if !$0 { action = nil } }),
-      presenting: action
-    ) { choice in
+      confirmation?.action.rawValue ?? "",
+      isPresented: $confirmation.isPresent(),
+      presenting: confirmation
+    ) { request in
       Button("Cancel", role: .cancel) {}
-      Button(choice.button, role: choice == .approve ? nil : .destructive) {
-        apply(choice, records: targets)
+      Button(request.action.button, role: request.action == .approve ? nil : .destructive) {
+        apply(request)
       }
-    } message: { choice in
-      Text(explanation(choice))
-    }
+    } message: { Text($0.message) }
     .modifier(JournalErrorModifier(message: $error))
   }
 
@@ -212,16 +172,10 @@ struct JournalQuickActionsView: View {
     }
   }
 
-  private func icon(_ symbol: String, _ color: Color) -> some View {
-    Image(systemName: symbol).font(.title3).foregroundStyle(color).frame(width: 40, height: 40)
-      .background(color.opacity(0.14), in: .circle)
-  }
-
-  private func title(_ name: String, _ description: String, _ symbol: String, _ color: Color)
-    -> some View
-  {
+  private func title(_ name: String, _ description: String, _ symbol: String, _ color: Color) -> some View {
     HStack(spacing: 12) {
-      icon(symbol, color)
+      Image(systemName: symbol).font(.title3).foregroundStyle(color).frame(width: 40, height: 40)
+        .background(color.opacity(0.14), in: .circle)
       VStack(alignment: .leading, spacing: 3) {
         Text(name).font(.subheadline.weight(.medium))
         Text(description).font(.footnote).foregroundStyle(PalateStyle.secondaryText)
@@ -230,7 +184,7 @@ struct JournalQuickActionsView: View {
   }
 
   private func actionRow(
-    _ choice: BulkAction, records: [JournalReviewManifest.Entry], caption: String
+    _ choice: BulkAction, records: [Entry], caption: String
   ) -> some View {
     HStack {
       VStack(alignment: .leading, spacing: 3) {
@@ -238,10 +192,7 @@ struct JournalQuickActionsView: View {
         Text(caption).font(.caption2).foregroundStyle(PalateStyle.muted)
       }
       Spacer()
-      Button {
-        targets = records
-        action = choice
-      } label: {
+      Button { confirm(choice, records: records) } label: {
         Text(choice == .approve ? "Approve All" : "Skip").font(.subheadline.weight(.medium))
           .padding(.horizontal, 12).padding(.vertical, 8)
           .background(
@@ -250,26 +201,30 @@ struct JournalQuickActionsView: View {
     }.padding(12).background(.black.opacity(0.45), in: .rect(cornerRadius: 12))
   }
 
-  private func explanation(_ choice: BulkAction) -> String {
-    let n = JournalStats.visitCount(targets.count)
-    let text: String
-    switch choice {
+  private func confirm(_ choice: BulkAction, records: [Entry]) {
+    let n = JournalStats.visitCount(records.count)
+    let count = records.count.formatted()
+    let noun = records.count == 1 ? "visit" : "visits"
+    let (message, success) = switch choice {
     case .approve:
-      text = "This will confirm \(n) where the calendar event name matches a Michelin restaurant."
-    case .threshold: text = "This will skip \(n) with fewer than \(threshold) photos."
-    case .nonfood: text = "This will skip \(n) that don't appear to contain food photos."
-    case .unmatched: text = "This will skip \(n) that don't have a Michelin restaurant match."
+      ("confirm \(n) where the calendar event name matches a Michelin restaurant", "Confirmed \(n).")
+    case .threshold:
+      ("skip \(n) with fewer than \(threshold) photos", "Skipped \(n).")
+    case .nonfood:
+      ("skip \(n) that don't appear to contain food photos", "Skipped \(count) non-food \(noun).")
+    case .unmatched:
+      ("skip \(n) that don't have a Michelin restaurant match", "Skipped \(count) unmatched \(noun).")
     case .labels:
-      text =
-        "This will skip \(n) containing photos labeled: \(selected.joined(separator: ", "))."
+      ("skip \(n) containing photos labeled: \(selected.sorted().joined(separator: ", "))", "Skipped \(n).")
     case .all:
-      text =
-        "This will skip all \(n) in your pending queue."
+      ("skip all \(n) in your pending queue", "Skipped all \(count) pending visits.")
     }
-    return text + " This action cannot be undone."
+    confirmation = Confirmation(action: choice, records: records,
+      message: "This will \(message). This action cannot be undone.", success: success)
   }
 
-  private func apply(_ choice: BulkAction, records: [JournalReviewManifest.Entry]) {
+  private func apply(_ request: Confirmation) {
+    let records = request.records, choice = request.action
     guard !busy, !records.isEmpty else { return }
     busy = true
     Task {
@@ -288,17 +243,7 @@ struct JournalQuickActionsView: View {
           }
         }
         if choice == .labels { selected.removeAll() }
-        let n = records.count.formatted()
-        let noun = records.count == 1 ? "visit" : "visits"
-        let message: String
-        switch choice {
-        case .approve: message = "Confirmed \(n) \(noun)."
-        case .nonfood: message = "Skipped \(n) non-food \(noun)."
-        case .unmatched: message = "Skipped \(n) unmatched \(noun)."
-        case .all: message = "Skipped all \(n) pending visits."
-        case .labels, .threshold: message = "Skipped \(n) \(noun)."
-        }
-        toasts.show(message)
+        toasts.show(request.success)
         store.changed()
       } catch {
         toasts.show(

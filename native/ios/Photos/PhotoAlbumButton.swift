@@ -9,10 +9,8 @@ struct PhotoAlbumButton: View {
   @State private var confirm = false
 
   var body: some View {
-    Button {
+    Button(working ? "Creating..." : "Create Album", systemImage: "rectangle.stack.badge.plus") {
       confirm = true
-    } label: {
-      Label(working ? "Creating..." : "Create Album", systemImage: "rectangle.stack.badge.plus")
     }
     .disabled(working || assetIDs.isEmpty)
     .confirmationDialog("Create Album", isPresented: $confirm, titleVisibility: .visible) {
@@ -29,14 +27,9 @@ struct PhotoAlbumButton: View {
     } message: {
       Text("Create a Photos album named “\(name)” with \(assetIDs.count.formatted()) items?")
     }
-    .alert(
-      "Photo Album",
-      isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })
-    ) {
-      Button("Done") { message = nil }
-    } message: {
-      Text(message ?? "")
-    }
+    .alert("Photo Album", isPresented: $message.isPresent(), presenting: message) { _ in
+      Button("Done", role: .cancel) {}
+    } message: { Text($0) }
   }
 
   nonisolated private static func save(assetIDs: [String], name: String) async throws -> Int {
@@ -54,8 +47,7 @@ struct PhotoAlbumButton: View {
       if let album {
         PHAssetCollectionChangeRequest(for: album)?.addAssets(assets)
       } else {
-        PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: name).addAssets(
-          assets)
+        PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: name).addAssets(assets)
       }
     }
     return ids.count

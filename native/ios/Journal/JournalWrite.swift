@@ -105,7 +105,7 @@ enum JournalWrite {
   static func reset(_ db: SQLiteConnection, visit: JournalVisit) throws {
     try db.execute(
       "UPDATE visits SET status='pending',updatedAt=? WHERE id=? AND status=?",
-      [now, .text(visit.id), .text(visit.status)])
+      [now, .text(visit.id), .text(visit.status.rawValue)])
     try requireChange(db)
   }
 

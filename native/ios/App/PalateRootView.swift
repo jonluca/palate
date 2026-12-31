@@ -10,172 +10,103 @@ struct PalateRootView: View {
   @AppStorage("hasCompletedInitialScan") private var scanned = false
   @AppStorage("fastAnimations") private var fastAnimations = false
   @State private var navigation = PalateNavigation()
-  private struct Link: Hashable {
-    let path: String
-    var photo: Int?
-  }
-  @State private var path = [Link]()
-  private struct Activity: Equatable {
-    let active: Bool
-    let ready, scanned: Bool
-  }
-  var body: some View {
-    @Bindable var selection = navigation
-    // Review controls its own timings so a drag can settle even in fast mode.
-    let skipAnimations = fastAnimations && navigation.tab != .review
-    ZStack {
-      if !session.ready {
-        if let problem = session.error {
-          ContentUnavailableView {
-            Label("Couldn’t open your journal", systemImage: "externaldrive.badge.exclamationmark")
-          } description: {
-            Text(problem)
-          } actions: {
-            Button("Try Again") {
-              Task { await session.prepare() }
-            }
-          }
-        }
-      } else if !scanned {
-        if !onboarded {
-          OnboardingView { onboarded = true }
-        } else {
-          PhotoScanView { scanned = true }
-        }
-      } else {
-        TabView(selection: $selection.tab) {
-          NavigationStack(path: $path) {
-            JournalHomeView(
-              initialPage: session.initialPage, onReview: { navigation.tab = .review }
-            ).modifier(JournalTabRootVisibility()).navigationDestination(
-              for: Link.self
-            ) { link in
-              let route = link.path
-              Group {
-                if route.hasPrefix("visit/") {
-                  JournalVisitView(
-                    id: String(route.dropFirst("visit/".count)), initialPhotoIndex: link.photo)
-                } else if route.hasPrefix("restaurant/") {
-                  JournalRestaurantView(id: String(route.dropFirst("restaurant/".count)))
-                } else {
-                  destination(route)
-                }
-              }.id(link)
-            }
-          }.tabItem { Label("Restaurants", systemImage: "fork.knife") }.tag(
-            PalateNavigation.Tab.restaurants)
-          NavigationStack { JournalReviewView().modifier(JournalTabRootVisibility()) }.tabItem {
-            Label {
-              Text("Review")
-            } icon: {
-              Image(
-                systemName: navigation.tab == .review ? "checkmark.circle.fill" : "checkmark.circle"
-              ).environment(\.symbolVariants, .none)
-            }
-          }.tag(PalateNavigation.Tab.review)
-          NavigationStack { JournalStatsView().modifier(JournalTabRootVisibility()) }.tabItem {
-            Label {
-              Text("Stats")
-            } icon: {
-              Image(systemName: navigation.tab == .stats ? "chart.bar.fill" : "chart.bar")
-                .environment(\.symbolVariants, .none)
-            }
-          }.tag(PalateNavigation.Tab.stats)
-          NavigationStack { PalateSettingsView().modifier(JournalTabRootVisibility()) }.tabItem {
-            Label {
-              Text("Settings")
-            } icon: {
-              Image(systemName: navigation.tab == .settings ? "gearshape.fill" : "gearshape")
-                .environment(\.symbolVariants, .none)
-            }
-          }.tag(PalateNavigation.Tab.settings)
-        }.tint(PalateStyle.blue).onChange(of: navigation.tab, initial: true) { _, selected in
-          PalateReporting.screen(selected.rawValue)
-        }
 
+  private enum Refresh { case suspended, guide, all }
+  private var refresh: Refresh {
+    guard session.phase == .ready, session.presented, session.active else { return .suspended }
+    return scanned ? .all : .guide
+  }
+
+  var body: some View {
+    let activity = refresh
+    ZStack {
+      switch session.phase {
+      case .idle, .opening: ProgressView()
+      case .failed(let problem):
+        ContentUnavailableView {
+          Label("Couldn’t open your journal", systemImage: "externaldrive.badge.exclamationmark")
+        } description: {
+          Text(problem)
+        } actions: {
+          Button("Try Again") { Task { await session.prepare() } }
+        }
+      case .ready where scanned: tabs
+      case .ready where onboarded: PhotoScanView { scanned = true }
+      case .ready: OnboardingView { onboarded = true }
       }
     }
     .modifier(JournalReviewFeedbackOverlay())
     .environment(navigation)
     .transaction {
-      if skipAnimations {
+      // Review controls its own timings so a drag can settle even in fast mode.
+      if fastAnimations && navigation.tab != .review {
         $0.disablesAnimations = true
         $0.animation = nil
       }
     }
-    .task(
-      id: Activity(
-        active: session.presented && session.active, ready: session.ready, scanned: scanned)
-    ) {
-      guard session.ready, session.presented, session.active else {
+    .task(id: activity) {
+      guard activity != .suspended else {
         photos.suspendAutomaticRefresh()
         return
       }
-      if scanned {
+      if activity == .all {
         photos.refreshIfAuthorized(store: store)
         do { try await PalateCalendar.shared.reconcileExportsIfNeeded(store: store) } catch {
-          Logger(subsystem: "com.jonluca.palate", category: "Calendar").info(
-            "Calendar export recovery deferred.")
+          Logger(subsystem: "com.jonluca.palate", category: "Calendar").info("Calendar export recovery deferred.")
         }
       }
       guard !Task.isCancelled else { return }
       do { try await GuideUpdates.shared.refresh(store) } catch {
-        Logger(subsystem: "com.jonluca.palate", category: "Guide").info(
-          "Offline guide retained; update deferred.")
+        Logger(subsystem: "com.jonluca.palate", category: "Guide").info("Offline guide retained; update deferred.")
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
       Task { await PalateCalendar.shared.invalidate() }
     }
-    .onChange(of: session.ready && scanned ? session.request : nil, initial: true) { _, request in
-      if let request {
-        open(request.url)
-        session.request = nil
-      }
+    .onChange(of: session.phase == .ready && scanned ? session.request : nil, initial: true) { _, url in
+      guard let url else { return }
+      navigation.open(url)
+      session.request = nil
     }
   }
 
-  private func open(_ url: URL) {
-    guard let scheme = url.scheme?.lowercased(),
-      ["palate", "com.jonluca.photo-restaurant-matcher"].contains(scheme)
-    else { return }
-    let parts = [url.host].compactMap { $0 }.filter { !$0.isEmpty }
-      + url.pathComponents.filter { $0 != "/" }
-    let route = parts.joined(separator: "/")
-    if let target = PalateNavigation.Tab(rawValue: route) {
-      navigation.tab = target
-      return
+  private var tabs: some View {
+    @Bindable var selection = navigation
+    return TabView(selection: $selection.tab) {
+      NavigationStack(path: $selection.path) {
+        JournalHomeView(initialPage: session.initialPage, onReview: { navigation.tab = .review })
+          .modifier(JournalTabRootVisibility())
+          .navigationDestination(for: PalateNavigation.Route.self) { route in
+            destination(route).id(route)
+          }
+      }.tabItem { Label("Restaurants", systemImage: "fork.knife") }.tag(PalateNavigation.Tab.restaurants)
+      tab(.review, "checkmark.circle") { JournalReviewView() }
+      tab(.stats, "chart.bar") { JournalStatsView() }
+      tab(.settings, "gearshape") { PalateSettingsView() }
+    }.tint(PalateStyle.blue).onChange(of: navigation.tab, initial: true) { _, selected in
+      PalateReporting.event(.screen(selected.rawValue))
     }
-    if route.isEmpty {
-      navigation.tab = .restaurants
-      path = []
-      return
-    }
-    let known = [
-      "visits", "restaurants-map", "calendar-import", "rescan", "scan", "settings-imports",
-      "settings-advanced", "quick-actions", "resy-import", "tock-import", "opentable-import",
-    ]
-    guard known.contains(route) || (parts.count >= 2 && ["visit", "restaurant"].contains(parts[0]))
-    else { return }
-    let photo = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first {
-      $0.name == "photo"
-    }?.value.flatMap(Int.init)
-    navigation.tab = .restaurants
-    path = [Link(path: route, photo: photo)]
   }
 
-  @ViewBuilder private func destination(_ route: String) -> some View {
+  private func tab(_ tab: PalateNavigation.Tab, _ icon: String, @ViewBuilder content: () -> some View) -> some View {
+    NavigationStack { content().modifier(JournalTabRootVisibility()) }.tabItem {
+      Label(tab.rawValue.capitalized, systemImage: navigation.tab == tab ? icon + ".fill" : icon)
+        .environment(\.symbolVariants, .none)
+    }.tag(tab)
+  }
+
+  @ViewBuilder private func destination(_ route: PalateNavigation.Route) -> some View {
     switch route {
-    case "visits": JournalVisitsView()
-    case "restaurants-map": JournalMapView()
-    case "calendar-import": CalendarImportView()
-    case "rescan", "scan": PhotoScanView()
-    case "settings-advanced": AdvancedSettingsView()
-    case "quick-actions": JournalQuickActionsView()
-    case "resy-import": ProviderReviewView(provider: .resy)
-    case "tock-import": ProviderReviewView(provider: .tock)
-    case "opentable-import": ProviderReviewView(provider: .openTable)
-    default: ProviderImportsView()
+    case .visit(let id, let photo): JournalVisitView(id: id, initialPhotoIndex: photo)
+    case .restaurant(let id): JournalRestaurantView(id: id)
+    case .visits: JournalVisitsView()
+    case .map: JournalMapView()
+    case .calendar: CalendarImportView()
+    case .scan: PhotoScanView()
+    case .advanced: AdvancedSettingsView()
+    case .quickActions: JournalQuickActionsView()
+    case .provider(let provider): ProviderReviewView(provider: provider)
+    case .imports: ProviderImportsView()
     }
   }
 }

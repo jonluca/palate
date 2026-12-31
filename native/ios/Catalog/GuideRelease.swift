@@ -7,6 +7,11 @@ struct GuideRelease: Decodable, Sendable {
     let sha256, url: String
   }
 
+  struct Installation {
+    let url: URL
+    let receipt: Receipt
+  }
+
   struct Receipt: Codable {
     let version: String
     let publishedAt: String?

@@ -1,23 +1,10 @@
-import Foundation
+import Photos
 
 public enum PhotoAssetScanError: LocalizedError, Sendable {
   case photoLibraryAccessRequired(status: Int)
   case invalidOffset(offset: Int, totalCount: Int)
   case invalidLimit(limit: Int, maximum: Int)
-  case unsupportedMediaType(id: String, mediaType: PhotoAssetMediaType)
-
-  public var code: String {
-    switch self {
-    case .photoLibraryAccessRequired:
-      return "ERR_PHOTO_LIBRARY_ACCESS_REQUIRED"
-    case .invalidOffset:
-      return "ERR_ASSET_SCAN_INVALID_OFFSET"
-    case .invalidLimit:
-      return "ERR_ASSET_SCAN_INVALID_LIMIT"
-    case .unsupportedMediaType:
-      return "ERR_ASSET_SCAN_UNSUPPORTED_MEDIA_TYPE"
-    }
-  }
+  case unsupportedMediaType(id: String, mediaType: PHAssetMediaType)
 
   public var errorDescription: String? {
     switch self {

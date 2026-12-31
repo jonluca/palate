@@ -40,7 +40,6 @@ enum JournalStatsTests {
 
   private static func checkAwardChanges(_ db: SQLiteConnection) throws {
     try db.execute("SAVEPOINT award_changes")
-    defer { try! db.script("ROLLBACK TO award_changes; RELEASE award_changes;") }
     try db.script(
       """
       UPDATE photos SET visitId=NULL;
@@ -103,5 +102,6 @@ enum JournalStatsTests {
     precondition(historical.stars == 6 && historical.guideVisits == 3)
     precondition(historical.awards["2 Stars"]?.first?.visitCount == 4)
     precondition(historical.awards["2 Stars"]?.first?.visitsAtAward == 3)
+    try db.script("ROLLBACK TO award_changes; RELEASE award_changes;")
   }
 }

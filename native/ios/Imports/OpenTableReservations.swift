@@ -4,22 +4,15 @@ enum OpenTableReservations {
   private struct Card: Sendable {
     let detail: URL
     let sourceID: String
-    let restaurantID, name, dateText, status: String?
+    let restaurantID, name, dateText: String?
+    let canceled: Bool
     let seats: Int?
   }
   private struct Page {
     let cards: [Card]
     let hasNext: Bool
   }
-  private static let month =
-    #"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"#
-
-  private static let dateSpan = try? NSRegularExpression(
-    pattern: #"^(\d+)\s*("# + month + #".+)$"#, options: .caseInsensitive)
-  private static let dayPattern = try? NSRegularExpression(
-    pattern: #"\b"# + month + #"\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?\b"#, options: .caseInsensitive)
-  private static let timePattern = try? NSRegularExpression(
-    pattern: #"\b(\d{1,2})(?::(\d{2}))?\s*([AP])\.?M\.?"#, options: .caseInsensitive)
+  private static let provider = ReservationProvider.openTable
 
   private static func dashboard(_ data: Data, firstPage: Bool) throws -> Page {
     let doc = try ReservationHTML(data)
@@ -33,9 +26,8 @@ enum OpenTableReservations {
       if invite && !firstPage { continue }
       for link in doc.nodes("../descendant::a[@href]", at: heading) {
         guard let href = doc.attribute("href", on: link),
-          let url = URL(string: href, relativeTo: ReservationProvider.openTable.account)?
-            .absoluteURL,
-          ReservationProvider.openTable.accepts(url), url.path == "/booking/view"
+          let url = URL(string: href, relativeTo: provider.account)?.absoluteURL,
+          provider.accepts(url), url.path == "/booking/view"
         else { continue }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems ?? []
         func item(_ name: String) -> String? { query.first(where: { $0.name == name })?.value }
@@ -45,13 +37,14 @@ enum OpenTableReservations {
         let spans = doc.nodes(".//span", at: link).compactMap(doc.text)
         let name =
           doc.attribute("alt", on: doc.nodes(".//img[@alt]", at: link).first) ?? spans.first
-        let date = spans.lazy.compactMap { ReservationFields.captures(dateSpan, $0) }.first
+        let date = spans.lazy.compactMap {
+          $0.wholeMatch(of: /(?i)(?<seats>\d+)\s*(?<date>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec).+)/)
+        }.first
         result.append(
           .init(
-            detail: url, sourceID: id, restaurantID: item("rid"), name: name, dateText: date?[2],
-            status: spans.first(where: canceled)
-              ?? spans.first { $0.localizedCaseInsensitiveContains("reservation") },
-            seats: date.flatMap { Int($0[1]) }))
+            detail: url, sourceID: id, restaurantID: item("rid"), name: name, dateText: date.map { String($0.date) },
+            canceled: spans.contains(where: canceled),
+            seats: date.flatMap { Int($0.seats) }))
       }
     }
     guard recognized else { throw ReservationHTTP.signIn(.openTable) }
@@ -83,29 +76,25 @@ enum OpenTableReservations {
       throw ReservationHTTP.signIn(.openTable)
     }
     let detail = field("reservation-date-time")
-    let states = [field("reservation-state"), card.status].compactMap { $0 }
-    guard !states.contains(where: canceled), let name = field("restaurant-name") ?? card.name,
+    guard !card.canceled, field("reservation-state").map(canceled) != true,
+      let name = field("restaurant-name") ?? card.name,
       !name.isEmpty
     else { return nil }
     let dateText = card.dateText ?? detail ?? ""
-    guard let day = ReservationFields.captures(dayPattern, dateText) else { return nil }
-    let year = day[3].isEmpty ? String(Calendar(identifier: .gregorian).component(.year, from: .now)) : day[3]
-    let time = ReservationFields.captures(timePattern, detail ?? dateText)
-    let clock =
-      time.map { $0[1] + ":" + ($0[2].isEmpty ? "00" : $0[2]) + " " + $0[3].uppercased() + "M" }
-      ?? "12:00 AM"
-    let dayText = day[1].prefix(3) + " " + day[2] + " " + year + " " + clock
-    guard let (date, local) = ReservationFields.wallDate(dayText, patterns: ["MMM d yyyy h:mm a"]),
-      date <= .now.addingTimeInterval(86400)
-    else { return nil }
+    let dayPattern = /(?i)\b(?<month>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?<day>\d{1,2})(?:,?\s+(?<year>\d{4}))?\b/
+    guard let day = dateText.firstMatch(of: dayPattern) else { return nil }
+    let year = day.year.map(String.init) ?? String(Calendar(identifier: .gregorian).component(.year, from: .now))
+    let time = (detail ?? dateText).firstMatch(of: /(?i)\b(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<period>[AP])\.?M\.?/)
+    let clock = time.map { "\($0.hour):\($0.minute ?? "00") \($0.period.uppercased())M" } ?? "12:00 AM"
+    let text = "\(day.month.prefix(3)) \(day.day) \(year) \(clock)"
+    guard let (date, local) = ReservationFields.wallDate(text, from: .openTable),
+          date <= .now.addingTimeInterval(86400) else { return nil }
     let seats = field("reservation-party-size").flatMap { Int($0.prefix(while: \.isNumber)) } ?? card.seats
     let restaurant = card.restaurantID ?? ReservationFields.hash(name + ":null:null")
     let profile = doc.flatMap { doc in
       doc.nodes("//a[@href]").lazy.compactMap { doc.attribute("href", on: $0) }
-        .compactMap {
-          URL(string: $0, relativeTo: ReservationProvider.openTable.account)?.absoluteURL
-        }
-        .first { ReservationProvider.openTable.accepts($0) && $0.path.hasPrefix("/r/") }
+        .compactMap { URL(string: $0, relativeTo: provider.account)?.absoluteURL }
+        .first { provider.accepts($0) && $0.path.hasPrefix("/r/") }
     }
     return ReservationFields.booking(
       provider: .openTable, name: name, sourceID: card.sourceID, venueID: restaurant,
@@ -117,7 +106,7 @@ enum OpenTableReservations {
     var cards: [Card] = []
     var seen = Set<String>()
     while true {
-      let url = ReservationProvider.openTable.account.appending(queryItems: [
+      let url = provider.account.appending(queryItems: [
         .init(name: "page", value: String(count)), .init(name: "pageSize", value: "200"),
       ])
       try Task.checkCancellation()
@@ -134,23 +123,10 @@ enum OpenTableReservations {
       }
       count += 1
     }
-    return try await withThrowingTaskGroup(of: ProviderBooking?.self) { group in
-      var remaining = cards.makeIterator()
-      func enqueue(_ card: Card) {
-        group.addTask {
-          let (data, status) = try await http.data(URLRequest(url: card.detail))
-          // An expired detail link can still be imported using its dashboard card.
-          let detail = (200..<300).contains(status) ? data : nil
-          return try parse(card, detail)
-        }
-      }
-      for _ in 0..<4 { if let item = remaining.next() { enqueue(item) } }
-      var bookings: [ProviderBooking] = []
-      while let result = try await group.next() {
-        if let result { bookings.append(result) }
-        if let item = remaining.next() { enqueue(item) }
-      }
-      return bookings
+    return try await ReservationHistory.lookUp(cards) { card in
+      let (data, status) = try await http.data(URLRequest(url: card.detail))
+      // An expired detail link can still be imported using its dashboard card.
+      return try parse(card, (200..<300).contains(status) ? data : nil)
     }
   }
 }

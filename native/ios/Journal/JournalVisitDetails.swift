@@ -26,7 +26,7 @@ struct JournalVisitDetails: Sendable {
 
   // Match titles only when new places arrive, never while rendering or typing notes.
   @concurrent func includingNearby(_ maps: [JournalPlace]) async -> Self {
-    guard !maps.isEmpty, visit.status == "pending", visit.restaurantID == nil else { return self }
+    guard !maps.isEmpty, visit.status == .pending, visit.restaurantID == nil else { return self }
     var details = self
     details.options = JournalNearby.options(guide: guide, maps: maps, visit: visit)
     return details
@@ -38,11 +38,11 @@ struct JournalVisitDetails: Sendable {
       return nil
     }
     let visit = JournalVisit(row)
-    let restaurantID = visit.restaurantID ?? (visit.status == "confirmed" ? nil : visit.suggestedID)
+    let restaurantID = visit.restaurantID ?? (visit.status == .confirmed ? nil : visit.suggestedID)
     let primary = try restaurantID.flatMap { try JournalRead.place(db, id: $0) }
     var guide = [JournalPlace]()
     var options = JournalNearby.Options(places: [], recommended: nil)
-    if visit.status == "pending" {
+    if visit.status == .pending {
       guide = try JournalReviewManifest.suggestions(db, ids: [id])[id] ?? []
       if visit.restaurantID == nil {
         if let primary, !guide.contains(where: { $0.id == primary.id }) {

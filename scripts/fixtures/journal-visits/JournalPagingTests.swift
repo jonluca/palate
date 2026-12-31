@@ -79,7 +79,7 @@ enum JournalPagingTests {
       preconditionFailure("Stale approval replaced a newer restaurant selection")
     } catch is StorageError {}
     let pending = try JournalVisitDetails.load(db, id: "v007")!
-    precondition(pending.visit.status == "pending" && pending.visit.restaurantID == "B")
+    precondition(pending.visit.status == .pending && pending.visit.restaurantID == "B")
     let afterUndo = try JournalReviewManifest.load(db)
     let restoredQueue = JournalReviewQueue(
       manifest: afterUndo, filter: .init(food: true, restaurant: true), restoredID: "v007")
@@ -120,7 +120,7 @@ enum JournalPagingTests {
         ('home3','h3','confirmed',3000,3000,40,-74,'3 Stars',2000),
         ('home4','h2','confirmed',1000,1000,40,-74,'1 Star',1000);
       """)
-    func expect(_ ids: [String], sort: String = "Recent", stars: String = "All") throws {
+    func expect(_ ids: [String], sort: JournalRead.Sort = .recent, stars: JournalRead.Stars = .all) throws {
       for (index, id) in ids.enumerated() {
         let page = try JournalRead.home(db, query: "TEST ", sort: sort, stars: stars, offset: index, limit: 1)
         precondition(page.map(\.id) == [id] && page.first?.matchCount == ids.count, "\(sort) \(stars)")
@@ -130,14 +130,18 @@ enum JournalPagingTests {
       }
     }
     try expect(["h3","h2","h1"])
-    try expect(["h2","h3","h1"], sort: "A–Z")
-    try expect(["h2","h3","h1"], sort: "Most Visits")
-    try expect(["h1","h2","h3"], sort: "Recently Confirmed")
-    for (index, stars) in ["1 star","2 stars","3 stars"].enumerated() {
+    let saved = try JournalRead.searchedVisits(db, name: "TEST ", offset: 0)
+    precondition(saved.map(\.id) == ["h3", "h2", "h1"] && saved.map(\.visitCount) == [1, 2, 1])
+    let remainingSaved = try JournalRead.searchedVisits(db, name: "TEST ", offset: 1)
+    precondition(remainingSaved.map(\.id) == ["h2", "h1"])
+    try expect(["h2","h3","h1"], sort: .name)
+    try expect(["h2","h3","h1"], sort: .visits)
+    try expect(["h1","h2","h3"], sort: .confirmed)
+    for (index, stars) in [JournalRead.Stars.one, .two, .three].enumerated() {
       try expect(["h\(index+1)"], stars: stars)
     }
-    try expect(["h1"], stars: "Lost Stars")
-    try expect(["h2"], stars: "Gained Stars")
+    try expect(["h1"], stars: .lost)
+    try expect(["h2"], stars: .gained)
     let search = JournalPlaceSearch("Café Kiku")
     precondition(search.score("Cafe Kiku") > search.score("Café Kiku A"))
     precondition(JournalPlaceSearch("寿司").score("寿司") == 1)

@@ -1,29 +1,33 @@
 import Photos
 
-struct PhotoAssetImageResult: @unchecked Sendable {
-  let image: PhotoAssetThumbnailImage?
-  let isDegraded: Bool
-  let isCancelled: Bool
-  let errorDescription: String?
+/// Decode PhotoKit's untyped callback once. An error or cancellation is terminal
+/// even when the callback also carries the degraded flag.
+enum PhotoAssetImageResult: @unchecked Sendable {
+  case preview(PhotoAssetThumbnailImage?)
+  case image(PhotoAssetThumbnailImage)
+  case cancelled
+  case failed(String)
+  case unavailable
 
-  var isTerminal: Bool { !isDegraded || isCancelled || errorDescription != nil }
+  init(image: PhotoAssetThumbnailImage?, info: [AnyHashable: Any]?) {
+    if info?[PHImageCancelledKey] as? Bool == true { self = .cancelled }
+    else if let error = info?[PHImageErrorKey] as? Error { self = .failed(error.localizedDescription) }
+    else if info?[PHImageResultIsDegradedKey] as? Bool == true { self = .preview(image) }
+    else { self = image.map(Self.image) ?? .unavailable }
+  }
+
+  var isTerminal: Bool {
+    if case .preview = self { return false }
+    return true
+  }
 
   func thumbnailEvent(for id: String) -> PhotoAssetThumbnailEvent? {
-    if isCancelled { return .failure(.requestCancelled(id)) }
-    if let errorDescription {
-      return .failure(.photoKitFailure(assetIdentifier: id, message: errorDescription))
+    switch self {
+    case .preview(let image): image.map { .image($0, isDegraded: true) }
+    case .image(let image): .image(image, isDegraded: false)
+    case .cancelled: .failure(.requestCancelled(id))
+    case .failed(let reason): .failure(.photoKitFailure(assetIdentifier: id, message: reason))
+    case .unavailable: .failure(.imageUnavailable(id))
     }
-    if let image { return .image(image, isDegraded: isDegraded) }
-    return isDegraded ? nil : .failure(.imageUnavailable(id))
-  }
-}
-
-extension PhotoAssetImageResult {
-  init(image: PhotoAssetThumbnailImage?, info: [AnyHashable: Any]?) {
-    self.init(
-      image: image,
-      isDegraded: info?[PHImageResultIsDegradedKey] as? Bool ?? false,
-      isCancelled: info?[PHImageCancelledKey] as? Bool ?? false,
-      errorDescription: (info?[PHImageErrorKey] as? Error)?.localizedDescription)
   }
 }

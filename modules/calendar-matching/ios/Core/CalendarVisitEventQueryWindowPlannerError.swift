@@ -1,4 +1,4 @@
-public enum CalendarVisitEventQueryWindowPlannerError: Error, Equatable, Sendable {
+enum CalendarVisitEventQueryWindowPlannerError: Error, Equatable, Sendable {
   case invalidBufferMilliseconds(Double)
   case invalidCoalescingGapMilliseconds(Double)
   case invalidVisitRange(

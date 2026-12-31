@@ -3,20 +3,25 @@ import SwiftUI
 
 struct CalendarImportView: View {
   @Environment(PalateStore.self) private var store
-  @State private var candidates: [CalendarCandidate] = []
+  private enum Phase {
+    case needsAccess, loading
+    case ready([CalendarCandidate])
+  }
+
+  @State private var phase: Phase = PalateCalendar.authorized ? .loading : .needsAccess
   @State private var selections: [String: String] = [:]
-  @State private var loading = true
   @State private var loadGeneration = 0
   @State private var busy = false
   @State private var pendingImport: [CalendarCandidate]?
   @State private var message: String?
-  @State private var authorized = PalateCalendar.authorized
+
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 16) {
         SettingsUI.Heading(
           title: "Calendar Imports", subtitle: "Import restaurant reservations from your calendar")
-        if !authorized {
+        switch phase {
+        case .needsAccess:
           SettingsUI.Card {
             CalendarAccessView {
               perform {
@@ -25,40 +30,40 @@ struct CalendarImportView: View {
               }
             }
           }
-        } else if loading {
+        case .loading:
           ProgressView("Checking calendar reservations…")
-        } else if candidates.isEmpty {
-          VStack(spacing: 12) {
-            Image(systemName: "checkmark.circle.fill").font(.system(size: 48)).foregroundStyle(
-              .green
-            )
-            .frame(width: 84, height: 84).background(.green.opacity(0.12), in: .circle)
-            Text("No reservations to import").font(.title2.bold())
-          }.frame(maxWidth: .infinity).padding(.vertical, 32)
-        } else {
-          SettingsUI.Card {
-            SettingsUI.Row(
-              title: candidates.count.formatted(),
-              detail:
-                "Calendar event\(candidates.count == 1 ? "" : "s") matching Michelin restaurants",
-              symbol: "calendar.badge.checkmark", color: .green)
-            SettingsUI.Action(
-              title: "Import All (\(candidates.count.formatted()))", symbol: "plus.circle.fill",
-              prominent: true
-            ) { pendingImport = candidates }
-          }
-          let groups = Dictionary(grouping: candidates) { item in
-            Calendar.current.dateInterval(
-              of: .month, for: Date(timeIntervalSince1970: item.event.startDateMs / 1000))?.start
-              ?? .distantPast
-          }
-          ForEach(groups.keys.sorted(by: >), id: \.self) { month in
-            SettingsUI.Section(month.formatted(.dateTime.month(.wide).year())) {
-              ForEach(groups[month] ?? []) { item in eventCard(item) }
+        case .ready(let candidates):
+          if candidates.isEmpty {
+            VStack(spacing: 12) {
+              Image(systemName: "checkmark.circle.fill").font(.system(size: 48)).foregroundStyle(
+                .green
+              )
+              .frame(width: 84, height: 84).background(.green.opacity(0.12), in: .circle)
+              Text("No reservations to import").font(.title2.bold())
+            }.frame(maxWidth: .infinity).padding(.vertical, 32)
+          } else {
+            SettingsUI.Card {
+              SettingsUI.Row(
+                title: candidates.count.formatted(),
+                detail:
+                  "Calendar event\(candidates.count == 1 ? "" : "s") matching Michelin restaurants",
+                symbol: "calendar.badge.checkmark", color: .green)
+              SettingsUI.Action(
+                title: "Import All (\(candidates.count.formatted()))", symbol: "plus.circle.fill",
+                prominent: true
+              ) { pendingImport = candidates }
+            }
+            let groups = Dictionary(grouping: candidates) { item in
+              Calendar.current.dateInterval(
+                of: .month, for: Date(timeIntervalSince1970: item.event.startDateMs / 1000))?.start
+                ?? .distantPast
+            }
+            ForEach(groups.keys.sorted(by: >), id: \.self) { month in
+              SettingsUI.Section(month.formatted(.dateTime.month(.wide).year())) {
+                ForEach(groups[month] ?? []) { item in eventCard(item) }
+              }
             }
           }
-        }
-        if authorized && !loading {
           Label(
             candidates.isEmpty
               ? "Tip: Calendar events with restaurant reservation names that match Michelin restaurants will appear here for easy importing."
@@ -83,7 +88,7 @@ struct CalendarImportView: View {
       ) { _ in Task { await load(refresh: true) } }
       .alert(
         "Import All Calendar Events",
-        isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
+        isPresented: $pendingImport.isPresent(),
         presenting: pendingImport
       ) { items in
         Button("Cancel", role: .cancel) {}
@@ -93,7 +98,7 @@ struct CalendarImportView: View {
       }
       .alert(
         "Calendar Import",
-        isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })
+        isPresented: $message.isPresent()
       ) {
         Button("OK") {}
       } message: {
@@ -160,7 +165,7 @@ struct CalendarImportView: View {
           perform {
             try await PalateCalendar.shared.dismiss(item.id, store: store)
             loadGeneration += 1
-            candidates.removeAll { $0.id == item.id }
+            if case .ready(let items) = phase { phase = .ready(items.filter { $0.id != item.id }) }
             selections[item.id] = nil
           }
         }
@@ -177,20 +182,23 @@ struct CalendarImportView: View {
     do {
       let items = try await PalateCalendar.shared.candidates(store: store, refresh: refresh)
       guard generation == loadGeneration, !Task.isCancelled else { return }
-      authorized = PalateCalendar.authorized
-      candidates = authorized ? items : []
-      if !authorized { pendingImport = nil }
+      if PalateCalendar.authorized {
+        phase = .ready(items)
+      } else {
+        phase = .needsAccess
+        pendingImport = nil
+      }
     } catch {
       guard generation == loadGeneration, !Task.isCancelled else { return }
+      if case .loading = phase { phase = .ready([]) }
       message = error.localizedDescription
     }
-    loading = false
   }
   private func accept(_ items: [CalendarCandidate]) {
     let choices = selections
     perform {
       let count = try await PalateCalendar.shared.accept(items, selections: choices, store: store)
-      if count > 0 { PalateReporting.event("calendar_imported", fields: ["event_count": count]) }
+      if count > 0 { PalateReporting.event(.calendarImported(count)) }
       await load()
       message = "\(count) visits imported."
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-internal enum CalendarMatchingEventEvaluator {
+enum CalendarMatchingEventEvaluator {
   // List the travel symbols alone. Emoji variation selectors are shared with food icons.
   private static let nonReservationTitlePatterns = [
     CalendarMatchingRegularExpression(#"[✈🛫🛬🛩🚆🚄🚅🚇🚈🚉🚌🚍🚎🚗🚕🚖🚘🚙🛻🚲🚴🚤⛴🚢🚋🚝🚞🚊🛳]"#),
@@ -23,14 +23,14 @@ internal enum CalendarMatchingEventEvaluator {
     #"^[a-z0-9-]+\.(com|org|net|io|co|app|ly|me|us|uk|ca|de|fr|it|es|au|jp|cn)(?![A-Za-z0-9_])"#
   )
 
-  internal static func isEligible(_ event: CalendarMatchingEvent) -> Bool {
+  static func isEligible(_ event: CalendarMatchingEvent) -> Bool {
     guard !event.isAllDay else { return false }
     let title = CalendarJavaScriptWhitespace.trim(event.title).lowercased()
     return !title.isEmpty && title != "untitled event" && title != "custom"
       && !nonReservationTitlePatterns.contains { $0.matches(event.title) }
   }
 
-  internal static func score(
+  static func score(
     _ event: CalendarMatchingEvent,
     visitStartMs: Double,
     visitEndMs: Double
@@ -43,7 +43,7 @@ internal enum CalendarMatchingEventEvaluator {
       )
   }
 
-  internal static func baseScore(_ event: CalendarMatchingEvent) -> Int {
+  static func baseScore(_ event: CalendarMatchingEvent) -> Int {
     var score = 0
 
     if !event.isAllDay {
@@ -69,7 +69,7 @@ internal enum CalendarMatchingEventEvaluator {
     return score
   }
 
-  internal static func proximityScore(
+  static func proximityScore(
     _ event: CalendarMatchingEvent,
     visitStartMs: Double,
     visitEndMs: Double

@@ -1,23 +1,11 @@
-import Photos
-
-public enum PhotoAssetMediaType: String, Sendable {
+public enum PhotoAssetMediaType: Sendable {
   case photo
-  case video
-  case audio
-  case unknown
+  case video(duration: Double)
 
-  init(_ mediaType: PHAssetMediaType) {
-    switch mediaType {
-    case .image:
-      self = .photo
-    case .video:
-      self = .video
-    case .audio:
-      self = .audio
-    case .unknown:
-      self = .unknown
-    @unknown default:
-      self = .unknown
+  public var rawValue: String {
+    switch self {
+    case .photo: "photo"
+    case .video: "video"
     }
   }
 }

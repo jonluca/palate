@@ -33,64 +33,49 @@ enum GuideDelta {
     let input = try Data(contentsOf: source, options: .alwaysMapped)
     let delta = try Data(contentsOf: patch, options: .alwaysMapped)
     var position = 0
-    func take(_ count: Int) throws -> Range<Int> {
+    func take(_ count: Int) throws -> Data {
       guard count <= delta.count - position else { throw Failure.invalidRelease }
       defer { position += count }
-      return position..<(position + count)
+      return delta[position..<(position + count)]
     }
     func number() throws -> Int {
-      let offset = try take(4).lowerBound
-      return delta.withUnsafeBytes {
-        Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
-      }
+      try take(4).withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
     }
-    guard try String(decoding: delta[take(8)], as: UTF8.self) == "MGCATD01",
-      try hex(delta[take(32)]) == step.fromVersion,
-      try hex(delta[take(32)]) == step.toVersion,
+    guard try String(decoding: take(8), as: UTF8.self) == "MGCATD01",
+      try hex(take(32)) == step.fromVersion, try hex(take(32)) == step.toVersion,
       try number() == step.targetByteLength
     else { throw Failure.invalidRelease }
+
     guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
       throw CocoaError(.fileWriteUnknown)
     }
-    let out = try FileHandle(forWritingTo: destination)
-    var finished = false
-    defer {
-      if !finished {
-        try? out.close()
-        try? FileManager.default.removeItem(at: destination)
-      }
-    }
-    var written = 0
-    while position < delta.count {
-      try Task.checkCancellation()
-      let code = delta[try take(1).lowerBound]
-      guard code == 1 || code == 2 else { throw Failure.invalidRelease }
-      let offset = code == 1 ? try number() : 0
-      let count = try number()
-      guard count > 0, count <= step.targetByteLength - written else {
-        throw Failure.invalidRelease
-      }
-      let range: Range<Int>
-      let data: Data
-      if code == 1 {
-        guard offset <= input.count, count <= input.count - offset else {
+    do {
+      let out = try FileHandle(forWritingTo: destination)
+      var written = 0
+      while position < delta.count {
+        let bytes: Data
+        switch try take(1).first {
+        case 1: // Copy a range of the previous release.
+          let offset = try number(), count = try number()
+          guard offset <= input.count, count <= input.count - offset else { throw Failure.invalidRelease }
+          bytes = input[offset..<(offset + count)]
+        case 2: bytes = try take(number())
+        default: throw Failure.invalidRelease
+        }
+        guard !bytes.isEmpty, bytes.count <= step.targetByteLength - written else {
           throw Failure.invalidRelease
         }
-        data = input
-        range = offset..<(offset + count)
-      } else {
-        data = delta
-        range = try take(count)
+        for start in stride(from: bytes.startIndex, to: bytes.endIndex, by: 262144) {
+          try Task.checkCancellation()
+          try out.write(contentsOf: bytes[start..<min(start + 262144, bytes.endIndex)])
+        }
+        written += bytes.count
       }
-      for start in stride(from: range.lowerBound, to: range.upperBound, by: 262144) {
-        try Task.checkCancellation()
-        try out.write(contentsOf: data[start..<min(start + 262144, range.upperBound)])
-      }
-      written += count
+      try out.close()
+      try verified(destination, size: step.targetByteLength, hash: step.toVersion)
+    } catch {
+      try? FileManager.default.removeItem(at: destination)
+      throw error
     }
-    guard written == step.targetByteLength else { throw Failure.invalidRelease }
-    try out.close()
-    try verified(destination, size: written, hash: step.toVersion)
-    finished = true
   }
 }
