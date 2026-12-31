@@ -29,7 +29,7 @@ public final class PhotoAssetClassificationPipeline: @unchecked Sendable {
       assets: assets,
       options: options,
       imageManager: imageManager,
-      maximumInFlight: 4,
+      maximumInFlight: options.mode == .background ? 1 : 4,
       visionQueue: visionQueue,
       completion: completion,
       lifecycleCompletion: { [weak self, coordinator] sessionID in

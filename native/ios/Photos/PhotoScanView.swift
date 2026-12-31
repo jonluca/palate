@@ -20,7 +20,7 @@ struct PhotoScanView: View {
             ? ("camera.viewfinder", "Scan Your Photos", "Start Scanning", Color.blue,
                "We'll scan your library for restaurant moments and organize them automatically.")
             : ("arrow.triangle.2.circlepath", "Rescan Photos", "Rescan Now", Color.orange,
-               "Scan again to find any new photos from restaurant visits.")
+               "We'll check for new photos and finish scanning any photos we missed.")
           VStack(spacing: 8) {
             Image(systemName: symbol)
               .font(.system(size: 40)).foregroundStyle(color).frame(width: 80, height: 80)
@@ -41,7 +41,7 @@ struct PhotoScanView: View {
                 } else {
                   requesting = true
                   Task {
-                    await scan.requestAccess(store: store)
+                    await scan.requestAccess()
                     requesting = false
                   }
                 }
@@ -68,14 +68,8 @@ struct PhotoScanView: View {
                 }
                 if !scan.finishedScan {
                   SettingsUI.Action(title: action, prominent: true) {
-                    scan.start(initial ? .initial : .rescan, store: store)
+                    scan.start(.library, store: store)
                   }.disabled(scan.isWorking)
-                }
-                if !initial, (scan.pendingCount ?? 0) > 0 {
-                  SettingsUI.Action(title: "Deep Scan All Photos") {
-                    scan.start(.deep(completesScan: true), store: store)
-                  }
-                  .disabled(scan.isWorking)
                 }
               }
               if case .failure(let failure) = scan.notice { Text(failure).font(.footnote).foregroundStyle(.red) }
@@ -96,7 +90,7 @@ struct PhotoScanView: View {
     }.toolbar(.hidden, for: .navigationBar, .tabBar)
       .onAppear { scan.prepareScreen() }
       .task(id: scenePhase) {
-        if scenePhase == .active { await scan.updateCounts(store: store) }
+        if scenePhase == .active { await scan.updateLibraryCount() }
       }
   }
 }

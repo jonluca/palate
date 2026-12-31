@@ -7,23 +7,18 @@ import os
 @MainActor @Observable
 final class PhotoScanCoordinator {
   enum Scan: Equatable {
-    case initial, rescan, automatic, deep(completesScan: Bool), visit(String)
+    case library, automatic, visit(String)
 
     var title: String {
       switch self {
       case .automatic: "Updating photos…"
-      case .deep, .visit: "Deep scanning…"
-      case .initial, .rescan: "Scanning…"
+      case .library, .visit: "Scanning…"
       }
     }
   }
 
   enum Notice {
     case message(String), failure(String)
-
-    var text: String {
-      switch self { case .message(let text), .failure(let text): text }
-    }
   }
 
   struct Progress {
@@ -35,7 +30,7 @@ final class PhotoScanCoordinator {
 
   private enum Refresh { case ready, pending, paused, interrupted }
   private var refresh = Refresh.ready
-  private enum Work { case editing, scanning(Task<Void, Never>) }
+  private enum Work { case editing, background, scanning(Task<Void, Never>) }
   private var work: Work?
   private var task: Task<Void, Never>? {
     guard case .scanning(let task) = work else { return nil }
@@ -46,7 +41,6 @@ final class PhotoScanCoordinator {
   private(set) var notice: Notice?
   private(set) var finishedScan = false
   private(set) var libraryCount: Int?
-  private(set) var pendingCount: Int?
   private(set) var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite) {
     didSet {
       guard authorization != oldValue else { return }
@@ -58,11 +52,16 @@ final class PhotoScanCoordinator {
   var isWorking: Bool { work != nil }
   var refreshInterrupted: Bool { refresh == .interrupted }
   var hasAccess: Bool { authorization == .authorized || authorization == .limited }
+  let background = BackgroundPhotoRefresh(
+    hasAccess: {
+      let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+      return access == .authorized || access == .limited
+    }, schedule: BackgroundPhotoTask.schedule)
 
   @ObservationIgnored private var observer: PhotoLibraryObserver?
   @ObservationIgnored private weak var activeStore: PalateStore?
 
-  func updateCounts(store: PalateStore) async {
+  func updateLibraryCount() async {
     authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     if hasAccess {
       let access = authorization
@@ -74,12 +73,6 @@ final class PhotoScanCoordinator {
       }
       if !Task.isCancelled, authorization == access { libraryCount = count }
     }
-    if !Task.isCancelled { await updatePendingCount(store: store) }
-  }
-
-  func updatePendingCount(store: PalateStore) async {
-    do { pendingCount = try await PhotoFoodAnalyzer.pendingCount(store.database) }
-    catch { notice = .failure(error.localizedDescription) }
   }
 
   func prepareScreen() {
@@ -88,13 +81,14 @@ final class PhotoScanCoordinator {
     notice = nil
   }
 
-  func requestAccess(store: PalateStore) async {
+  func requestAccess() async {
     authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-    await updateCounts(store: store)
+    await updateLibraryCount()
   }
 
   func refreshIfAuthorized(store: PalateStore) {
     authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    background.resumeForeground()
     guard hasAccess else { return suspendAutomaticRefresh() }
     activeStore = store
     if observer == nil {
@@ -105,6 +99,16 @@ final class PhotoScanCoordinator {
       PHPhotoLibrary.shared().register(changes)
     }
     retryRefresh()
+  }
+
+  func refreshInBackground(store: PalateStore) async throws {
+    guard !isWorking, activeStore == nil, store.dataOperations == 0 else { throw PhotoScanError.busy }
+    work = .background
+    defer { finish() }
+    try await store.prepare()
+    try Task.checkCancellation()
+    guard background.canRefresh(), activeStore == nil, store.dataOperations == 0 else { throw CancellationError() }
+    try await runScan(store, scope: .background)
   }
 
   func suspendAutomaticRefresh() {
@@ -161,13 +165,13 @@ final class PhotoScanCoordinator {
       throw error
     }
     suspendAutomaticRefresh()
+    background.reset()
     refresh = .ready
     lastScan = nil
     progress = Progress(detail: "")
     notice = nil
     finishedScan = false
     libraryCount = nil
-    pendingCount = nil
   }
 
   func start(_ scan: Scan, store: PalateStore) {
@@ -176,7 +180,7 @@ final class PhotoScanCoordinator {
     notice = nil
     if scan != .automatic { finishedScan = false }
     if refreshInterrupted { refresh = .paused }
-    if scan == .initial || scan == .rescan { refresh = .ready }
+    if scan == .library { refresh = .ready }
     progress = Progress(detail: scan == .automatic ? "Checking saved photos…" : "Opening Photos…")
     work = .scanning(Task {
       defer { finish() }
@@ -189,13 +193,9 @@ final class PhotoScanCoordinator {
         switch scan {
         case .visit(let id):
           try await runVision(store, .visit(id))
-        case .deep(let completesScan):
-          try await runVision(store, .all)
-          finishedScan = completesScan
-        case .initial, .rescan, .automatic:
-          try await runScan(store, scan)
+        case .library: try await runScan(store, scope: .all)
+        case .automatic: try await runScan(store, scope: .automatic)
         }
-        if !Task.isCancelled { pendingCount = try? await PhotoFoodAnalyzer.pendingCount(store.database) }
       } catch is CancellationError {
         notice = .message("Scan paused. Saved progress is ready to resume.")
       } catch {
@@ -205,68 +205,71 @@ final class PhotoScanCoordinator {
     })
   }
 
-  private func runScan(_ store: PalateStore, _ scan: Scan) async throws {
+  private func runScan(_ store: PalateStore, scope: PhotoFoodAnalyzer.Scope) async throws {
     let state = store.signposter.beginInterval("Photo scan", id: store.signposter.makeSignpostID())
     defer { store.signposter.endInterval("Photo scan", state) }
     let database = store.database
-    let automatic = scan == .automatic
-    if automatic {
-      if try await PhotoFoodAnalyzer.repairQueue(database) { store.changed() }
-    } else {
-      if libraryCount == nil { await updateCounts(store: store) }
+    let automatic = scope.isAutomatic
+    if !automatic {
+      if libraryCount == nil { await updateLibraryCount() }
       PalateReporting.event(.scanStarted)
     }
 
     progress = Progress(detail: "Looking for changes in Photos…")
-    let summary = try await PhotoMetadataScanner().ingest(database: database, automatic: automatic) {
+    let summary = try await PhotoMetadataScanner().ingest(database: database) {
       done, total in await self.setProgress("Scanning photos", done, total)
     }
     try Task.checkCancellation()
-    if automatic && !summary.needsGrouping { return try await runVision(store, .automatic) }
-
-    if automatic { PalateReporting.event(.scanStarted) }
-    progress = Progress(detail: "Grouping photos by time and location…")
-    let created = try await PhotoVisitGrouper.run(database: database)
-    if summary.inserted > 0 || created > 0 { store.changed() }
-    try Task.checkCancellation()
-    progress = Progress(detail: "Preparing calendar matching…")
-    try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic) { update in
-      self.setCalendarProgress(update)
-    }
-    try Task.checkCancellation()
-    if !automatic { try await runVision(store, .quick) }
-    try await database.write { db in
-      try db.execute("DELETE FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete'")
-    }
-
-    if automatic {
-      try Task.checkCancellation()
-      try await runVision(store, .automatic)
-    } else {
-      if PhotoAssetVisitFoodDetectionStrategy.resolve() == .fullPlanV1 {
-        let remaining = try await PhotoFoodAnalyzer.pendingCount(database)
-        let size = scan == .initial ? libraryCount ?? Int.max : remaining
-        if remaining > 0, size < 10_000 { try await runVision(store, .all) }
+    let groupVisits = !automatic || summary.needsGrouping
+    var created = 0
+    if groupVisits {
+      if automatic { PalateReporting.event(.scanStarted) }
+      progress = Progress(detail: "Grouping photos by time and location…")
+      do { created = try await PhotoVisitGrouper.run(database: database) }
+      catch {
+        // Earlier pages can have committed before an interruption.
+        store.changed()
+        throw error
       }
+      if summary.inserted > 0 || created > 0 { store.changed() }
+      try Task.checkCancellation()
+      progress = Progress(detail: "Preparing calendar matching…")
+      try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic) { update in
+        self.setCalendarProgress(update)
+      }
+      try Task.checkCancellation()
+      try await database.write { db in
+        try Task.checkCancellation()
+        try db.execute("DELETE FROM app_metadata WHERE key=?", [.text(PhotoMetadataScanner.groupingCheckpoint)])
+      }
+    }
+
+    // A saved PhotoKit checkpoint can still have unfinished analysis, even on an empty delta.
+    try await runVision(store, scope)
+    try Task.checkCancellation()
+    if !automatic {
       try await database.write { try $0.execute("PRAGMA main.optimize") }
-      notice = notice ?? .message("Done!")
+      try Task.checkCancellation()
       finishedScan = true
     }
-    PalateReporting.event(.scanCompleted(photos: summary.inserted, visits: created))
+    if groupVisits { PalateReporting.event(.scanCompleted(photos: summary.inserted, visits: created)) }
   }
 
   private func runVision(_ store: PalateStore, _ scope: PhotoFoodAnalyzer.Scope) async throws {
     progress = Progress(detail: "Checking photos for food…")
-    // No-change foreground checks should leave the journal's cached projections intact.
-    if scope == .automatic, try await PhotoFoodAnalyzer.pendingCount(store.database, scope: scope) == 0 {
-      return
+    let result: PhotoFoodAnalyzer.Result
+    do {
+      result = try await PhotoFoodAnalyzer().analyze(database: store.database, scope: scope) {
+        done, total in await self.setProgress("Checking photos for food", done, total)
+      }
+    } catch {
+      // Completed pages survive cancellation.
+      store.changed()
+      throw error
     }
-    defer { store.changed() }
-    let result = try await PhotoFoodAnalyzer().analyze(database: store.database, scope: scope) {
-      done, total in await self.setProgress("Checking photos for food", done, total)
-    }
-    guard scope != .quick && scope != .automatic else { return }
-    if result.analyzed == 0, result.failed > 0, activity != .initial, activity != .rescan {
+    if result.changed { store.changed() }
+    guard !scope.isAutomatic else { return }
+    if case .visit = scope, result.analyzed == 0, result.failed > 0 {
       throw StorageError(result.summary)
     }
     notice = .message(result.summary)

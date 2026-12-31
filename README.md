@@ -16,6 +16,12 @@ The Swift launcher also builds, installs and opens the app from the repository r
 
 The app uses UIKit and SwiftUI for the interface, SQLite for the journal, PhotoKit and Vision for photos, EventKit for calendars, and MapKit for maps and search. Setting a Google Places key enables the additional search provider. Reservation sign-in uses the provider’s own website in the system WebKit view. Swift reads and normalizes the reservation history.
 
+## Background photo scans
+
+After you finish the first scan, Palate checks for new photos while your iPhone is idle. You can turn this off or see the last successful background check under **Settings → Photos → Background Photo Scans**. Palate only reads photos you’ve allowed it to access. It groups them into visits and runs food detection on the device. Photos that need an iCloud download stay queued for the next foreground scan.
+
+iOS decides when to run each check and can interrupt it. Palate keeps saved progress and checks again when you open the app, even if background scans are off. New visits appear in Review for you to confirm.
+
 ## Upgrade an existing installation
 
 Install the update over the existing app. The bundle identifier and the location of the journal in its sandbox remain the same. The native release opens `Documents/SQLite/photo_foodie.db` in place and applies schema changes in a transaction. Keep the old installation on the device until the update installs. Deleting the app deletes its local container.

@@ -28,7 +28,7 @@ struct AdvancedSettingsView: View {
       SettingsUI.Section("Scanning") {
         SettingsUI.Destination(
           title: "Rescan Photos",
-          detail: "Run a quick rescan or deep scan to find new restaurant photos",
+          detail: "Check for new photos and finish analyzing any remaining photos",
           symbol: "arrow.triangle.2.circlepath", color: .blue
         ) { PhotoScanView() }
         .disabled(scan.isWorking)

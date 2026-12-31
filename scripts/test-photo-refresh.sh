@@ -13,6 +13,6 @@ else
 fi
 xcrun swiftc -whole-module-optimization -swift-version 6 -I .build/release -I .build/release/Modules "${objects[@]}" \
   native/ios/Storage/{SQLiteConnection,SQLiteConnection+distance,SQLValue,SQLRow,StorageError,PalateSchema}.swift \
-  native/ios/Photos/{PhotoLibraryReading,PhotoLibraryReader,PhotoMetadataScanner,PhotoScanError,PhotoFoodAnalyzer}.swift \
+  native/ios/Photos/{BackgroundPhotoRefresh,PhotoLibraryReading,PhotoLibraryReader,PhotoMetadataScanner,PhotoScanError,PhotoFoodAnalyzer}.swift \
   scripts/fixtures/photo-refresh/*.swift -o "$build/test"
 "$build/test"

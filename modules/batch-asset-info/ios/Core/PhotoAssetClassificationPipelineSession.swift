@@ -105,11 +105,14 @@ final class PhotoAssetClassificationPipelineSession: @unchecked Sendable {
   }
 
   private func requestImage(at index: Int) {
+    let localOnly = options.mode == .background
     let requestID = imageManager.requestImage(
       for: assets[index], targetSize: PhotoAssetClassifier.defaultTargetSize,
-      contentMode: .aspectFit, options: PhotoAssetClassifier.imageRequestOptions()
+      contentMode: .aspectFit, options: PhotoAssetClassifier.imageRequestOptions(localOnly: localOnly)
     ) { [weak self] image, info in
-      let result = PhotoAssetImageResult(image: image, info: info)
+      // PhotoKit may deliver just a degraded preview for an iCloud-only asset.
+      let cloudOnly = localOnly && info?[PHImageResultIsInCloudKey] as? Bool == true
+      let result = cloudOnly ? .unavailable : PhotoAssetImageResult(image: image, info: info)
       self?.stateQueue.async { [weak self] in self?.receive(result, at: index) }
     }
     let deadline = PhotoAssetClassificationImageRequestDeadline(

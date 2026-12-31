@@ -4,13 +4,16 @@ import Foundation
 /// PhotoKit's retained fetch result is traversed off the main actor. The serialized token
 /// advances only after all pages have committed, so interruption can replay safely.
 actor PhotoMetadataScanner {
+  // Keep the stored key so interrupted imports from earlier releases resume grouping.
+  static let groupingCheckpoint = "automatic_photo_quick_pipeline_incomplete"
+
   struct ImportSummary: Sendable {
     let inserted: Int
     let needsGrouping: Bool
   }
 
   func ingest(
-    database: PalateDatabase, automatic: Bool,
+    database: PalateDatabase,
     reader: any PhotoLibraryReading = PhotoLibraryReader(),
     progress: @Sendable (Int, Int) async -> Void
   ) async throws -> ImportSummary {
@@ -75,22 +78,12 @@ actor PhotoMetadataScanner {
               INSERT OR IGNORE INTO photos (id,uri,creationTime,latitude,longitude,mediaType,duration)
               VALUES \(tuples)
               """
-            if automatic {
-              let added = try db.rows(insert + " RETURNING id", values).compactMap { $0.string("id") }
-              count += added.count
-              try db.execute(
-                """
-                INSERT OR IGNORE INTO automatic_photo_deep_scan_queue(assetId)
-                SELECT value FROM json_each(?)
-                """, [.json(added)])
-            } else {
-              try db.execute(insert, values)
-              count += db.changes
-            }
+            try db.execute(insert, values)
+            count += db.changes
           }
           if count > 0 {
             try db.execute(
-              "INSERT OR REPLACE INTO app_metadata VALUES('automatic_photo_quick_pipeline_incomplete','1')"
+              "INSERT OR REPLACE INTO app_metadata VALUES(?,'1')", [.text(Self.groupingCheckpoint)]
             )
           }
           return count
@@ -109,10 +102,10 @@ actor PhotoMetadataScanner {
         """, [snapshot.token.map(SQLValue.text) ?? .null])
       return try db.hasRow(
         """
-        SELECT 1 FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete' AND value='1'
+        SELECT 1 FROM app_metadata WHERE key=? AND value='1'
         UNION ALL SELECT 1 FROM photos p INDEXED BY idx_photos_unvisited_with_location
         WHERE \(PalateSchema.availableForGrouping)
-        """
+        """, [.text(Self.groupingCheckpoint)]
       )
     }
     return ImportSummary(inserted: inserted, needsGrouping: pending)

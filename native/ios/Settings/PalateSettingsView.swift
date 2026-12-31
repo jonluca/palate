@@ -3,8 +3,6 @@ import SwiftUI
 struct PalateSettingsView: View {
   @Environment(PalateStore.self) private var store
 
-  @Environment(PhotoScanCoordinator.self) private var scan
-
   var body: some View {
     SettingsUI.Page(spacing: 24) {
       SettingsUI.Heading(title: "Settings", subtitle: "Manage your data and view stats")
@@ -21,8 +19,8 @@ struct PalateSettingsView: View {
           title: "Reservation Imports", detail: "Import from Resy, Tock, and OpenTable",
           symbol: "fork.knife.circle.fill", color: SettingsUI.resy
         ) { ProviderImportsView() }
-        PhotoDeepScanView()
       }
+      SettingsUI.Section("Photos") { BackgroundPhotoSettings() }
       SettingsUI.Section("Calendar") { CalendarSettingsView() }
       SettingsUI.Section("Advanced") {
         SettingsUI.Destination(
@@ -49,7 +47,6 @@ struct PalateSettingsView: View {
     .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline).toolbar(
       .hidden, for: .navigationBar
     )
-    .task(id: store.revision) { await scan.updatePendingCount(store: store) }
     .refreshable { store.changed() }
   }
 }
