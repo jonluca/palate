@@ -1,14 +1,16 @@
 import Foundation
 
 enum CalendarTitleCleaner {
-  private static let dashPattern = CalendarMatchingRegularExpression(#"[–—−‐‑‒―-]"#)
-  private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
+  private static let whitespace = CharacterSet(charactersIn: CalendarJavaScriptWhitespace.scalars)
+  private static let separators = CharacterSet(charactersIn: CalendarJavaScriptWhitespace.scalars + "–—−‐‑‒―-")
 
   private static let providers = [
     "resy", "opentable", "yelp", "tock", "seated", "bookatable", "quandoo", #"the\s+fork"#,
     "exploretock", "sevenrooms", "tripleseat", "tablein", #"eat\s*app"#,
   ].map { #"^\#($0)\s*[-:@]?\s*(reservation\s+(at|for|@)?\s*)?"# }
 
+  // Every title suffix requires a dash, opening parenthesis, digit or #,
+  // or ends with one of the words in the suffix indicator below.
   private static let title = Affixes(prefixes: [
     #"^resevervation\s+(at|for|@)\s+"#,
     #"^reservation\s+(at|for|@)\s+"#,
@@ -76,10 +78,9 @@ enum CalendarTitleCleaner {
     #"\s*[–—−‐‑‒―-]\s*(main|flagship|original)\s*(location|branch)?$"#,
     #"\s+reservation$"#,
     #"\s+booking$"#,
-  ])
+  ], suffixIndicator: #"[–—−‐‑‒―(0-9#-]|(dinner|lunch|brunch|cena|breakfast|supper|reservation|booking)\s*$"#)
 
   private static let descriptorTerms = [
-    #"wine\s+bar"#, #"cocktail\s+bar"#, #"steak\s?house"#,
     "restaurant", "gourmet", "cafe", "café", "bar", "bistro", "kitchen", "grill", "company",
     "brewing", "house", "japanese", "farm", "inn", "room", "place", "experience", "eatery",
     "dining", "tavern", "pub", "pizzeria", "trattoria", "osteria", "ristorante", "brasserie", "chophouse",
@@ -88,11 +89,16 @@ enum CalendarTitleCleaner {
     "joint", "shack", "club",
   ]
 
+  private static let cities = [
+    "nyc", "la", "sf", "london", "dc", "atl", "chi", "bos", "sea", "pdx", "phx", "den", "mia", "dal", "hou", "austin",
+  ]
+
   private static let comparisonSuffixes: [String] = {
-    let descriptors = descriptorTerms.joined(separator: "|")
+    let compound = [#"wine\s+bar"#, #"cocktail\s+bar"#, #"steak\s?house"#]
+    let descriptors = (compound + descriptorTerms).joined(separator: "|")
     return [
       "\\s+(?:\(descriptors))(?:\\s+(?:(?:and|&|/)\\s+)?(?:\(descriptors)))*\\s*$",
-      #"\s+(nyc|la|sf|london|dc|atl|chi|bos|sea|pdx|phx|den|mia|dal|hou|austin)\s*$"#,
+      #"\s+(\#(cities.joined(separator: "|")))\s*$"#,
       #"^the\s+"#,
     ]
   }()
@@ -131,38 +137,77 @@ enum CalendarTitleCleaner {
     #"^yelp\s*[-:@]?\s*"#,
     #"^via\s+(resy|opentable|tock|yelp)\s*[-:@]?\s*"#,
   ], suffixes: comparisonSuffixes)
+  // Compound descriptors end in bar, house or steakhouse.
+  private static let comparisonEndings = Set(descriptorTerms + cities + ["steakhouse"])
 
   static func cleanEventTitle(_ title: String) -> String {
     guard !title.isEmpty else { return "" }
-    let stripped = Self.title.strip(normalizeWhitespace(title))
+    let stripped = Self.title.strip(normalizeSpacing(title, separators: whitespace))
     // Keep party-size separators until after the first pass.
     let normalized = normalizeSpacing(stripped)
     return normalized == stripped ? stripped : Self.title.strip(normalized)
   }
 
   static func stripComparisonAffixes(_ value: String) -> String {
-    comparison.strip(normalizeSpacing(value))
+    let normalized = normalizeSpacing(value)
+    if !comparison.hasPossiblePrefix(normalized) {
+      guard let space = normalized.utf8.lastIndex(of: 32) else { return normalized }
+      let last = normalized[normalized.utf8.index(after: space)...]
+      if last.utf8.allSatisfy({ $0 < 128 }), !comparisonEndings.contains(last.lowercased()) { return normalized }
+    }
+    return comparison.strip(normalized)
   }
 
-  private static func normalizeSpacing(_ value: String) -> String {
-    normalizeWhitespace(dashPattern.replacingMatches(in: value, with: " "))
-  }
+  private static func normalizeSpacing(_ value: String, separators: CharacterSet = separators) -> String {
+    // Most guide names already contain only single interior spaces.
+    var previousSpace = true
+    let normalized = value.utf8.allSatisfy { byte in
+      if byte == 32, previousSpace { return false }
+      previousSpace = byte == 32
+      return byte < 128 && !(9...13).contains(byte) && byte != 45
+    }
+    if normalized && !previousSpace { return value }
 
-  private static func normalizeWhitespace(_ value: String) -> String {
-    let trimmed = CalendarJavaScriptWhitespace.trim(value)
-    return whitespacePattern.replacingMatches(in: trimmed, with: " ")
+    var result = ""
+    result.reserveCapacity(value.utf8.count)
+    var space = false
+    for scalar in value.unicodeScalars {
+      if separators.contains(scalar) {
+        space = !result.isEmpty
+      } else {
+        if space { result.append(" ") }
+        result.unicodeScalars.append(scalar)
+        space = false
+      }
+    }
+    return result
   }
 
   private struct Affixes {
-    let anyPrefix: CalendarMatchingRegularExpression
-    let prefixes, suffixes: [CalendarMatchingRegularExpression]
+    private let prefixes: [(lead: String?, expression: CalendarMatchingRegularExpression)]
+    private let suffixes: [CalendarMatchingRegularExpression]
+    private let suffixIndicator: CalendarMatchingRegularExpression?
 
-    init(prefixes: [String], suffixes: [String]) {
-      // The leading anchor keeps ICU from retrying every prefix at every character.
-      anyPrefix = CalendarMatchingRegularExpression(
-        "^(?:" + prefixes.joined(separator: "|") + ")", options: [.caseInsensitive])
-      self.prefixes = prefixes.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
+    init(prefixes: [String], suffixes: [String], suffixIndicator: String? = nil) {
+      // Skip anchored literal prefixes by their first three ASCII letters.
+      // Groups and non-ASCII input still use ICU for full case folding.
+      self.prefixes = prefixes.map { pattern in
+        let lead = pattern.dropFirst().prefix(3)
+        let literal = pattern.first == "^" && lead.count == 3 && lead.utf8.allSatisfy { (97...122).contains($0) }
+        return (literal ? String(lead) : nil, CalendarMatchingRegularExpression(pattern, options: [.caseInsensitive]))
+      }
       self.suffixes = suffixes.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
+      self.suffixIndicator = suffixIndicator.map { CalendarMatchingRegularExpression($0, options: [.caseInsensitive]) }
+    }
+
+    private func lead(_ value: String) -> String? {
+      let start = value.prefix(3)
+      return start.utf8.allSatisfy { $0 < 128 } ? start.lowercased() : nil
+    }
+
+    func hasPossiblePrefix(_ value: String) -> Bool {
+      guard let start = lead(value) else { return true }
+      return prefixes.contains { $0.lead == nil || $0.lead == start }
     }
 
     func strip(_ value: String) -> String {
@@ -170,10 +215,18 @@ enum CalendarTitleCleaner {
       var previous: String
       repeat {
         previous = result
-        if anyPrefix.matches(result) {
-          for expression in prefixes { result = expression.replacingMatches(in: result) }
+        var start = lead(result)
+        for prefix in prefixes where start == nil || prefix.lead == nil || start == prefix.lead {
+          let next = prefix.expression.replacingMatches(in: result)
+          if next != result {
+            result = next
+            start = lead(result)
+          }
         }
-        for expression in suffixes { result = expression.replacingMatches(in: result) }
+        if suffixIndicator?.matches(result) ?? true {
+          for expression in suffixes { result = expression.replacingMatches(in: result) }
+        }
+        if result == previous { return result }
         result = CalendarJavaScriptWhitespace.trim(result)
       } while result != previous
       return result

@@ -9,5 +9,8 @@ actor PalateCalendar {
   var mutationInProgress = false
 
   func invalidate() { matchesCache = nil }
-  func records(start: Double, end: Double) -> [CalendarMatchingEvent] { [] }
+  func recentEvents(start: Double, end: Double, progress: ReportImportProgress) async throws -> [CalendarMatchingEvent] {
+    try Task.checkCancellation()
+    return []
+  }
 }

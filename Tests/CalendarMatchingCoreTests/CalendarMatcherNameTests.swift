@@ -8,6 +8,8 @@ struct CalendarMatcherNameTests {
   func normalizationParity() {
     #expect(CalendarNameNormalizer.normalize("  Café 🍣 Joe’s & Bar  ") == "cafe joes and bar")
     #expect(CalendarNameNormalizer.normalize("Foo\u{FEFF}Bar") == "foo bar")
+    #expect(CalendarNameNormalizer.normalize(" DʼAngelo&&Bœuf! ") == "dangelo and and boeuf")
+    #expect(CalendarNameNormalizer.normalize("A🍣B\u{FE0F}C\u{0085}D") == "ab c d")
   }
 
   @Test("Plain ASCII names retain case, spacing, and punctuation normalization")
@@ -96,5 +98,17 @@ struct CalendarMatcherNameTests {
         "Reservation: The Restaurant: The Lilia Restaurant NYC"
       ) == "Lilia"
     )
+    #expect(CalendarTitleCleaner.stripComparisonAffixes("Vela SteakHouse LA") == "Vela")
+    #expect(CalendarTitleCleaner.stripComparisonAffixes("Vela Wine Bar") == "Vela")
+    #expect(CalendarTitleCleaner.stripComparisonAffixes("Vela Café") == "Vela")
+  }
+
+  @Test("Title shortcuts preserve provider case folding, whitespace and suffix ordering")
+  func titleFastPaths() {
+    #expect(CalendarTitleCleaner.cleanEventTitle("Reſy: Dinner\u{FEFF}at Vela") == "Vela")
+    #expect(CalendarTitleCleaner.cleanEventTitle("Dinner\u{0085}at Vela") == "Dinner\u{0085}at Vela")
+    #expect(CalendarTitleCleaner.cleanEventTitle("Vela Booking #AB12") == "Vela")
+    #expect(CalendarTitleCleaner.cleanEventTitle("Vela dinner - 4 people") == "Vela")
+    #expect(CalendarTitleCleaner.cleanEventTitle("Vela For 4") == "Vela")
   }
 }

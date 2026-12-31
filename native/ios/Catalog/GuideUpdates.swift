@@ -93,18 +93,10 @@ actor GuideUpdates {
     }
   }
 
-  private func excludeGuideFromBackup(_ directory: URL) {
-    var url = directory
-    var attributes = URLResourceValues()
-    attributes.isExcludedFromBackup = true
-    try? url.setResourceValues(attributes)
-  }
-
   private func update(_ store: PalateStore) async throws {
     let active = try await store.database.catalog()
     let directory = await store.database.catalogDirectory
     if !cleaned {
-      excludeGuideFromBackup(directory)
       try cleanDirectory(directory, keeping: active.receipt.version)
       cleaned = true
     }
@@ -128,7 +120,6 @@ actor GuideUpdates {
     if version != active.receipt.version {
       let staging = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
       try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-      excludeGuideFromBackup(directory)
       defer { try? fm.removeItem(at: staging) }
       let file: URL
       do {
@@ -145,12 +136,7 @@ actor GuideUpdates {
       guard try catalog.first("PRAGMA quick_check")?.string("quick_check") == "ok" else {
         throw GuideDelta.Failure.invalidRelease
       }
-      let destination = directory.appendingPathComponent(version + ".sqlite")
-      if fm.fileExists(atPath: destination.path) {
-        _ = try fm.replaceItemAt(destination, withItemAt: file)
-      } else {
-        try fm.moveItem(at: file, to: destination)
-      }
+      let destination = try next.install(file, in: directory)
       try await store.database.installCatalog(url: destination, receipt: receipt)
       await store.changed()
       try cleanDirectory(directory, keeping: version)

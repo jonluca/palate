@@ -4,13 +4,14 @@ import SwiftUI
 struct CalendarImportView: View {
   @Environment(PalateStore.self) private var store
   private enum Phase {
-    case needsAccess, loading
+    case needsAccess, loading, failed
     case ready([CalendarCandidate])
   }
 
   @State private var phase: Phase = PalateCalendar.authorized ? .loading : .needsAccess
   @State private var selections: [String: String] = [:]
-  @State private var loadGeneration = 0
+  @State private var loadTask: Task<Void, Never>?
+  @State private var progress = PalateCalendar.ImportProgress.readingEvents
   @State private var busy = false
   @State private var pendingImport: [CalendarCandidate]?
   @State private var message: String?
@@ -26,13 +27,16 @@ struct CalendarImportView: View {
             CalendarAccessView {
               perform {
                 _ = try await PalateCalendar.shared.request()
-                await load()
+                await load().value
               }
             }
           }
         case .loading:
-          ProgressView("Checking calendar reservations…")
+          progressView
+        case .failed:
+          Button("Retry calendar matching") { load(refresh: true) }
         case .ready(let candidates):
+          if loadTask != nil { progressView }
           if candidates.isEmpty {
             VStack(spacing: 12) {
               Image(systemName: "checkmark.circle.fill").font(.system(size: 48)).foregroundStyle(
@@ -76,16 +80,19 @@ struct CalendarImportView: View {
     }.background(SettingsUI.background).navigationTitle("Calendar Imports")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar(.hidden, for: .tabBar)
-      .disabled(busy).task { await load() }.refreshable {
+      .disabled(busy)
+      .task { await load().value }
+      .onDisappear { cancelLoad() }
+      .refreshable {
         await PalateCalendar.shared.invalidate()
-        await load()
+        await load(refresh: true).value
       }
       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
-        Task { await load(refresh: true) }
+        load(refresh: true, debounce: true)
       }
       .onReceive(
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
-      ) { _ in Task { await load(refresh: true) } }
+      ) { _ in load(refresh: true, debounce: true) }
       .alert(
         "Import All Calendar Events",
         isPresented: $pendingImport.isPresent(),
@@ -105,6 +112,29 @@ struct CalendarImportView: View {
         Text(message ?? "")
       }
   }
+
+  @ViewBuilder private var progressView: some View {
+    switch progress {
+    case .readingEvents: ProgressView("Reading calendar events…")
+    case .readingRanges(let done, let total):
+      countedProgress("Reading calendar date ranges", done, total)
+    case .checkingTitles(let done, let total):
+      countedProgress("Checking unique event titles", done, total)
+    case .readingGuide: ProgressView("Opening the Michelin guide…")
+    case .indexingGuide(let done, let total):
+      countedProgress("Indexing restaurant names", done, total)
+    case .checkingVisits: ProgressView("Checking for existing visits…")
+    }
+  }
+
+  private func countedProgress(_ title: String, _ done: Int, _ total: Int) -> some View {
+    ProgressView(value: Double(done), total: Double(total)) {
+      Text(title)
+    } currentValueLabel: {
+      Text("\(done.formatted()) of \(total.formatted())").monospacedDigit()
+    }
+  }
+
   private func eventCard(_ item: CalendarCandidate) -> some View {
     SettingsUI.Card {
       SettingsUI.Row(
@@ -164,7 +194,7 @@ struct CalendarImportView: View {
         SettingsUI.Action(title: "Dismiss", symbol: "xmark.circle", color: .gray) {
           perform {
             try await PalateCalendar.shared.dismiss(item.id, store: store)
-            loadGeneration += 1
+            cancelLoad()
             if case .ready(let items) = phase { phase = .ready(items.filter { $0.id != item.id }) }
             selections[item.id] = nil
           }
@@ -176,12 +206,36 @@ struct CalendarImportView: View {
     }
   }
 
-  private func load(refresh: Bool = false) async {
-    loadGeneration += 1
-    let generation = loadGeneration
+  private func cancelLoad() {
+    loadTask?.cancel()
+    loadTask = nil
+  }
+
+  @discardableResult
+  private func load(refresh: Bool = false, debounce: Bool = false) -> Task<Void, Never> {
+    cancelLoad()
+    progress = .readingEvents
+    switch phase {
+    case .needsAccess, .failed:
+      phase = PalateCalendar.authorized ? .loading : .needsAccess
+    case .ready, .loading: break
+    }
+    let task = Task {
+      if debounce { try? await Task.sleep(for: .milliseconds(150)) }
+      guard !Task.isCancelled else { return }
+      await readCandidates(refresh: refresh)
+      if !Task.isCancelled { loadTask = nil }
+    }
+    loadTask = task
+    return task
+  }
+
+  private func readCandidates(refresh: Bool) async {
     do {
-      let items = try await PalateCalendar.shared.candidates(store: store, refresh: refresh)
-      guard generation == loadGeneration, !Task.isCancelled else { return }
+      let items = try await PalateCalendar.shared.candidates(store: store, refresh: refresh) { update in
+        if !Task.isCancelled { progress = update }
+      }
+      guard !Task.isCancelled else { return }
       if PalateCalendar.authorized {
         phase = .ready(items)
       } else {
@@ -189,8 +243,8 @@ struct CalendarImportView: View {
         pendingImport = nil
       }
     } catch {
-      guard generation == loadGeneration, !Task.isCancelled else { return }
-      if case .loading = phase { phase = .ready([]) }
+      guard !Task.isCancelled else { return }
+      if case .loading = phase { phase = .failed }
       message = error.localizedDescription
     }
   }
@@ -199,7 +253,7 @@ struct CalendarImportView: View {
     perform {
       let count = try await PalateCalendar.shared.accept(items, selections: choices, store: store)
       if count > 0 { PalateReporting.event(.calendarImported(count)) }
-      await load()
+      await load().value
       message = "\(count) visits imported."
     }
   }

@@ -24,10 +24,13 @@ enum CalendarMatchingEventEvaluator {
   )
 
   static func isEligible(_ event: CalendarMatchingEvent) -> Bool {
-    guard !event.isAllDay else { return false }
-    let title = CalendarJavaScriptWhitespace.trim(event.title).lowercased()
+    !event.isAllDay && isEligibleTitle(event.title)
+  }
+
+  static func isEligibleTitle(_ value: String) -> Bool {
+    let title = CalendarJavaScriptWhitespace.trim(value).lowercased()
     return !title.isEmpty && title != "untitled event" && title != "custom"
-      && !nonReservationTitlePatterns.contains { $0.matches(event.title) }
+      && !nonReservationTitlePatterns.contains { $0.matches(value) }
   }
 
   static func score(

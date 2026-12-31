@@ -8,7 +8,7 @@ actor PalateCalendar {
   let events = EKEventStore()
   // Invalidation must also be visible synchronously inside the database transaction.
   private let revision = OSAllocatedUnfairLock(initialState: UUID())
-  private struct StaleEnrichment: Error {}
+  struct StaleEnrichment: Error {}
   var matchesCache: (key: String, date: Date, value: [CalendarCandidate])?
   var nameIndex: (key: Data, names: [String: [String]])?
   var mutationInProgress = false
@@ -72,68 +72,9 @@ actor PalateCalendar {
     revision.withLock { $0.uuidString } + (Self.selectedIDs?.sorted().joined(separator: "|") ?? "*")
   }
 
-  private nonisolated func validateEnrichment(_ expected: String) throws {
+  nonisolated func validateEnrichment(_ expected: String) throws {
     try Task.checkCancellation()
     guard context == expected, Self.authorized else { throw StaleEnrichment() }
-  }
-
-  private var selectedCalendars: [EKCalendar] {
-    let selection = Self.selectedIDs
-    return available.filter { selection?.contains($0.calendarIdentifier) ?? true }
-  }
-
-  private func rawEvents(start: Double, end: Double, calendars: [EKCalendar]) -> [EKEvent] {
-    guard !calendars.isEmpty, start < end else { return [] }
-    let predicate = events.predicateForEvents(
-      withStart: Date(timeIntervalSince1970: start / 1000),
-      end: Date(timeIntervalSince1970: end / 1000), calendars: calendars)
-    return events.events(matching: predicate)
-  }
-
-  func records(start: Double, end: Double) -> [CalendarMatchingEvent] {
-    rawEvents(start: start, end: end, calendars: selectedCalendars).compactMap(Self.record)
-  }
-
-  private static func record(_ event: EKEvent) -> CalendarMatchingEvent? {
-    guard !event.isAllDay, event.recurrenceRules?.isEmpty ?? true, let title = event.title,
-      let start = event.startDate, let end = event.endDate, start <= end,
-      let calendar = event.calendar
-    else { return nil }
-    let notes = event.notes
-    guard notes?.contains(CalendarExport.markerPrefix) != true else { return nil }
-    let record = CalendarMatchingEvent(
-      id: event.calendarItemIdentifier,
-      title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-      notes: notes, location: event.location,
-      startDateMs: (start.timeIntervalSince1970 * 1000).rounded(),
-      endDateMs: (end.timeIntervalSince1970 * 1000).rounded(), isAllDay: false,
-      calendarTitle: calendar.title)
-    return CalendarMatchingEventEvaluator.isEligible(record) ? record : nil
-  }
-
-  private struct Intervals {
-    typealias Interval = (start: Double, end: Double)
-    let merged: [Interval]
-    init(_ intervals: [Interval]) {
-      var result: [Interval] = []
-      for interval in intervals.sorted(by: { $0.start < $1.start }) {
-        if let previous = result.last, interval.start < previous.end {
-          if interval.end > previous.end { result[result.count - 1].end = interval.end }
-        } else {
-          result.append(interval)
-        }
-      }
-      merged = result
-    }
-    func overlaps(start: Double, end: Double) -> Bool {
-      var low = 0
-      var high = merged.count
-      while low < high {
-        let mid = low + (high - low) / 2
-        if merged[mid].end <= start { low = mid + 1 } else { high = mid }
-      }
-      return low < merged.count && merged[low].start < end
-    }
   }
 
   // Input order resolves ties between equally good restaurant suggestions.
@@ -172,54 +113,36 @@ actor PalateCalendar {
     }
   }
 
-  private func matcher(for visits: [CalendarMatchingVisit]) throws -> CalendarMatcher {
-    let buffer = 1_800_000.0
-    let windows = try CalendarVisitEventQueryWindowPlanner.windows(
-      visits: visits, bufferMilliseconds: buffer, coalescingGapMilliseconds: 86_400_000)
-    let calendars = selectedCalendars
-    var seen = Set<String>()
-    var candidates: [CalendarMatchingEvent] = []
-    for window in windows {
-      try Task.checkCancellation()
-      let raw = rawEvents(start: window.startDateMs, end: window.endDateMs, calendars: calendars)
-      // With one fetch, materialize only IDs that could overlap. With multiple fetches an
-      // earlier non-overlapping occurrence of the same ID still determines the winner.
-      let possibleIDs: Set<String>?
-      if windows.count == 1 {
-        let visitTimes = Intervals(visits.map { ($0.startTimeMs, $0.endTimeMs) })
-        possibleIDs = Set(
-          raw.compactMap { event -> String? in
-            guard !event.isAllDay, let start = event.startDate, let end = event.endDate,
-              visitTimes.overlaps(
-                start: (start.timeIntervalSince1970 * 1000).rounded() - buffer,
-                end: (end.timeIntervalSince1970 * 1000).rounded() + buffer)
-            else { return nil }
-            return event.calendarItemIdentifier
-          })
-      } else {
-        possibleIDs = nil
-      }
-      for event in raw {
-        guard possibleIDs?.contains(event.calendarItemIdentifier) ?? true,
-          let record = Self.record(event), seen.insert(record.id).inserted
-        else { continue }
-        candidates.append(record)
-      }
-    }
-    return CalendarMatcher(eligibleEvents: candidates, buffer: buffer)
-  }
+  typealias ReportProgress = @MainActor @Sendable (CalendarEnrichmentPlan.Progress) -> Void
 
-  func enrich(store: PalateStore, requestPermission: Bool) async throws {
+  func enrich(
+    store: PalateStore, requestPermission: Bool, progress: ReportProgress = { _ in }
+  ) async throws {
+    try Task.checkCancellation()
     if requestPermission, EKEventStore.authorizationStatus(for: .event) == .notDetermined {
       _ = try? await request()
     }
     guard Self.authorized else { return }
     try await reconcileExportsIfNeeded(store: store)
-    let key = context
-    let now = Date.now.timeIntervalSince1970 * 1000
+    // An EventKit change while reading invalidates the whole snapshot. Retry once
+    // with the new selection, keeping the scan resumable if changes continue.
+    for attempt in 0...1 {
+      guard Self.authorized, Self.selectedIDs?.isEmpty != true else { return }
+      do {
+        try await link(store: store, key: context, progress: progress)
+        return
+      } catch is StaleEnrichment {
+        if attempt == 1 { throw CancellationError() }
+      }
+    }
+  }
+
+  private func visitsNeedingEnrichment(store: PalateStore, key: String, now: Double) async throws
+    -> [CalendarMatchingVisit]
+  {
     // Fetch only the visit intervals before querying EventKit. Most old visits have no
     // overlapping event and their suggested restaurant names cannot affect that result.
-    let visits = try await store.database.read { db in
+    try await store.database.read { db in
       var visits: [CalendarMatchingVisit] = []
       try db.forEach(
         """
@@ -230,6 +153,7 @@ actor PalateCalendar {
         ORDER BY v.startTime DESC,v.rowid
         """, [.text(key), .real(now - 86_400_000), .real(now)]
       ) { row in
+        try Task.checkCancellation()
         guard let id = row.string("id"), let start = row.double("startTime"),
           let end = row.double("endTime")
         else { return }
@@ -237,63 +161,76 @@ actor PalateCalendar {
       }
       return visits
     }
-    guard !visits.isEmpty else { return }
-    try await link(visits, store: store, key: key, now: now)
   }
 
-  private func link(_ visits: [CalendarMatchingVisit], store: PalateStore, key: String, now: Double) async throws {
-    var matcher = try matcher(for: visits)
-    try Task.checkCancellation()
-    guard context == key else { return }
-    let grouped = Dictionary(grouping: visits, by: matcher.overlaps)
-    let possible = grouped[true] ?? []
-    let missed = grouped[false] ?? []
+  private func link(store: PalateStore, key: String, progress: ReportProgress) async throws {
+    let now = Date.now.timeIntervalSince1970 * 1000
+    let visits = try await visitsNeedingEnrichment(store: store, key: key, now: now)
+    guard !visits.isEmpty else { return }
+    let plan = try CalendarEnrichmentPlan(visits: visits)
+    guard var matcher = try await matcher(for: plan, key: key, progress: progress) else { return }
+    var misses: [CalendarMatchingVisit] = []
     var pending: [(CalendarMatchingVisit, String, CalendarVisitMatch)] = []
-    // Yield the journal actor between batches. Restaurant matching and JSON decoding
-    // belong on the calendar actor, so a foreground journal read can proceed during ranking.
     let decoder = JSONDecoder()
-    for start in stride(from: 0, to: possible.count, by: 128) {
-      try Task.checkCancellation()
-      let page = possible[start..<min(start + 128, possible.count)]
-      let rows = try await store.database.read { db in
-        try page.compactMap { visit -> (CalendarMatchingVisit, String)? in
-          try db.first(
-            "SELECT \(Self.suggestionSnapshotSQL) suggestions FROM visits v WHERE \(Self.currentVisitSQL)",
-            Self.visitBindings(visit)
-          )?.string("suggestions").map { (visit, $0) }
+    let pageSize = CalendarEnrichmentPlan.pageSize
+    await progress(plan.matching(0))
+    for start in stride(from: 0, to: visits.count, by: pageSize) {
+      try validateEnrichment(key)
+      let end = min(start + pageSize, visits.count)
+      let possible = visits[start..<end].filter { visit in
+        if matcher.overlaps(visit) { return true }
+        misses.append(visit)
+        return false
+      }
+      if !possible.isEmpty {
+        // Keep a single SQLite read snapshot per page. Release the database
+        // actor during ranking so foreground journal queries can proceed.
+        let rows = try await store.database.read { db in
+          try db.transaction(deferred: true) {
+            try possible.compactMap { visit -> (CalendarMatchingVisit, String)? in
+              try db.first(
+                "SELECT \(Self.suggestionSnapshotSQL) suggestions FROM visits v WHERE \(Self.currentVisitSQL)",
+                Self.visitBindings(visit)
+              )?.string("suggestions").map { (visit, $0) }
+            }
+          }
         }
-      }
-      for (var visit, json) in rows {
-        visit.suggestedRestaurants = try decoder.decode([CalendarMatchingRestaurant].self, from: Data(json.utf8))
-        if let match = matcher.match(visit) { pending.append((visit, json, match)) }
-      }
-    }
-    let matches = pending
-    try Task.checkCancellation()
-    do {
-      let linked = try await store.database.write { db in
-        try self.validateEnrichment(key)
-        try Self.recordMisses(missed, context: key, at: now, in: db)
-        var linked = false
-        for (visit, snapshot, match) in matches {
+        for (var visit, json) in rows {
           try Task.checkCancellation()
-          try db.execute(
-            """
-            UPDATE visits AS v SET calendarEventId=?,calendarEventTitle=?,calendarEventLocation=?,calendarEventIsAllDay=0,
-            suggestedRestaurantId=COALESCE(?,suggestedRestaurantId),updatedAt=?
-            WHERE \(Self.currentVisitSQL) AND \(Self.suggestionSnapshotSQL)=?
-            """,
-            [
-              .text(match.event.id), .text(match.event.title),
-              match.event.location.map(SQLValue.text) ?? .null,
-              match.suggestedRestaurantId.map(SQLValue.text) ?? .null, .real(now),
-            ] + Self.visitBindings(visit) + [.text(snapshot)])
-          linked = linked || db.changes > 0
+          if json != "[]" {
+            visit.suggestedRestaurants = try decoder.decode([CalendarMatchingRestaurant].self, from: Data(json.utf8))
+          }
+          if let match = matcher.match(visit) { pending.append((visit, json, match)) }
         }
-        try self.validateEnrichment(key)
-        return linked
       }
-      if linked { await store.changed() }
-    } catch is StaleEnrichment { return }
+      await progress(plan.matching(end))
+    }
+    let matches = pending, missed = misses
+    await progress(plan.saving)
+    try validateEnrichment(key)
+    let linked = try await store.database.write { db in
+      try self.validateEnrichment(key)
+      try Self.recordMisses(missed, context: key, at: now, in: db)
+      var linked = false
+      for (visit, snapshot, match) in matches {
+        try Task.checkCancellation()
+        try db.execute(
+          """
+          UPDATE visits AS v SET calendarEventId=?,calendarEventTitle=?,calendarEventLocation=?,calendarEventIsAllDay=0,
+          suggestedRestaurantId=COALESCE(?,suggestedRestaurantId),updatedAt=?
+          WHERE \(Self.currentVisitSQL) AND \(Self.suggestionSnapshotSQL)=?
+          """,
+          [
+            .text(match.event.id), .text(match.event.title),
+            match.event.location.map(SQLValue.text) ?? .null,
+            match.suggestedRestaurantId.map(SQLValue.text) ?? .null, .real(now),
+          ] + Self.visitBindings(visit) + [.text(snapshot)])
+        linked = linked || db.changes > 0
+      }
+      try self.validateEnrichment(key)
+      return linked
+    }
+    if linked { await store.changed() }
+    await progress(CalendarEnrichmentPlan.finished)
   }
 }

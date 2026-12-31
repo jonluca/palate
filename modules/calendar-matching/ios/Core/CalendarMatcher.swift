@@ -3,11 +3,11 @@ import Foundation
 struct CalendarMatcher {
   private struct IndexedEvent {
     let event: CalendarMatchingEvent
-    let baseScore: Int
+    var baseScore: Int?
     var latestEnd: Double
   }
 
-  private let events: [IndexedEvent]
+  private var events: [IndexedEvent]
   private let buffer: Double
 
   private var titles = [Int: CalendarMatchName]()
@@ -19,9 +19,7 @@ struct CalendarMatcher {
       guard event.startDateMs.isFinite, event.endDateMs.isFinite else { return nil }
       var trimmed = event
       trimmed.title = CalendarJavaScriptWhitespace.trim(event.title)
-      return IndexedEvent(
-        event: trimmed, baseScore: CalendarMatchingEventEvaluator.baseScore(trimmed),
-        latestEnd: trimmed.endDateMs)
+      return IndexedEvent(event: trimmed, latestEnd: trimmed.endDateMs)
     }
     sorted.sort {
       let a = $0.event, b = $1.event
@@ -54,22 +52,30 @@ struct CalendarMatcher {
 
   func overlaps(_ visit: CalendarMatchingVisit) -> Bool { firstOverlap(visit) != nil }
 
+  private mutating func score(_ index: Int, for visit: CalendarMatchingVisit) -> Int {
+    let event = events[index].event
+    let base = events[index].baseScore ?? CalendarMatchingEventEvaluator.baseScore(event)
+    events[index].baseScore = base
+    return base + CalendarMatchingEventEvaluator.proximityScore(
+      event, visitStartMs: visit.startTimeMs, visitEndMs: visit.endTimeMs)
+  }
+
   mutating func match(_ visit: CalendarMatchingVisit) -> CalendarVisitMatch? {
     guard let first = firstOverlap(visit) else { return nil }
-    var ranked = [(index: Int, score: Int)]()
-    for index in first..<events.count {
+    // The first prefix maximum past the visit start is itself an overlap. Most
+    // visits have no second event, so avoid scanning their notes for ranking.
+    var ranked = [(index: first, score: 0)]
+    for index in (first + 1)..<events.count {
       let event = events[index].event
       if event.startDateMs - buffer >= visit.endTimeMs { break }
       guard event.endDateMs + buffer > visit.startTimeMs else { continue }
-      let score = events[index].baseScore + CalendarMatchingEventEvaluator.proximityScore(
-        event, visitStartMs: visit.startTimeMs, visitEndMs: visit.endTimeMs)
-      ranked.append((index, score))
+      if ranked.count == 1 { ranked[0].score = score(first, for: visit) }
+      ranked.append((index, score(index, for: visit)))
     }
 
     // Stable sort preserves start, end and identifier order for score ties.
     ranked.sort { $0.score > $1.score }
-    guard let best = ranked.first else { return nil }
-    let fallback = CalendarVisitMatch(visitId: visit.id, event: events[best.index].event, suggestedRestaurantId: nil)
+    let fallback = CalendarVisitMatch(visitId: visit.id, event: events[ranked[0].index].event, suggestedRestaurantId: nil)
     guard !visit.suggestedRestaurants.isEmpty else { return fallback }
     let restaurants = visit.suggestedRestaurants.map { restaurant in
       let key = Data(restaurant.name.utf8)

@@ -4,12 +4,6 @@ enum CalendarNameNormalizer {
   private static let emojiPattern = CalendarMatchingRegularExpression(
     #"\p{Emoji_Presentation}|\p{Extended_Pictographic}"#
   )
-  private static let ampersandPattern = CalendarMatchingRegularExpression(#"\s*&\s*"#)
-  private static let apostrophePattern = CalendarMatchingRegularExpression(#"['’`´ʼʻ]"#)
-  private static let nonASCIIWordPattern = CalendarMatchingRegularExpression(
-    "[^A-Za-z0-9_\(CalendarJavaScriptWhitespace.scalars)]"
-  )
-  private static let whitespacePattern = CalendarMatchingRegularExpression(#"\s+"#)
 
   // Keep the journal's existing transliterations. Foundation folding also collapses
   // characters outside this set, changing which names can match.
@@ -33,13 +27,33 @@ enum CalendarNameNormalizer {
       return value.lowercased()
     }
 
-    var result = deburr(value).lowercased()
-    result = emojiPattern.replacingMatches(in: result)
-    result = ampersandPattern.replacingMatches(in: result, with: " and ")
-    result = apostrophePattern.replacingMatches(in: result)
-    result = nonASCIIWordPattern.replacingMatches(in: result, with: " ")
-    result = whitespacePattern.replacingMatches(in: result, with: " ")
-    return CalendarJavaScriptWhitespace.trim(result)
+    var lower = deburr(value).lowercased()
+    if lower.utf8.contains(where: { $0 >= 128 }) {
+      lower = emojiPattern.replacingMatches(in: lower)
+    }
+
+    // Only ASCII words survive. Drop apostrophes, expand ampersands and
+    // collapse runs of any remaining punctuation or whitespace into a separator.
+    var result = ""
+    result.reserveCapacity(lower.utf8.count)
+    var space = false
+    for scalar in lower.unicodeScalars {
+      switch scalar {
+      case "a"..."z", "0"..."9", "_":
+        if space { result.append(" ") }
+        result.unicodeScalars.append(scalar)
+        space = false
+      case "&":
+        if !result.isEmpty { result.append(" ") }
+        result += "and"
+        space = true
+      case "'", "’", "`", "´", "ʼ", "ʻ":
+        continue
+      default:
+        space = !result.isEmpty
+      }
+    }
+    return result
   }
 
   /// Plain words with single interior spaces only need case folding. Keep punctuation,

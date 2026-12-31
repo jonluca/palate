@@ -229,8 +229,11 @@ final class PhotoScanCoordinator {
     let created = try await PhotoVisitGrouper.run(database: database)
     if summary.inserted > 0 || created > 0 { store.changed() }
     try Task.checkCancellation()
-    progress = Progress(detail: "Matching calendar events…")
-    try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic)
+    progress = Progress(detail: "Preparing calendar matching…")
+    try await PalateCalendar.shared.enrich(store: store, requestPermission: !automatic) { update in
+      self.setCalendarProgress(update)
+    }
+    try Task.checkCancellation()
     if !automatic { try await runVision(store, .quick) }
     try await database.write { db in
       try db.execute("DELETE FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete'")
@@ -267,6 +270,18 @@ final class PhotoScanCoordinator {
       throw StorageError(result.summary)
     }
     notice = .message(result.summary)
+  }
+
+  private func setCalendarProgress(_ update: CalendarEnrichmentPlan.Progress) {
+    let detail = switch update.stage {
+    case .reading(let done, let total):
+      "Reading calendars · \(done.formatted()) of \(total.formatted()) date ranges"
+    case .matching(let done, let total):
+      "Matching calendar events · \(done.formatted()) of \(total.formatted()) visits"
+    case .saving: "Saving calendar matches…"
+    case .finished: "Calendar matching complete"
+    }
+    progress = Progress(detail: detail, fraction: update.fraction)
   }
 
   private func setProgress(_ phase: String, _ done: Int, _ total: Int) {

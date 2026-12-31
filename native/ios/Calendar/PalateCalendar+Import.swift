@@ -2,7 +2,14 @@ import CryptoKit
 import Foundation
 
 extension PalateCalendar {
-  func candidates(store: PalateStore, refresh: Bool = false) async throws -> [CalendarCandidate] {
+  enum ImportProgress: Sendable, Equatable {
+    case readingEvents, readingRanges(Int, Int), checkingTitles(Int, Int), readingGuide, indexingGuide(Int, Int), checkingVisits
+  }
+  typealias ReportImportProgress = @MainActor @Sendable (ImportProgress) -> Void
+
+  func candidates(
+    store: PalateStore, refresh: Bool = false, progress: @escaping ReportImportProgress = { _ in }
+  ) async throws -> [CalendarCandidate] {
     while Self.authorized {
       try Task.checkCancellation()
       let journalRevision = await store.revision
@@ -12,7 +19,7 @@ extension PalateCalendar {
       {
         return cache.value
       }
-      let result = try await readCandidates(store: store)
+      let result = try await readCandidates(store: store, progress: progress)
       try Task.checkCancellation()
       let currentRevision = await store.revision
       guard key == context + ":" + String(currentRevision) else { continue }
@@ -23,9 +30,14 @@ extension PalateCalendar {
     return []
   }
 
-  private func readCandidates(store: PalateStore) async throws -> [CalendarCandidate] {
+  private func readCandidates(
+    store: PalateStore, progress: @escaping ReportImportProgress
+  ) async throws -> [CalendarCandidate] {
+    await progress(.readingEvents)
+    try Task.checkCancellation()
     let now = Date.now.timeIntervalSince1970 * 1000
-    let recent = records(start: now - 1000 * 86_400_000, end: now)
+    let recent = try await recentEvents(start: now - 1000 * 86_400_000, end: now, progress: progress)
+    try Task.checkCancellation()
     guard !recent.isEmpty else { return [] }
     let excluded = try await store.database.read { db in
       var ids = Set<String>()
@@ -37,19 +49,30 @@ extension PalateCalendar {
       ) { if let id = $0.string("id") { ids.insert(id) } }
       return ids
     }
-    let prepared = try Self.deduplicate(recent.filter { $0.startDateMs <= now && !excluded.contains($0.id) })
+    let prepared = try await Self.deduplicate(
+      recent.filter { $0.startDateMs <= now && !excluded.contains($0.id) }, progress: progress)
     guard !prepared.isEmpty else { return [] }
     let names = Set(prepared.map(\.name))
+    await progress(.readingGuide)
     let version = try await store.database.catalogVersion()
-    let index = try await guideNames(store: store, version: version)
+    let index = try await guideNames(store: store, version: version, progress: progress)
     let requested = names.flatMap { index[$0] ?? [] }
     guard !requested.isEmpty else { return [] }
+    await progress(.checkingVisits)
     return try await store.database.read { db -> [CalendarCandidate] in
+      try Task.checkCancellation()
       var guide: [String: [CalendarCandidate.Restaurant]] = [:]
+      // Drive the join from the short ID list. Otherwise SQLite can walk the entire
+      // JSON array once per guide row when the datasetVersion index is present.
       try db.forEach(
-        "SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine FROM json_each(?) wanted JOIN michelin_restaurants m ON m.id=wanted.value WHERE m.datasetVersion IN (?,?) ORDER BY m.rowid",
+        """
+        SELECT m.id,m.name,m.location,m.address,m.award,m.cuisine
+        FROM json_each(?) wanted CROSS JOIN michelin_restaurants m ON m.id=wanted.value
+        WHERE m.datasetVersion IN (?,?) ORDER BY m.rowid
+        """,
         [.json(requested), .text(version), .text("historical-" + version)]
       ) { row in
+        try Task.checkCancellation()
         guard let id = row.string("id"), let name = row.string("name") else { return }
         let normalized = CalendarNameNormalizer.normalize(
           CalendarTitleCleaner.stripComparisonAffixes(name))
@@ -83,30 +106,35 @@ extension PalateCalendar {
     let compressedNames: Data
   }
 
-  private func guideNames(store: PalateStore, version: String) async throws -> [String: [String]] {
+  private func guideNames(
+    store: PalateStore, version: String, progress: @escaping ReportImportProgress
+  ) async throws -> [String: [String]] {
     // Read the exact guide inputs together. A projection repair can change historical
     // membership without changing the edition. Calendar events and saved places stay out.
+    // Both arrays follow the same row order, without a JSON object per listing.
     let source = try await store.database.read { db in
-      let json =
-        try db.first(
-          """
-          SELECT json_group_array(json_object('id',id,'name',name)) pairs FROM (
-            SELECT id,name FROM michelin_restaurants WHERE datasetVersion IN (?,?)
-            AND typeof(id)='text' AND typeof(name)='text' ORDER BY rowid)
-          """, [.text(version), .text("historical-" + version)]
-        )?.string("pairs") ?? "[]"
-      return Data(json.utf8)
+      try Task.checkCancellation()
+      let row = try db.first(
+        """
+        SELECT json_group_array(id) ids, json_group_array(name) names FROM (
+          SELECT id,name FROM michelin_restaurants NOT INDEXED WHERE datasetVersion IN (?,?)
+          AND typeof(id)='text' AND typeof(name)='text' ORDER BY rowid)
+        """, [.text(version), .text("historical-" + version)])
+      return (
+        ids: Data((row?.string("ids") ?? "[]").utf8),
+        names: Data((row?.string("names") ?? "[]").utf8))
     }
     // Bump the format tag if normalization changes between developer builds.
     let identity = [
-      "normalized-guide-names-v1", version,
+      "normalized-guide-names-v2", version,
       Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
       Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
       ProcessInfo.processInfo.operatingSystemVersionString, Locale.current.identifier,
     ]
     var digest = SHA256()
     digest.update(data: try JSONEncoder().encode(identity))
-    digest.update(data: source)
+    digest.update(data: source.ids)
+    digest.update(data: source.names)
     let key = Data(digest.finalize())
     if let cached = nameIndex, cached.key == key { return cached.names }
 
@@ -120,13 +148,26 @@ extension PalateCalendar {
       nameIndex = (key, index)
       return index
     }
-    var index: [String: [String]] = [:]
-    for place in try JSONDecoder().decode([CalendarMatchingRestaurant].self, from: source) {
-      try Task.checkCancellation()
-      let name = CalendarNameNormalizer.normalize(CalendarTitleCleaner.stripComparisonAffixes(place.name))
-      index[name, default: []].append(place.id)
+    let rawNames = try JSONDecoder().decode([String].self, from: source.names)
+    let ids = try JSONDecoder().decode([String].self, from: source.ids)
+    let names = try await Self.normalize(rawNames, progress: { progress(.indexingGuide($0, $1)) }) {
+      CalendarNameNormalizer.normalize(CalendarTitleCleaner.stripComparisonAffixes($0))
     }
+    var index = [String: [String]](minimumCapacity: ids.count)
+    for (id, name) in zip(ids, names) {
+      index[name, default: []].append(id)
+    }
+    try Task.checkCancellation()
     nameIndex = (key, index)
+    // Only future launches need the compressed guide. Readers verify the key and
+    // checksum, so a late atomic write from an older edition is just a cache miss.
+    Task.detached(priority: .utility) { [index] in
+      Self.persistGuideNames(index, key: key, file: file)
+    }
+    return index
+  }
+
+  private static func persistGuideNames(_ index: [String: [String]], key: Data, file: URL) {
     if let json = try? JSONEncoder().encode(index),
       let compressed = try? (json as NSData).compressed(using: .lzfse)
     {
@@ -137,7 +178,38 @@ extension PalateCalendar {
         try? encoded.write(to: file, options: .atomic)
       }
     }
-    return index
+  }
+
+  // Keep the calendar actor available for cancellation and invalidation during ICU work.
+  // Bound both parallelism and main-actor updates. Reassemble results in source order.
+  private static func normalize<Input: Sendable, Output: Sendable>(
+    _ rows: [Input], progress: @MainActor @Sendable (Int, Int) -> Void,
+    transform: @escaping @Sendable (Input) -> Output
+  ) async throws -> [Output] {
+    try Task.checkCancellation()
+    guard !rows.isEmpty else { return [] }
+    await progress(0, rows.count)
+    let size = max(128, (rows.count + 7) / 8)
+    return try await withThrowingTaskGroup(of: (Int, [Output]).self) { group in
+      for start in stride(from: 0, to: rows.count, by: size) {
+        group.addTask {
+          let batch = rows[start..<min(start + size, rows.count)]
+          return (start, try batch.map { row in
+            try Task.checkCancellation()
+            return transform(row)
+          })
+        }
+      }
+      var completed = 0
+      var batches: [(Int, [Output])] = []
+      for try await batch in group {
+        try Task.checkCancellation()
+        batches.append(batch)
+        completed += batch.1.count
+        await progress(completed, rows.count)
+      }
+      return batches.sorted { $0.0 < $1.0 }.flatMap(\.1)
+    }
   }
 
   private static func overlaps(_ a: CalendarMatchingEvent, _ b: CalendarMatchingEvent) -> Bool {
@@ -145,16 +217,25 @@ extension PalateCalendar {
     return a.startDateMs <= b.endDateMs + buffer && a.endDateMs >= b.startDateMs - buffer
   }
 
-  static func deduplicate(_ events: [CalendarMatchingEvent]) throws -> [(event: CalendarMatchingEvent, name: String)] {
+  static func deduplicate(
+    _ events: [CalendarMatchingEvent], progress: @escaping ReportImportProgress = { _ in }
+  ) async throws -> [(event: CalendarMatchingEvent, name: String)] {
     typealias Candidate = (event: CalendarMatchingEvent, name: CalendarMatchName)
     var best: [String: Candidate] = [:]
     var distinct: [Candidate] = []
     func completeness(_ event: CalendarMatchingEvent) -> Int {
       (event.location?.isEmpty == false ? 1 : 0) + (event.notes?.isEmpty == false ? 1 : 0)
     }
+    // Normalize repeated titles once. The existing transliterations can distinguish
+    // Unicode-equivalent spellings, so only identical bytes may share a result.
+    let titles = Set(events.map { Data($0.title.utf8) })
+    let pairs = try await normalize(Array(titles), progress: { progress(.checkingTitles($0, $1)) }) {
+      ($0, CalendarMatchName(eventTitle: String(decoding: $0, as: UTF8.self)))
+    }
+    let names = Dictionary(uniqueKeysWithValues: pairs)
     for event in events.sorted(by: { $0.startDateMs < $1.startDateMs }) {
       try Task.checkCancellation()
-      let name = CalendarMatchName(eventTitle: event.title)
+      guard let name = names[Data(event.title.utf8)] else { continue }
       guard name.fuzzy.count >= 3 else {
         distinct.append((event, name))
         continue

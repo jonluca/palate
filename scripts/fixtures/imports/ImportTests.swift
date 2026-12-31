@@ -11,6 +11,7 @@ struct ImportTests {
     try await providerReview(database)
     try await checkGrouping(database)
     try await checkGuideReader(database)
+    try await calendarTitleProgress()
     try await calendarImport(database)
     try await checkExports(database)
     try await checkExportReceipts(database)
@@ -222,6 +223,34 @@ struct ImportTests {
   }
 
   @MainActor
+  private static func calendarTitleProgress() async throws {
+    let events = (0..<2_050).map { index in
+      let start = Double(index) * 86_400_000
+      return CalendarMatchingEvent(
+        id: String(index), title: "Dinner at Place \(index % 1_025)", notes: nil, location: nil,
+        startDateMs: start, endDateMs: start + 3_600_000, isAllDay: false, calendarTitle: nil)
+    }
+    var counts: [Int] = []
+    let candidates = try await PalateCalendar.deduplicate(events.reversed()) { step in
+      guard case .checkingTitles(let done, let total) = step else { preconditionFailure() }
+      precondition(total == 1_025 && done > (counts.last ?? -1) && done <= total)
+      counts.append(done)
+    }
+    precondition(counts.first == 0 && counts.last == 1_025 && (3...9).contains(counts.count))
+    precondition(candidates.map(\.event) == events)
+    for (index, candidate) in candidates.enumerated() {
+      precondition(candidate.name == "place \(index % 1_025)")
+    }
+    let cancelled = Task { try await PalateCalendar.deduplicate(events) }
+    cancelled.cancel()
+    do {
+      _ = try await cancelled.value
+      preconditionFailure("A cancelled calendar refresh must not publish matches")
+    } catch is CancellationError {}
+    print("Passed ordered calendar titles, bounded progress and cancellation")
+  }
+
+  @MainActor
   private static func calendarImport(_ database: PalateDatabase) async throws {
     let calendar = PalateCalendar()
     let store = PalateStore(database: database)
@@ -264,7 +293,7 @@ struct ImportTests {
     print("Passed bulk calendar import with same-name restaurant choices")
 
     let event = candidate("manual", days: 0)
-    let duplicates = try PalateCalendar.deduplicate([
+    let duplicates = try await PalateCalendar.deduplicate([
       event.event, candidate("better", days: 0, location: "east").event, batch[0].event,
     ])
     precondition(duplicates.map { $0.0.id } == ["better", "selected"])

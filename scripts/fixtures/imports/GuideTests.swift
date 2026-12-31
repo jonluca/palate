@@ -3,10 +3,10 @@ import Foundation
 
 enum GuideTests {
   static func run(_ database: PalateDatabase, directory: URL) async throws {
+    try await checkBundledGuide(database, directory: directory)
     let active = try await database.catalogVersion()
     let version = "catalog-v1-" + String(repeating: "a", count: 64)
     let folder = await database.catalogDirectory
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let incomplete = folder.appendingPathComponent(version + ".sqlite")
     try SQLiteConnection(url: incomplete).script(
       """
@@ -34,6 +34,41 @@ enum GuideTests {
     precondition(fallback == active && visits)
     try checkPatch(directory)
     print("Passed guide fallback, journal preservation and delta validation")
+  }
+
+  private static func checkBundledGuide(_ database: PalateDatabase, directory: URL) async throws {
+    let release = try GuideRelease.decode(
+      Data(contentsOf: directory.appendingPathComponent("michelin-catalog.json")))
+    let file = try await database.catalog().url
+    try GuideDelta.verified(file, size: release.artifact.byteLength, hash: release.version)
+    try await database.read { db in
+      let first = try GuideDescriptions.text(for: 1, db: db)
+      let last = try GuideDescriptions.text(for: 1_101_570, db: db)
+      precondition(first?.hasPrefix("From the get-go") == true && last?.contains("River Wyre") == true)
+    }
+
+    // A second offline launch must reuse the SQLite file, even with no archive available.
+    let packed = directory.appendingPathComponent("michelin-catalog.sqlite.lzma")
+    let saved = directory.appendingPathComponent("saved.lzma")
+    try FileManager.default.moveItem(at: packed, to: saved)
+    let cached = try await PalateDatabase(documentsURL: directory, resourcesURL: directory).catalog()
+    precondition(cached.url == file && cached.receipt.version == release.datasetVersion)
+
+    // A bad expansion must never be published. The next valid attempt should recover.
+    let damaged = Data("truncated".utf8)
+    try damaged.write(to: file, options: .atomic)
+    try (damaged as NSData).compressed(using: .lzma).write(to: packed)
+    do {
+      _ = try await PalateDatabase(documentsURL: directory, resourcesURL: directory).catalog()
+      preconditionFailure("An invalid seed replaced the cached file")
+    } catch GuideDelta.Failure.invalidRelease {}
+    let unchanged = try Data(contentsOf: file)
+    precondition(unchanged == damaged)
+    try FileManager.default.removeItem(at: packed)
+    try FileManager.default.moveItem(at: saved, to: packed)
+    let recovered = try await PalateDatabase(documentsURL: directory, resourcesURL: directory).catalog()
+    try GuideDelta.verified(recovered.url, size: release.artifact.byteLength, hash: release.version)
+    print("Passed offline guide expansion, reuse, corruption recovery and historical descriptions")
   }
 
   private static func checkPatch(_ directory: URL) throws {

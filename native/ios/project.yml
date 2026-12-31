@@ -17,7 +17,7 @@ settings:
     SWIFT_VERSION: 6.0
     DEVELOPMENT_TEAM: F35YQQ5672
     MARKETING_VERSION: 1.5.0
-    CURRENT_PROJECT_VERSION: 101
+    CURRENT_PROJECT_VERSION: 102
 targets:
   Palate:
     type: application
@@ -33,7 +33,7 @@ targets:
       - Settings
       - Resources
       - ../../GoogleService-Info.plist
-      - ../../assets/guide
+      - ../../assets/guide/michelin-catalog.json
       - ../../assets/michelin-descriptions.sqlite
       - ../../modules/calendar-matching/ios/Core
     dependencies:
@@ -52,15 +52,18 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_EMIT_LOC_STRINGS: YES
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
     postBuildScripts:
-      - name: Verify bundled guide
+      - name: Compress and verify bundled guide
         script: /bin/sh "$SRCROOT/Build/verify-guide.sh"
         inputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/michelin-catalog.json
-          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/michelin-catalog.sqlite
+          - $(SRCROOT)/../../assets/guide/michelin-catalog.sqlite
           - $(SRCROOT)/Build/verify-guide.sh
         outputFiles:
-          - $(DERIVED_FILE_DIR)/palate-guide.verified
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/michelin-catalog.sqlite.lzma
 schemes:
   Palate:
     build:

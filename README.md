@@ -86,7 +86,11 @@ A later comparison with native commit `716ca63` measured a selected-year Stats r
 
 ## Offline guide
 
-The app bundles a verified catalog and 29,639 historical restaurant descriptions in compressed, individually addressable blocks. Xcode verifies the packaged catalog against its release manifest. At runtime the app opens its last good local version immediately and checks the tracker in the background. An unchanged manifest needs no catalog download. A changed release is applied to a staging file using verified deltas, with a full snapshot available for recovery. [Tracker manifest](https://michelin-guide-tracker.jonlucadecaro96.workers.dev/v1/catalog/manifest)
+Xcode verifies the catalog against its release manifest, compresses it with LZMA and checks that it expands byte for byte. The app also bundles 29,639 historical descriptions in independently compressed blocks of 512 restaurant IDs. Opening a restaurant decodes only its block.
+
+On first use, Palate streams the bundled catalog into a temporary file, verifies its length and SHA-256, then installs it in the same backup-excluded directory used for downloads. Subsequent launches reuse the local SQLite file. The app can rebuild a missing or unreadable cache offline. Background updates apply verified deltas to the original SQLite bytes and replace the active file after a successful update. An unchanged manifest needs no download. [Tracker manifest](https://michelin-guide-tracker.jonlucadecaro96.workers.dev/v1/catalog/manifest)
+
+With the December 31 guide and Swift `-Osize` in Release, the signed arm64 app measured 21.39 MB, down from 62.80 MB in build 101. Local ZIPs at the same compression level measured 15.82 MB and 21.73 MB respectively. Apple’s download sizes can differ. The extracted catalog uses 44.45 MB of app data. Before the first guide update, the app and guide together use about 3 MB more space than build 101. After an update, both versions keep a downloaded catalog, so the smaller bundle saves about 41 MB.
 
 ```sh
 ./scripts/refresh-guide.swift --verify

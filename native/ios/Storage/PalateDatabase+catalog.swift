@@ -18,7 +18,7 @@ extension PalateDatabase {
   }
 
   // EXISTS resolves every required column without scanning the guide at launch.
-  private func attachDownloadedCatalog(_ file: URL, to db: SQLiteConnection) -> Bool {
+  private func attachCatalog(_ file: URL, to db: SQLiteConnection) -> Bool {
     do {
       try db.execute("ATTACH DATABASE ? AS catalog", [.text(try immutableURL(file))])
       guard try db.first("PRAGMA catalog.user_version")?.int("user_version") == 1,
@@ -39,14 +39,20 @@ extension PalateDatabase {
   func prepareCatalog(_ db: SQLiteConnection) throws -> GuideRelease.Installation {
     let manifest = try GuideRelease.decode(
       Data(contentsOf: resourcesURL.appendingPathComponent("michelin-catalog.json")))
+    var directory = catalogDirectory
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var attributes = URLResourceValues()
+    attributes.isExcludedFromBackup = true
+    try? directory.setResourceValues(attributes)
+
     let committed = try Self.installedVersion(db)
     let guide: GuideRelease.Installation
-    if let committed, committed != manifest.datasetVersion, GuideRelease.isDataset(committed),
+    if let committed, GuideRelease.isDataset(committed),
       let cached = try cachedGuide(db, version: committed, bundled: manifest.receipt())
     {
       guide = cached
     } else {
-      let file = resourcesURL.appendingPathComponent("michelin-catalog.sqlite")
+      let file = try manifest.unpack(from: resourcesURL, into: directory)
       try db.execute("ATTACH DATABASE ? AS catalog", [.text(try immutableURL(file))])
       guide = .init(url: file, receipt: manifest.receipt())
     }
@@ -64,6 +70,10 @@ extension PalateDatabase {
   {
     let url = catalogDirectory.appendingPathComponent(version + ".sqlite")
     guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { return nil }
+    if version == bundled.version {
+      guard size == bundled.byteLength, attachCatalog(url, to: db) else { return nil }
+      return .init(url: url, receipt: bundled)
+    }
     let saved = try Self.metadata(db, "michelin_catalog_receipt").flatMap {
       try? JSONDecoder().decode(GuideRelease.Receipt.self, from: Data($0.utf8))
     }
@@ -71,7 +81,7 @@ extension PalateDatabase {
     let receipt = saved?.version == version ? saved : nil
     guard (receipt?.byteLength ?? size) == size,
       (receipt?.publication ?? .distantFuture) >= (bundled.publication ?? .distantPast),
-      attachDownloadedCatalog(url, to: db)
+      attachCatalog(url, to: db)
     else { return nil }
     return .init(url: url, receipt: .init(
       version: version, publishedAt: receipt?.publishedAt, byteLength: size, etag: receipt?.etag))
@@ -84,7 +94,7 @@ extension PalateDatabase {
     else { throw StorageError("Invalid catalog version or installation path.") }
     guard let databaseURL else { throw StorageError("Journal unavailable.") }
     let candidate = try journalConnection(at: databaseURL)
-    guard attachDownloadedCatalog(url, to: candidate) else { throw GuideDelta.Failure.invalidRelease }
+    guard attachCatalog(url, to: candidate) else { throw GuideDelta.Failure.invalidRelease }
     try Self.project(candidate, receipt: receipt)
     journal = Journal(db: candidate, url: databaseURL, guide: .init(url: url, receipt: receipt))
   }
