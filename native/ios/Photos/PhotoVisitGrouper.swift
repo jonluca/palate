@@ -26,10 +26,12 @@ enum PhotoVisitGrouper {
     while true {
       try Task.checkCancellation()
       let cursor = group.last
+      // The visitId index otherwise sorts every remaining photo on each page.
+      // Seek directly into the unassigned stream, including equal timestamps.
       let page: [Sample] = try await database.read { db in
         try db.rows(
           """
-          SELECT id,creationTime,latitude,longitude FROM photos p
+          SELECT id,creationTime,latitude,longitude FROM photos p INDEXED BY idx_photos_unvisited_with_location
           WHERE \(PalateSchema.availableForGrouping)
               AND (creationTime,id)>(?,?) ORDER BY creationTime,id LIMIT ?
           """, [.real(cursor?.time ?? -.infinity), .text(cursor?.id ?? ""), .integer(Int64(pageSize))]
@@ -66,10 +68,13 @@ enum PhotoVisitGrouper {
           guard let version = try PalateDatabase.installedVersion(db) else {
             throw StorageError("Michelin guide unavailable.")
           }
-          let ignored = try db.rows("SELECT latitude,longitude,radius FROM ignored_locations")
+          // A meridian degree exceeds 110 km on our sphere. Bound all circles
+          // in this transaction, then use the latitude index and exact distance.
+          let latitudeSpan = try db.first("SELECT max(radius) r FROM ignored_locations")?
+            .double("r").map { $0 / 110_000 }
           for group in groups {
             try Task.checkCancellation()
-            try save(group, ignoring: ignored, version: version, db: db)
+            try save(group, ignoredSpan: latitudeSpan, version: version, db: db)
           }
           return true
         }
@@ -83,7 +88,7 @@ enum PhotoVisitGrouper {
     }
   }
 
-  private static func save(_ group: [Sample], ignoring ignored: [SQLRow], version: String, db: SQLiteConnection)
+  private static func save(_ group: [Sample], ignoredSpan: Double?, version: String, db: SQLiteConnection)
     throws
   {
     guard let first = group.first, let last = group.last else { return }
@@ -109,14 +114,13 @@ enum PhotoVisitGrouper {
       \(PalateDatabase.nearbyRestaurants)
       SELECT restaurantId,distance FROM nearby WHERE distance<=200 ORDER BY distance,restaurantId LIMIT 5
       """, [.text(version), .real(lat), .real(lon)])
-    let rejected = ignored.contains { row in
-      guard let x = row.double("latitude"), let y = row.double("longitude"),
-        let r = row.double("radius")
-      else {
-        return false
-      }
-      return SQLiteConnection.meters(lat, lon, x, y) <= r
-    }
+    let rejected = try ignoredSpan.map { span in
+      try db.hasRow(
+        """
+        SELECT 1 FROM ignored_locations WHERE latitude BETWEEN ?1-?3 AND ?1+?3
+          AND palate_distance(?1,?2,latitude,longitude)<=radius
+        """, [.real(lat), .real(lon), .real(span)])
+    } ?? false
     let primary = nearby.first.flatMap { ($0.double("distance") ?? .infinity) <= 100 ? $0.string("restaurantId") : nil }
     try db.execute(
       """

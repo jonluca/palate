@@ -43,10 +43,43 @@ extension JournalStats {
   static func availableYears(_ db: SQLiteConnection) throws -> [Int] {
     var years = Set<Int>()
     var calendar = VisitCalendar()
-    try db.forEach("SELECT startTime,centerLat,centerLon FROM visits WHERE status='confirmed'") {
-      row in
+    func recordLocalYear(_ row: SQLRow) throws {
       try Task.checkCancellation()
       if let year = calendar.components(row).year { years.insert(year) }
+    }
+    // Seek to each occupied year using (status, startTime). All venues agree on
+    // the UTC year except within one day of New Year, even across the date line.
+    let visits = "SELECT startTime,centerLat,centerLon FROM visits WHERE status='confirmed'"
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = .gmt
+    var cursor = -Double.infinity
+    let day = 86_400_000.0
+    while let row = try db.first(
+      """
+      SELECT startTime FROM visits WHERE status='confirmed' AND startTime>=?
+      ORDER BY startTime LIMIT 1
+      """, [.real(cursor)])
+    {
+      try Task.checkCancellation()
+      guard let time = row.double("startTime"), time >= cursor,
+        let year = utc.dateInterval(of: .year, for: Date(timeIntervalSince1970: time / 1_000)),
+        year.end.timeIntervalSince1970 * 1_000 > time
+      else {
+        // Legacy imports may contain timestamps outside the calendar's representable range.
+        try db.forEach("\(visits) AND startTime>=?", [.real(cursor)], recordLocalYear)
+        break
+      }
+      let first = year.start.timeIntervalSince1970 * 1_000 + day
+      let last = year.end.timeIntervalSince1970 * 1_000 - day
+      if time >= first && time < last {
+        years.insert(utc.component(.year, from: year.start))
+        cursor = last
+      } else {
+        let next = time < first ? first : last + 2 * day
+        try db.forEach(
+          "\(visits) AND startTime>=? AND startTime<?", [.real(cursor), .real(next)], recordLocalYear)
+        cursor = next
+      }
     }
     return years.sorted(by: >)
   }

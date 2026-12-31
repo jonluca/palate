@@ -132,13 +132,14 @@ extension PalateDatabase {
     version + ":geodesic-v1-r100-r200-l5"
   }
 
-  // Keep the R-tree ahead of the edition lookup: searching the guide first touches every
-  // listing for every visit. Through 84° latitude a 200 m radius spans less than 0.02°
-  // longitude on either side. Near a pole or the date line, retain the full longitude range.
+  // A 200 m path moves at most 0.00181° in latitude. Bound its longitude
+  // using the shortest parallel it can reach. Up to 84° the bound is < 0.02°.
+  // Keep the full longitude strip near the poles or across the date line.
   static let nearbyRestaurants = """
       centers AS (
         SELECT v.id,v.centerLat,v.centerLon,
-          abs(v.centerLat)<=84 AND abs(v.centerLon)<179.98 AS localBox
+          CASE WHEN abs(v.centerLat)<=84 AND abs(v.centerLon)<179.98
+            THEN 0.00181/cos(radians(abs(v.centerLat)+0.00181)) END AS halfWidth
         FROM candidates v
       ), nearby AS (
         SELECT v.id visitId, m.id restaurantId,
@@ -147,8 +148,8 @@ extension PalateDatabase {
         CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
         WHERE m.datasetVersion=?1
           AND s.minimumLatitude <= v.centerLat+0.00181 AND s.maximumLatitude >= v.centerLat-0.00181
-          AND s.maximumLongitude >= CASE WHEN v.localBox THEN v.centerLon-0.02 ELSE -180 END
-          AND s.minimumLongitude <= CASE WHEN v.localBox THEN v.centerLon+0.02 ELSE 180 END
+          AND s.maximumLongitude >= coalesce(v.centerLon-v.halfWidth,-180)
+          AND s.minimumLongitude <= coalesce(v.centerLon+v.halfWidth,180)
       )
       """
 

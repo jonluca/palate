@@ -121,37 +121,57 @@ enum JournalRead {
     let revision: Int
     let query: String
     let results: [JournalPlace]
+    // Keep only the current search's row IDs, never a second set of restaurant cards.
+    fileprivate let candidateRows: String?
   }
 
   static func search(
-    _ db: SQLiteConnection, _ query: String,
-    revision: Int? = nil, previous: GuideSearchPage? = nil
-  ) throws -> [JournalPlace] {
-    guard !query.isEmpty else { return [] }
+    _ db: SQLiteConnection, _ query: String, revision: Int, previous: GuideSearchPage? = nil
+  ) throws -> GuideSearchPage {
+    let empty = GuideSearchPage(revision: revision, query: query, results: [], candidateRows: nil)
+    guard !query.isEmpty else { return empty }
     var source = "michelin_restaurants m"
     let needle = query.lowercased()
+    let ascii = query.utf8.allSatisfy { (32...126).contains($0) }
     var parameters: [SQLValue] = [.text(needle)]
-    if let previous, previous.revision == revision,
-      !previous.query.isEmpty
-    {
+    if let previous, previous.revision == revision, !previous.query.isEmpty {
       // A longer printable-ASCII literal can only narrow an exhaustive result. Unicode
       // composition can change the last character, so those queries use the full catalog.
-      if query.utf8.elementsEqual(previous.query.utf8) { return previous.results }
-      let extendsASCII =
-        query.utf8.starts(with: previous.query.utf8)
-        && query.utf8.allSatisfy { (32...126).contains($0) }
-      if previous.results.count < 50 && extendsASCII {
-        guard !previous.results.isEmpty else { return [] }
-        source = "json_each(?2) prior CROSS JOIN michelin_restaurants m ON m.id=prior.value"
-        parameters.append(try .json(previous.results.map(\.id)))
+      if query.utf8.elementsEqual(previous.query.utf8) { return previous }
+      if ascii, query.utf8.starts(with: previous.query.utf8) {
+        guard !previous.results.isEmpty else { return empty }
+        if let candidates = previous.candidateRows {
+          source = "json_each(?2) prior CROSS JOIN michelin_restaurants m ON m.rowid=prior.value"
+          parameters.append(.text(candidates))
+        } else if previous.results.count < 50 {
+          source = "json_each(?2) prior CROSS JOIN michelin_restaurants m ON m.id=prior.value"
+          parameters.append(try .json(previous.results.map(\.id)))
+        }
       }
     }
-    return try db.rows(
-      """
-      SELECT m.* FROM \(source) WHERE \(active) AND \(contains("m.name",query:needle))
+    var from = """
+      FROM \(source) WHERE \(active) AND \(contains("m.name", query: needle))
         AND NOT EXISTS(SELECT 1 FROM visits v WHERE v.restaurantId=m.id AND v.status='confirmed')
+      """
+    // Preserve matches beyond the displayed 50 for the next keystroke. Skip single letters,
+    // and fall back to a direct search if the candidate list would exceed the memory budget.
+    var candidates: String?
+    if ascii, query.utf8.count > 1, let page = try db.first(
+      "SELECT count(*) n,json_group_array(rid) ids FROM (SELECT m.rowid rid \(from) LIMIT 8193)", parameters),
+      let count = page.int("n"), count <= 8192, let ids = page.string("ids")
+    {
+      guard count > 0 else { return empty }
+      try Task.checkCancellation()
+      candidates = ids
+      from = "FROM json_each(?1) items CROSS JOIN michelin_restaurants m ON m.rowid=items.value"
+      parameters = [.text(ids)]
+    }
+    let results = try db.rows(
+      """
+      SELECT m.* \(from)
       ORDER BY m.name COLLATE palate_locale,m.id COLLATE palate_locale LIMIT 50
       """, parameters, map: JournalPlace.init)
+    return GuideSearchPage(revision: revision, query: query, results: results, candidateRows: candidates)
   }
 
   static func searchedVisits(_ db: SQLiteConnection, name: String, offset: Int) throws
@@ -159,15 +179,20 @@ enum JournalRead {
   {
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
     let name = name.lowercased()
+    // Test the name once per saved restaurant. The (restaurantId, status, startTime DESC)
+    // index supplies its last visit in one seek, and only the visible page needs counts.
     return try db.rows(
       """
       WITH page AS MATERIALIZED (
-        SELECT v.restaurantId id,count(*) visitCount,max(v.startTime) lastVisit
-        FROM visits v JOIN restaurants r ON r.id=v.restaurantId
-        WHERE v.status='confirmed' AND \(contains("r.name", query: name))
-        GROUP BY v.restaurantId ORDER BY lastVisit DESC,v.restaurantId LIMIT 64 OFFSET ?2
+        SELECT r.id,
+          (SELECT v.startTime FROM visits v WHERE v.restaurantId=r.id AND v.status='confirmed'
+            ORDER BY v.startTime DESC LIMIT 1) lastVisit
+        FROM restaurants r
+        WHERE \(contains("r.name", query: name)) AND lastVisit IS NOT NULL
+        ORDER BY lastVisit DESC,r.id LIMIT 64 OFFSET ?2
       )
-      SELECT \(placeColumns),page.visitCount,page.lastVisit
+      SELECT \(placeColumns),page.lastVisit,
+        (SELECT count(*) FROM visits v WHERE v.restaurantId=page.id AND v.status='confirmed') visitCount
       FROM page JOIN restaurants r ON r.id=page.id LEFT JOIN michelin_restaurants m ON m.id=r.id
       ORDER BY page.lastVisit DESC,page.id
       """, [.text(name), .integer(Int64(offset))], map: JournalPlace.init)

@@ -118,6 +118,8 @@ struct PhotoRefreshTests {
     precondition(retried.map(\.assetId) == ["new"])
     print("Passed cancellation during food analysis, late result isolation and retry")
     try await checkAnalysis(db, analyzer)
+    try await checkBufferedQueue(db, analyzer)
+    try await checkGroupingResume(db, scanner)
   }
 
   private static func checkAnalysis(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
@@ -164,5 +166,55 @@ struct PhotoRefreshTests {
     precondition(quick.analyzed == (PhotoAssetVisitFoodDetectionStrategy.resolve() == .rank3BulkTailV1 ? 1 : 26))
     precondition(quick.analyzed + full.analyzed == 130 && quick.food == 1 && positive?.int("n") == 2)
     print("Passed automatic exclusions, retry limits, quick sampling and multi-page food analysis")
+  }
+
+  private static func checkGroupingResume(_ db: PalateDatabase, _ scanner: PhotoMetadataScanner) async throws {
+    try await db.write {
+      try $0.script("""
+        INSERT INTO photos(id,uri,creationTime,latitude,longitude) VALUES
+          ('ignored','file',1,34,120), ('partial','file',2,34,NULL), ('invalid','file',3,92,120);
+        INSERT INTO manually_unlinked_photos VALUES('ignored');
+        """)
+    }
+    let unchanged = try await scanner.ingest(database: db, automatic: true, reader: KnownLibrary(count: 0)) { _, _ in }
+    precondition(!unchanged.needsGrouping)
+    try await db.write { try $0.execute("UPDATE photos SET longitude=120 WHERE id='partial'") }
+    let pending = try await scanner.ingest(database: db, automatic: true, reader: KnownLibrary(count: 0)) { _, _ in }
+    precondition(pending.needsGrouping)
+    print("Passed grouping resume with excluded, incomplete and invalid photo locations")
+  }
+
+  private static func checkBufferedQueue(_ db: PalateDatabase, _ analyzer: PhotoFoodAnalyzer) async throws {
+    try await db.write {
+      try $0.script("""
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1035)
+        INSERT INTO photos(id,uri,creationTime,visitId)
+          SELECT printf('q%04d',i),'file',i/3,CASE WHEN i IN (4,5) THEN 'small' END FROM n;
+        INSERT INTO automatic_photo_deep_scan_queue(assetId,attemptCount)
+          SELECT id,id='q0009' FROM photos WHERE id LIKE 'q%';
+        """)
+    }
+    var seen: [String] = []
+    let result = try await analyzer.analyze(database: db, scope: .automatic, progress: { _, _ in }) { ids in
+      precondition((1...4).contains(ids.count))
+      if seen.isEmpty {
+        try await db.write {
+          try $0.script("""
+            UPDATE visits SET status='rejected' WHERE id='small';
+            UPDATE photos SET foodDetected=0 WHERE id='q0006';
+            DELETE FROM automatic_photo_deep_scan_queue WHERE assetId='q0007';
+            UPDATE photos SET foodDetectionFailureCount=3 WHERE id='q0008';
+            """)
+        }
+      }
+      seen.append(contentsOf: ids)
+      return ids.compactMap { id in
+        id == "q0000" ? nil : .success(.init(assetId: id, labels: []))
+      }
+    }
+    let expected = Array(0...3) + Array(10...1035) + [9]
+    precondition(seen == expected.map { String(format: "q%04d", $0) })
+    precondition(result.analyzed == expected.count - 1 && result.failed == 1)
+    print("Passed large queue, live exclusions, stable ties and no same-run retry of failed photos")
   }
 }

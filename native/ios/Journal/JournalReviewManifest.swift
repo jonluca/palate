@@ -33,11 +33,19 @@ struct JournalReviewManifest: Sendable {
   }
 
   static func load(_ db: SQLiteConnection, quickOrder: Bool = false) throws -> Self {
+    try load(db, quickOrder: quickOrder, validating: nil)
+  }
+
+  private static func load(_ db: SQLiteConnection, quickOrder: Bool, validating ids: [String]?) throws -> Self {
+    // A bulk approval must re-run the same matching logic inside its transaction.
+    // Start both reads at the approved IDs so neither scans unrelated pending visits.
+    let source = ids == nil ? "visits v" : "json_each(?) requested CROSS JOIN visits v ON v.id=requested.value"
+    let parameters: [SQLValue] = try ids.map { [try .json($0)] } ?? []
     let sql = """
       SELECT v.id,v.startTime,v.photoCount,v.foodProbable,
            coalesce(v.calendarEventTitle,'')<>'' hasCalendar,
            v.suggestedRestaurantId IS NOT NULL OR EXISTS(SELECT 1 FROM visit_suggested_restaurants s JOIN michelin_restaurants m
-                    ON m.id=s.restaurantId WHERE s.visitId=v.id) hasSuggestions FROM visits v
+                    ON m.id=s.restaurantId WHERE s.visitId=v.id) hasSuggestions FROM \(source)
       WHERE status='pending' ORDER BY v.startTime DESC,v.id
       """
     struct Match {
@@ -52,10 +60,10 @@ struct JournalReviewManifest: Sendable {
     try db.forEach(
       """
       SELECT v.id visitId,v.calendarEventTitle title,m.id,m.name,m.latitude,m.longitude,m.address,m.cuisine
-      FROM visits v JOIN visit_suggested_restaurants s ON s.visitId=v.id JOIN michelin_restaurants m ON m.id=s.restaurantId
+      FROM \(source) JOIN visit_suggested_restaurants s ON s.visitId=v.id JOIN michelin_restaurants m ON m.id=s.restaurantId
       WHERE v.status='pending' AND v.calendarEventTitle IS NOT NULL AND v.calendarEventTitle<>''
         AND (v.restaurantId IS NULL OR v.restaurantId=m.id) ORDER BY v.id,s.distance,m.id
-      """
+      """, parameters
     ) { row in
       try Task.checkCancellation()
       guard let id = row.string("visitId"), let title = row.string("title"),
@@ -83,7 +91,7 @@ struct JournalReviewManifest: Sendable {
     }
     // SQLite streams visits newest first, breaking ties by binary ID. Preserve that order per rank.
     var groups = Array(repeating: [Entry](), count: 24)
-    try db.forEach(sql) { row in
+    try db.forEach(sql, parameters) { row in
       try Task.checkCancellation()
       let id = row.string("id") ?? ""
       let match = calendarMatches[id]
@@ -193,7 +201,11 @@ struct JournalReviewManifest: Sendable {
   static func approve(_ db: SQLiteConnection, records: [Entry]) throws {
     // The confirmation dialog may outlive a calendar edit or a second review.
     // Recheck its matches in the same write transaction as the confirmations.
-    let matches = Dictionary(uniqueKeysWithValues: try load(db).exact.lazy.map { (Data($0.id.utf8), $0) })
+    guard !records.isEmpty else { return }
+    let ids = Set(records.map { Data($0.id.utf8) })
+    guard ids.count == records.count else { throw StorageError("A visit was selected more than once.") }
+    let verified = try load(db, quickOrder: false, validating: records.map(\.id))
+    let matches = Dictionary(uniqueKeysWithValues: verified.exact.lazy.map { (Data($0.id.utf8), $0) })
     for record in records {
       guard let match = matches[Data(record.id.utf8)], let place = match.exact,
         place.id == record.exact?.id, match.startMilliseconds == record.startMilliseconds

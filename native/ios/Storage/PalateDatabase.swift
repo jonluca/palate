@@ -37,6 +37,7 @@ actor PalateDatabase {
     let db = try journalConnection(at: url)
     try Self.migrate(db)
     try db.execute(PalateSchema.photoExclusions)
+    try db.execute(PalateSchema.groupingIndex)
     let opened = Journal(db: db, url: url, guide: try prepareCatalog(db))
     journal = opened
     return opened

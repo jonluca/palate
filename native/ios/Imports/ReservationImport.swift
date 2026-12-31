@@ -36,11 +36,16 @@ enum ReservationImport {
     return try await database.read { db in
       let decoder = JSONDecoder()
       var rows: [ProviderBooking] = []
+      var span: Double?
       try db.forEach("SELECT value FROM app_metadata WHERE key GLOB ?", [.text(prefix + "*")]) {
         record in
+        try Task.checkCancellation()
         guard let json = record.string("value") else { return }
         let row = try decoder.decode(ProviderBooking.self, from: Data(json.utf8))
-        if try exclusion(row, db: db) == nil { rows.append(row) }
+        // The active SELECT holds the same snapshot for all of its nested queries.
+        let duration = try span ?? longestVisit(db)
+        span = duration
+        if try exclusion(row, db: db, span: duration) == nil { rows.append(row) }
       }
       return rows.sorted { $0.startTime > $1.startTime }
     }
@@ -48,15 +53,32 @@ enum ReservationImport {
 
   enum Action: String { case approved, dismissed }
 
+  // For a visit ending after t, start >= t - longest duration. Compute the
+  // bound once per snapshot to seek into idx_visits_status_time on both sides.
+  // An arbitrary day cutoff would silently lose long visits. Legacy nonnumeric
+  // timestamps disable the lower bound and leave the original comparisons intact.
+  static func longestVisit(_ db: SQLiteConnection, pending: Bool = false) throws -> Double {
+    let statuses = pending ? "status IN ('pending','confirmed')" : "status='confirmed'"
+    let span = try db.first(
+      """
+      SELECT MAX(CASE WHEN typeof(startTime) IN ('integer','real') AND typeof(endTime) IN ('integer','real')
+        THEN endTime-startTime ELSE 1e999 END) span FROM visits WHERE \(statuses)
+      """)?.double("span") ?? 0
+    return max(0, span).nextUp
+  }
+
   static func exclusion(
-    _ booking: ProviderBooking, db: SQLiteConnection, includeNearby: Bool = false
+    _ booking: ProviderBooking, db: SQLiteConnection, span: Double, includeNearby: Bool = false
   ) throws -> Action? {
     let id = SQLValue.text(booking.sourceEventId)
+    // SQLite can otherwise choose the status index and scan all confirmed
+    // visits for each provider ID, twice per booking during a full review.
     if let action = try db.first(
       """
       SELECT 'approved' action FROM reservation_import_sources WHERE sourceEventId=?1
       UNION ALL SELECT 'dismissed' FROM dismissed_reservation_import_sources WHERE sourceEventId=?1
-      UNION ALL SELECT 'approved' FROM visits WHERE calendarEventId=?1 AND status='confirmed'
+      UNION ALL SELECT 'approved' FROM visits INDEXED BY idx_visits_calendar_event
+        WHERE calendarEventId=?1 AND status='confirmed'
       UNION ALL SELECT action FROM reservation_import_review_exclusions WHERE fingerprint=?2 LIMIT 1
       """, [id, .text(booking.fingerprint)]
     )?.string("action") {
@@ -79,27 +101,28 @@ enum ReservationImport {
       }
     }
     let scope: Overlap = includeNearby && booking.located ? .confirmed : .identified
-    return try bestOverlap(booking, db: db, scope: scope).map { _ in .approved }
+    return try bestOverlap(booking, db: db, scope: scope, span: span).map { _ in .approved }
   }
 
   private enum Overlap { case identified, confirmed, any }
 
-  private static func bestOverlap(_ b: ProviderBooking, db: SQLiteConnection, scope: Overlap)
+  private static func bestOverlap(_ b: ProviderBooking, db: SQLiteConnection, scope: Overlap, span: Double)
     throws -> SQLRow?
   {
     let whereStatus = scope == .any ? "v.status IN ('pending','confirmed')" : "v.status='confirmed'"
     let lat = b.match?.latitude ?? b.latitude, lon = b.match?.longitude ?? b.longitude
     let ids = [b.restaurantId, b.match?.id].compactMap { $0 }
+    let after = b.startTime - 1_800_000
     let rows = try db.rows(
       """
       SELECT v.id,v.status,v.restaurantId,v.calendarEventId,v.calendarEventTitle,v.photoCount,v.startTime,v.endTime,
         r.name,m.id suggestedRestaurantId,m.name suggestedName,palate_distance(v.centerLat,v.centerLon,?,?) meters
       FROM visits v LEFT JOIN restaurants r ON r.id=v.restaurantId
       LEFT JOIN michelin_restaurants m ON m.id=v.suggestedRestaurantId AND (v.status='pending' OR v.restaurantId IS NULL)
-      WHERE \(whereStatus) AND v.startTime < ? AND v.endTime > ? ORDER BY v.startTime,v.id
+      WHERE \(whereStatus) AND v.startTime >= ? AND v.startTime < ? AND v.endTime > ? ORDER BY v.startTime,v.id
       """, [
         lat.map(SQLValue.real) ?? .null, lon.map(SQLValue.real) ?? .null,
-        .real(b.endTime + 1_800_000), .real(b.startTime - 1_800_000),
+        .real((after - span).nextDown), .real(b.endTime + 1_800_000), .real(after),
       ])
     var best: SQLRow?
     var high = 0.0
@@ -134,9 +157,10 @@ enum ReservationImport {
     try await database.write { db in
       let now = SQLValue.real(Date.now.timeIntervalSince1970 * 1000)
       var processed = Set<String>()
+      var span = bookings.count > 1 ? try longestVisit(db, pending: action == .approved) : .infinity
       for booking in bookings where booking.sourceName == provider.source {
         try Task.checkCancellation()
-        if try exclusion(booking, db: db) != nil {
+        if try exclusion(booking, db: db, span: span) != nil {
           processed.insert(booking.id)
           continue
         }
@@ -147,7 +171,9 @@ enum ReservationImport {
             [.text(booking.sourceEventId), now])
         case .approved:
           guard booking.located else { continue }
-          try confirm(booking, provider: provider, db: db, now: now)
+          try confirm(booking, provider: provider, db: db, now: now, span: span)
+          // A new visit can overlap a later booking in this same transaction.
+          span = max(span, (booking.endTime - booking.startTime).nextUp)
         }
         try db.execute(
           """
@@ -169,7 +195,7 @@ enum ReservationImport {
   }
 
   private static func confirm(
-    _ b: ProviderBooking, provider: ReservationProvider, db: SQLiteConnection, now: SQLValue
+    _ b: ProviderBooking, provider: ReservationProvider, db: SQLiteConnection, now: SQLValue, span: Double
   ) throws {
     guard let lat = b.match?.latitude ?? b.latitude, let lon = b.match?.longitude ?? b.longitude
     else { return }
@@ -177,7 +203,7 @@ enum ReservationImport {
     let match = b.match.map { SQLValue.text($0.id) } ?? .null
     let address =
       (b.match?.address.isEmpty == false ? b.match?.address : b.address).map(SQLValue.text) ?? .null
-    let existing = try bestOverlap(b, db: db, scope: .any)
+    let existing = try bestOverlap(b, db: db, scope: .any, span: span)
     let visit = existing?.string("id") ?? b.id
     let award = try b.match.map {
       try JournalWrite.award(db, restaurantID: $0.id, date: b.date, latitude: lat, longitude: lon)

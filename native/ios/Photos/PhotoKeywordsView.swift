@@ -211,10 +211,17 @@ struct PhotoKeywordsView: View {
     try await database.write { db in
       let keywords = try db.rows("SELECT keyword FROM food_keywords WHERE enabled=1")
       let enabled = Set(keywords.compactMap { $0.string("keyword")?.lowercased() })
+      // Photos share a small label vocabulary. Reuse decisions only while
+      // this transaction holds the same set of enabled keywords.
+      var membership = [String: Bool]()
       let decoder = JSONDecoder()
+      // The update compares JSON bytes. Fix key order across encodes and launches.
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = .sortedKeys
       var count = 0
       var cursor: Int64 = .min
       while true {
+        try Task.checkCancellation()
         let page = try db.rows(
           "SELECT rowid,id,allLabels FROM photos WHERE rowid>? AND allLabels IS NOT NULL ORDER BY rowid LIMIT 256",
           [.integer(cursor)])
@@ -222,21 +229,31 @@ struct PhotoKeywordsView: View {
         cursor = Int64(last)
         for row in page {
           count += 1
-          guard let id = row.string("id"), let raw = row.string("allLabels"),
+          guard row.string("id") != nil, let raw = row.string("allLabels"),
             let labels = try? decoder.decode([PhotoFoodAnalyzer.Label].self, from: Data(raw.utf8))
           else { continue }
-          let matches = labels.filter { enabled.contains($0.normalized) }
-          let payload = try matches.isEmpty ? SQLValue.null : .json(matches)
+          let matches = labels.filter { label in
+            if let cached = membership[label.label] { return cached }
+            let match = enabled.contains(label.normalized)
+            if membership.count < 4096 { membership[label.label] = match }
+            return match
+          }
+          let payload: SQLValue = matches.isEmpty
+            ? .null : .text(String(decoding: try encoder.encode(matches), as: UTF8.self))
+          // Avoid rebuilding food and preview index entries on unchanged photos.
           try db.execute(
-            "UPDATE photos SET foodDetected=?,foodLabels=?,foodConfidence=? WHERE id=?",
-            [
+            """
+            UPDATE photos SET foodDetected=?1,foodLabels=?2,foodConfidence=?3
+            WHERE rowid=?4 AND (foodDetected IS NOT ?1 OR foodLabels IS NOT ?2 OR foodConfidence IS NOT ?3)
+            """, [
               .integer(matches.isEmpty ? 0 : 1), payload,
-              matches.lazy.map(\.confidence).max().map { .real(Double($0)) } ?? .null, .text(id),
+              matches.lazy.map(\.confidence).max().map { .real(Double($0)) } ?? .null, row["rowid"],
             ])
         }
         progress.yield(count)
       }
       try db.execute(PhotoFoodAnalyzer.updateVisits)
+      try Task.checkCancellation()
       return count
     }
   }

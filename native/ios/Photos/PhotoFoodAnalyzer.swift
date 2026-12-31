@@ -87,8 +87,14 @@ actor PhotoFoodAnalyzer {
     // candidate's rank on a subsequent page. Deep scans page the live pending index.
     var plan: ArraySlice<Candidate> = scope == .quick ? try await Self.samplePlan(database)[...] : []
     var retries: [Candidate] = []
-    var failedAutomatic = Set<String>()
-    let total = scope == .quick ? plan.count : try await Self.pendingCount(database, scope: scope)
+    var queue: ArraySlice<Int64> = []
+    let total: Int
+    if automatic {
+      queue = try await Self.automaticQueue(database)
+      total = queue.count
+    } else {
+      total = scope == .quick ? plan.count : try await Self.pendingCount(database, scope: scope)
+    }
     while true {
       try Task.checkCancellation()
       if automatic, started.duration(to: .now) >= .seconds(30) { break }
@@ -103,7 +109,9 @@ actor PhotoFoodAnalyzer {
         page = wave.filter { !positiveVisits.contains($0.visit ?? "") }
         if page.isEmpty { continue }
       } else {
-        page = try await Self.pendingPage(database, scope: scope, excluding: failedAutomatic)
+        page = automatic
+          ? try await Self.automaticPage(database, queue: &queue)
+          : try await Self.pendingPage(database, scope: scope)
         if page.isEmpty { break }
       }
       let ids = page.map(\.id)
@@ -123,8 +131,6 @@ actor PhotoFoodAnalyzer {
       let misses = ids.filter { !success.contains($0) }
       let retryIDs = try await Self.save(detections, ids: ids, misses: misses, automatic: automatic, in: database)
       retries = page.filter { retryIDs.contains($0.id) }
-      // Successful rows have left the queue. Only failures could recur on the next page.
-      if automatic { failedAutomatic.formUnion(misses) }
       let positives = detections.lazy.filter(\.isFood)
       if adaptive {
         let foodIDs = Set(positives.map(\.id))
@@ -184,7 +190,7 @@ actor PhotoFoodAnalyzer {
       try db.execute(
         """
         \(Self.updateVisits)
-        WHERE id IN (SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?)))
+        AND id IN (SELECT visitId FROM photos WHERE id IN (SELECT value FROM json_each(?)))
         """, [payload])
       return retry
     }
@@ -252,8 +258,10 @@ actor PhotoFoodAnalyzer {
   }
 
   private static let queued = "\(PalateSchema.pendingVision) AND (v.status IS NULL OR v.status!='rejected')"
+  private static let hasFood =
+    "EXISTS(SELECT 1 FROM photos p WHERE p.visitId=visits.id AND p.foodDetected=1)"
   static let updateVisits =
-    "UPDATE visits SET foodProbable=EXISTS(SELECT 1 FROM photos p WHERE p.visitId=visits.id AND p.foodDetected=1)"
+    "UPDATE visits SET foodProbable=\(hasFood) WHERE foodProbable IS NOT \(hasFood)"
 
   static func repairQueue(_ database: PalateDatabase) async throws -> Bool {
     try await database.write { db in
@@ -276,7 +284,7 @@ actor PhotoFoodAnalyzer {
     case .visit(let id): return ("FROM photos p WHERE \(pending) AND p.visitId=?", [.text(id)])
     case .automatic:
       return ("""
-        FROM automatic_photo_deep_scan_queue q JOIN photos p ON p.id=q.assetId
+        FROM automatic_photo_deep_scan_queue q CROSS JOIN photos p ON p.id=q.assetId
         LEFT JOIN visits v ON v.id=p.visitId WHERE \(queued)
         """, [])
     case .quick, .all:
@@ -292,18 +300,53 @@ actor PhotoFoodAnalyzer {
     }
   }
 
-  private static func pendingPage(
-    _ database: PalateDatabase, scope: Scope, excluding attempted: Set<String>
-  ) async throws -> [Candidate] {
-    var (from, args) = selection(scope)
-    if scope == .automatic {
-      from += " AND p.id NOT IN (SELECT value FROM json_each(?)) ORDER BY q.attemptCount,p.creationTime,p.id LIMIT 4"
-      args.append(try .json(attempted))
-    } else {
-      from += " ORDER BY p.creationTime,p.id LIMIT 64"
+  // Order compact row identifiers once (8 bytes per entry) instead of sorting every four photos.
+  // Advancing the slice also prevents same-run retries of unavailable assets.
+  private static func automaticQueue(_ database: PalateDatabase) async throws -> ArraySlice<Int64> {
+    let (from, _) = selection(.automatic)
+    return try await database.read { db in
+      try Task.checkCancellation()
+      var ids: [Int64] = []
+      try db.forEach(
+        "SELECT q.rowid queueID \(from) ORDER BY q.attemptCount,p.creationTime,q.assetId"
+      ) { row in
+        try Task.checkCancellation()
+        if case .integer(let id) = row["queueID"] { ids.append(id) }
+      }
+      return ids[...]
     }
-    return try await database.read { [from, args] db in
-      try db.rows("SELECT p.id,p.visitId " + from, args)
+  }
+
+  private static func automaticPage(
+    _ database: PalateDatabase, queue: inout ArraySlice<Int64>
+  ) async throws -> [Candidate] {
+    let (from, _) = selection(.automatic)
+    while !queue.isEmpty {
+      try Task.checkCancellation()
+      let next = queue.prefix(4)
+      queue.removeFirst(next.count)
+      // Visits can be rejected and photos can be unlinked during the scan.
+      // Resolve just this page by primary key, using the current eligibility rules.
+      let placeholders = Array(repeating: "?", count: next.count).joined(separator: ",")
+      let ids = try await database.read { db in
+        try db.rows(
+          """
+          SELECT q.assetId \(from) AND q.rowid IN (\(placeholders))
+          ORDER BY q.attemptCount,p.creationTime,q.assetId
+          """, next.map(SQLValue.integer)
+        ).compactMap { $0.string("assetId") }
+      }
+      if !ids.isEmpty { return ids.map { Candidate(id: $0, visit: nil) } }
+    }
+    return []
+  }
+
+  private static func pendingPage(
+    _ database: PalateDatabase, scope: Scope
+  ) async throws -> [Candidate] {
+    let (from, args) = selection(scope)
+    return try await database.read { db in
+      try db.rows("SELECT p.id,p.visitId " + from + " ORDER BY p.creationTime,p.id LIMIT 64", args)
         .compactMap { row in
           row.string("id").map { Candidate(id: $0, visit: row.string("visitId")) }
         }

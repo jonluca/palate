@@ -18,7 +18,6 @@ struct JournalReviewView: View {
   @State private var loadedKeys = 0
   @State private var ahead = JournalPreviewWindow()
   private var exactCount: Int { queue?.exactCount ?? 0 }
-  private var manifest: JournalReviewManifest? { queue?.manifest }
   @State private var approvalTargets: [JournalReviewManifest.Entry]?
   @State private var approvingAll = false
   @State private var rowActions = [String: JournalVisit.Status]()
@@ -39,7 +38,7 @@ struct JournalReviewView: View {
   private var motion: ReviewMotion { ReviewMotion(fast: fast, reduceMotion: reduceMotion) }
   private var canApproveAll: Bool { !approvingAll && rowActions.isEmpty && !placeholder }
   private var placeholder: Bool { !loadFailed && displayedFilter != currentFilter }
-  private var more: Bool { loadedKeys < (queue?.keys.count ?? 0) }
+  private var more: Bool { loadedKeys < (queue?.visibleCount ?? 0) }
   private var pageFailed: Bool { pages.hasFailed(request) && pages.isAppend(request) }
   private var loadFailed: Bool { pages.hasFailed(request) && !pageFailed }
 
@@ -47,8 +46,8 @@ struct JournalReviewView: View {
     guard let queue else {
       return loadFailed ? "Your review queue could not be loaded" : "Loading visits…"
     }
-    guard !queue.manifest.entries.isEmpty else { return "No visits pending review" }
-    let count = queue.keys.count - exactCount
+    guard queue.pendingCount > 0 else { return "No visits pending review" }
+    let count = queue.visibleCount - exactCount
     let manual = JournalStats.countLabel(count, "visit needs", "visits need") + " manual review"
     guard exactCount > 0 else { return manual }
     let exact = JournalStats.countLabel(exactCount, "exact match", "exact matches") + " shown first"
@@ -146,13 +145,13 @@ struct JournalReviewView: View {
         Text(summary).font(.footnote).foregroundStyle(PalateStyle.secondaryText)
       }
       if exactCount > 1 {
-        Button { approvalTargets = manifest?.exact } label: {
+        Button { approvalTargets = queue?.exactMatches() } label: {
           Label("Approve All Exact Matches (\(exactCount.formatted()))", systemImage: "checkmark.circle.fill")
             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
             .frame(maxWidth: .infinity, minHeight: 44).background(.green, in: .rect(cornerRadius: 12))
         }.buttonStyle(.plain).disabled(!canApproveAll)
       }
-      if let manifest, manifest.entries.count > exactCount {
+      if let queue, queue.pendingCount > exactCount {
         DisclosureGroup(isExpanded: Binding(get: { !collapsed }, set: { collapsed = !$0 })) {
           HStack(spacing: 8) {
             chip("Food", on: displayedFilter.food, setting: $food, scroll: scroll)
@@ -188,9 +187,9 @@ struct JournalReviewView: View {
         Text("Try again to load your review queue.").foregroundStyle(PalateStyle.secondaryText)
         Button("Try again") { Task { await load(request, refresh: true) } }.buttonStyle(.borderedProminent)
       }
-    } else if manifest == nil || placeholder {
+    } else if queue == nil || placeholder {
       ProgressView("Loading visits…").frame(maxWidth: .infinity)
-    } else if manifest?.entries.isEmpty == true {
+    } else if queue?.pendingCount == 0 {
       ContentUnavailableView {
         Label("Review complete", systemImage: "checkmark.circle.fill")
       } description: {
@@ -262,10 +261,7 @@ struct JournalReviewView: View {
     // decision still leaves the visible list, even if the next read fails.
     rows.removeAll { removing.contains($0.id) }
     if canPatch, let queue {
-      let remaining = queue.manifest.removing(removing)
-      self.queue = JournalReviewQueue(
-        manifest: remaining, filter: request.filter, restoredID: queue.restoredID)
-      loadedKeys -= queue.keys.prefix(loadedKeys).count { removing.contains($0.id) }
+      self.queue = queue.removing(removing, loaded: &loadedKeys)
       // A large bulk approval can remove the entire loaded range. Let the
       // screen task refill it even when there is no visible row to prefetch.
       if !more || loadedKeys >= 8 {
@@ -293,11 +289,11 @@ struct JournalReviewView: View {
         if append, let cached {
           list = cached
         } else {
-          let manifest = try cached?.manifest ?? JournalReviewManifest.load(db)
+          let manifest = try cached?.remainingManifest() ?? JournalReviewManifest.load(db)
           list = JournalReviewQueue(manifest: manifest, filter: key.filter, restoredID: keepVisible)
         }
         let restoreIndex = restored.flatMap { id in list.keys.firstIndex { $0.id == id } }
-        let end = min(list.keys.count, max(key.count, (restoreIndex ?? -1) + 1))
+        let end = min(list.visibleCount, max(key.count, (restoreIndex ?? -1) + 1))
         let page = try list.page(db, range: offset..<end, previous: previous)
         return (list, page, end, restored)
       }

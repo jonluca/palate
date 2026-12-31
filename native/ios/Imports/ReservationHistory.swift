@@ -82,9 +82,11 @@ enum ReservationHistory {
       }
       for key in ambiguous { known[key] = nil }
     }
+    let checkVisits = distinct.count > 1 && distinct.values.contains { $0.localStart == nil }
+    let span = checkVisits ? try ReservationImport.longestVisit(db) : .infinity
     review.rows = try distinct.values.compactMap { row in
       let booking = row.missingPlaceKey.flatMap { known[$0] }?.locating(row) ?? row
-      if booking.localStart == nil, let reason = try ReservationImport.exclusion(booking, db: db) {
+      if booking.localStart == nil, let reason = try ReservationImport.exclusion(booking, db: db, span: span) {
         review.skip(reason)
         return nil
       }
@@ -96,7 +98,9 @@ enum ReservationHistory {
   static func review(
     _ rows: [ProviderBooking], in database: PalateDatabase, guide: ReservationGuideReader
   ) async throws -> Review {
-    let first = try await database.read { try candidates(rows, db: $0) }
+    let first = try await database.read { db in
+      try db.transaction(deferred: true) { try candidates(rows, db: db) }
+    }
     try Task.checkCancellation()
     let searched = try await places(Set(first.rows.compactMap(\.missingPlaceQuery)))
     try Task.checkCancellation()
@@ -108,11 +112,13 @@ enum ReservationHistory {
       db, fallback in
       var review = Review(confirmed: first.confirmed, dismissed: first.dismissed)
       let now = Date.now.timeIntervalSince1970 * 1000
+      let span = located.count > 1 ? try ReservationImport.longestVisit(db) : .infinity
+      var nearby = Nearby()
       review.rows = try located.compactMap { booking, zone -> ProviderBooking? in
         try Task.checkCancellation()
         var row = booking
         if row.located {
-          row.match = try nearby(row, db: db)
+          row.match = try nearby.match(row, db: db)
         } else if let key = placeKey(row.restaurantName), let match = fallback[key] {
           row.match = match
           row.latitude = match.latitude
@@ -122,7 +128,7 @@ enum ReservationHistory {
           review.invalid += 1
           return nil
         }
-        if let reason = try ReservationImport.exclusion(row, db: db, includeNearby: true) {
+        if let reason = try ReservationImport.exclusion(row, db: db, span: span, includeNearby: true) {
           review.skip(reason)
           return nil
         }
@@ -131,7 +137,11 @@ enum ReservationHistory {
       return review
     }
     let unresolved = Set(located.compactMap { $0.booking.missingPlaceKey })
-    if unresolved.isEmpty { return try await database.read { try finish($0, [:]) } }
+    if unresolved.isEmpty {
+      return try await database.read { db in
+        try db.transaction(deferred: true) { try finish(db, [:]) }
+      }
+    }
     guard let url = await database.databaseURL else { throw StorageError("Journal unavailable.") }
     return try await guide.read(unresolved, from: database, url: url, finish: finish)
   }
@@ -143,7 +153,10 @@ enum ReservationHistory {
   // The legacy comparison alphabet excludes many writing systems. Two different names
   // that both reduce to an empty string must never supply each other's location.
   static func placeKey(_ name: String) -> String? {
-    let key = normalized(name)
+    placeKey(name, normalized: normalized(name))
+  }
+
+  private static func placeKey(_ name: String, normalized key: String) -> String? {
     if !key.isEmpty { return key }
     let literal = name.trimmingCharacters(in: .whitespacesAndNewlines)
     // "=" is outside the normalized alphabet, keeping these literal keys disjoint.
@@ -161,30 +174,67 @@ enum ReservationHistory {
       distance: row.double("distance") ?? 0)
   }
 
-  private static func nearby(_ booking: ProviderBooking, db: SQLiteConnection) throws
-    -> ProviderBooking.Match?
-  {
-    guard let lat = booking.latitude, let lon = booking.longitude,
-      let key = placeKey(booking.restaurantName) else { return nil }
-    let matched = try db.rows(
-      """
-      SELECT m.id,m.name,m.latitude,m.longitude,m.address,m.cuisine,m.award,
-        palate_distance(?1,?2,m.latitude,m.longitude) distance
-      FROM michelin_restaurant_spatial_index s CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
-      WHERE s.minimumLatitude<=?1+0.0091 AND s.maximumLatitude>=?1-0.0091 AND distance<=1000
-      AND (abs(?1)>84 OR abs(?2)>179.9 OR (s.minimumLongitude<=?2+0.1 AND s.maximumLongitude>=?2-0.1))
-      AND m.datasetVersion IN ((SELECT value FROM app_metadata WHERE key='michelin_dataset_version'),
-        'historical-'||(SELECT value FROM app_metadata WHERE key='michelin_dataset_version'))
-      ORDER BY distance,m.rowid
-      """, [.real(lat), .real(lon)]
-    ).compactMap(guideMatch)
-    if let exact = matched.first(where: { placeKey($0.name) == key }) { return exact }
-    guard !key.hasPrefix("=") else { return nil }
-    return matched.first {
-      $0.distance <= 250
-        && (CalendarRestaurantNameMatcher.isExactMatch(
-          calendarTitle: booking.restaurantName, restaurantName: $0.name)
-          || CalendarRestaurantNameMatcher.isFuzzyMatch(booking.restaurantName, $0.name))
+  // Scoped to the current guide snapshot. Byte keys keep canonically equivalent
+  // spellings separate when the legacy normalizer would treat them differently.
+  private struct Nearby {
+    private struct Venue: Hashable {
+      let latitude, longitude: Double
+      let title: Data
+    }
+
+    private var names: [Data: CalendarMatchName] = [:]
+    private var matches: [Venue: ProviderBooking.Match?] = [:]
+
+    mutating func match(_ booking: ProviderBooking, db: SQLiteConnection) throws -> ProviderBooking.Match? {
+      guard let lat = booking.latitude, let lon = booking.longitude else { return nil }
+      let venue = Venue(latitude: lat, longitude: lon, title: Data(booking.restaurantName.utf8))
+      if let cached = matches[venue] { return cached }
+      let result = try search(booking.restaurantName, lat: lat, lon: lon, db: db)
+      matches[venue] = .some(result)
+      return result
+    }
+
+    private mutating func search(_ title: String, lat: Double, lon: Double, db: SQLiteConnection) throws
+      -> ProviderBooking.Match?
+    {
+      guard let key = placeKey(title) else { return nil }
+      // A 1 km spherical cap spans at most asin(sin(1km/R)/cos(latitude))
+      // longitude either side. Use the full range at the poles and date line.
+      let radians = Double.pi / 180
+      let width = asin(min(1, sin(1_000.0 / 6_371_000) / cos(lat * radians))) / radians + 0.000001
+      let wraps = abs(lon) + width >= 180 || abs(lat) > 89.99
+      let rows = try db.rows(
+        """
+        SELECT m.rowid,m.name,palate_distance(?1,?2,m.latitude,m.longitude) distance
+        FROM michelin_restaurant_spatial_index s CROSS JOIN michelin_restaurants m ON m.rowid=s.restaurantRowId
+        WHERE s.minimumLatitude<=?1+0.0091 AND s.maximumLatitude>=?1-0.0091 AND distance<=1000
+          AND m.id IS NOT NULL
+          AND s.minimumLongitude<=?3 AND s.maximumLongitude>=?4
+          AND m.datasetVersion IN ((SELECT value FROM app_metadata WHERE key='michelin_dataset_version'),
+            'historical-'||(SELECT value FROM app_metadata WHERE key='michelin_dataset_version'))
+        ORDER BY distance,m.rowid
+        """, [.real(lat), .real(lon), .real(wraps ? 180 : lon + width), .real(wraps ? -180 : lon - width)])
+      guard let winner = choose(rows, title: title, key: key) else { return nil }
+      return try db.first(
+        "SELECT id,name,latitude,longitude,address,cuisine,award,? distance FROM michelin_restaurants WHERE rowid=?",
+        [winner["distance"], winner["rowid"]]).flatMap(guideMatch)
+    }
+
+    private mutating func choose(_ rows: [SQLRow], title: String, key: String) -> SQLRow? {
+      var close: [(SQLRow, CalendarMatchName)] = []
+      for row in rows {
+        guard let value = row.string("name") else { continue }
+        let bytes = Data(value.utf8)
+        let name = names[bytes] ?? CalendarMatchName(value)
+        names[bytes] = name
+        if placeKey(value, normalized: name.exact) == key { return row }
+        if (row.double("distance") ?? .infinity) <= 250 { close.append((row, name)) }
+      }
+      guard !key.hasPrefix("="), !close.isEmpty else { return nil }
+      // Exact title matching cleans event affixes. Fuzzy matching uses the raw title.
+      let event = CalendarMatchName(eventTitle: title)
+      let fuzzy = CalendarMatchName(title)
+      return close.first { event.matchesExactly($0.1) || fuzzy.matchesFuzzily($0.1) }?.0
     }
   }
 }

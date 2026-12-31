@@ -8,34 +8,98 @@ struct JournalReviewQueue: Sendable {
     var activeCount: Int { (food ? 1 : 0) + (restaurant ? 1 : 0) }
   }
 
-  let manifest: JournalReviewManifest
+  private let manifest: JournalReviewManifest
+  private let filter: Filter
+  // Keep the original order immutable. Most swipes consume the head of one
+  // contiguous range. A later card can leave a hole without moving the tail.
   let keys: [JournalReviewManifest.Entry]
-  let exactCount: Int
-  let eligibleMaps: Set<String>
-  let restoredID: String?
+  private let manualStart: Int
+  private var active: IndexSet
+  private(set) var restoredID: String?
+  private(set) var eligibleMaps: Set<String>
+  var exactCount: Int { active.count(in: 0..<manualStart) }
+  var visibleCount: Int { active.count }
+  var pendingCount: Int { manifest.entries.count - (keys.count - active.count) }
 
   init(manifest: JournalReviewManifest, filter: Filter, restoredID: String? = nil) {
     self.manifest = manifest
+    self.filter = filter
     var visible = manifest.matching(food: filter.food, restaurant: filter.restaurant)
-    exactCount = visible.prefix { $0.matchedRestaurant != nil }.count
+    manualStart = visible.prefix { $0.matchedRestaurant != nil }.count
     // Undo can turn a pinned exact match into a manual choice excluded by Food.
     // Show just that card after the exact matches without changing the user's filters.
     if let restoredID, !visible.contains(where: { $0.id == restoredID }),
       let restored = manifest.entries.first(where: { $0.id == restoredID })
     {
-      visible.insert(restored, at: exactCount)
+      visible.insert(restored, at: manualStart)
       self.restoredID = restoredID
     } else {
       self.restoredID = nil
     }
     keys = visible
-    eligibleMaps = Set(keys.dropFirst(exactCount).prefix(8).map(\.id))
+    active = IndexSet(integersIn: keys.indices)
+    eligibleMaps = Set(keys.dropFirst(manualStart).prefix(8).map(\.id))
+  }
+
+  func removing(_ ids: Set<String>, loaded: inout Int) -> Self {
+    guard !ids.isEmpty else { return self }
+    var updated = self
+    var removed = IndexSet()
+    let loadedBefore = loaded
+    for (offset, index) in active.enumerated() where ids.contains(keys[index].id) {
+      removed.insert(index)
+      if offset < loadedBefore { loaded -= 1 }
+      if removed.count == ids.count { break }
+    }
+    // A filter change can finish while a decision is being saved. Drop hidden
+    // targets too, so switching filters again cannot restore a reviewed visit.
+    if removed.count < ids.count {
+      return Self(manifest: remainingManifest().removing(ids), filter: filter, restoredID: restoredID)
+    }
+    updated.active.subtract(removed)
+    if let restoredID, ids.contains(restoredID) { updated.restoredID = nil }
+    if !eligibleMaps.isDisjoint(with: ids) {
+      let manual = updated.active.intersection(IndexSet(integersIn: manualStart..<keys.count))
+      updated.eligibleMaps = Set(manual.prefix(8).map { keys[$0].id })
+    }
+    return updated
+  }
+
+  // Only a filter change needs to combine the original hidden rows with the
+  // surviving visible ones. This happens on the database actor, off the UI.
+  func remainingManifest() -> JournalReviewManifest {
+    guard active.count < keys.count else { return manifest }
+    let reviewed = IndexSet(integersIn: keys.indices).subtracting(active)
+    return manifest.removing(Set(reviewed.map { keys[$0].id }))
+  }
+
+  func exactMatches() -> [JournalReviewManifest.Entry] {
+    active.prefix(while: { $0 < manualStart }).map { keys[$0] }
+  }
+
+  // Page offsets count live entries. Skip entire ranges at once, including
+  // the untouched suffix of a large queue, instead of walking previous pages.
+  private func entries(in range: Range<Int>) -> [JournalReviewManifest.Entry] {
+    var offset = 0
+    var result = [JournalReviewManifest.Entry]()
+    result.reserveCapacity(range.count)
+    for run in active.rangeView {
+      let end = offset + run.count
+      if end > range.lowerBound {
+        let start = run.lowerBound + max(0, range.lowerBound - offset)
+        let stop = run.lowerBound + min(run.count, range.upperBound - offset)
+        result.append(contentsOf: keys[start..<stop])
+      }
+      if end >= range.upperBound { break }
+      offset = end
+    }
+    return result
   }
 
   func page(
     _ db: SQLiteConnection, range: Range<Int>, previous: [JournalReviewRow]
   ) throws -> [JournalReviewRow] {
-    let entries = keys[range]
+    let entries = entries(in: range)
     // SQLite keys compare byte-for-byte. Using the UTF-8 bytes avoids reusing
     // a different visit whose ID has a canonically equivalent spelling.
     var rows = Dictionary(uniqueKeysWithValues: previous.map { (Data($0.id.utf8), $0) })

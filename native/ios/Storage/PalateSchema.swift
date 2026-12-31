@@ -14,6 +14,12 @@ enum PalateSchema {
       assetId TEXT PRIMARY KEY NOT NULL REFERENCES photos(id) ON DELETE CASCADE
     )
     """
+  // Older journals have this partial index on creationTime alone. It still
+  // supports a range seek, with only ties needing a secondary sort.
+  static let groupingIndex = """
+    CREATE INDEX IF NOT EXISTS idx_photos_unvisited_with_location ON photos(creationTime,id)
+    WHERE visitId IS NULL AND latitude IS NOT NULL AND longitude IS NOT NULL
+    """
   static let availableForGrouping = """
     p.visitId IS NULL AND p.id IS NOT NULL AND typeof(p.creationTime) IN ('integer','real')
       AND p.latitude BETWEEN -90 AND 90 AND p.longitude BETWEEN -180 AND 180
@@ -77,8 +83,7 @@ enum PalateSchema {
     );
     CREATE INDEX IF NOT EXISTS idx_photos_food_labels ON photos(visitId)
       WHERE foodDetected = 1 AND foodLabels IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_photos_unvisited_with_location ON photos(creationTime)
-      WHERE visitId IS NULL AND latitude IS NOT NULL AND longitude IS NOT NULL;
+    \(groupingIndex);
     CREATE TABLE IF NOT EXISTS automatic_photo_deep_scan_queue (
       assetId TEXT PRIMARY KEY NOT NULL, attemptCount INTEGER NOT NULL DEFAULT 0
     );

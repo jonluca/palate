@@ -110,7 +110,8 @@ actor PhotoMetadataScanner {
       return try db.hasRow(
         """
         SELECT 1 FROM app_metadata WHERE key='automatic_photo_quick_pipeline_incomplete' AND value='1'
-        UNION ALL SELECT 1 FROM photos p WHERE \(PalateSchema.availableForGrouping)
+        UNION ALL SELECT 1 FROM photos p INDEXED BY idx_photos_unvisited_with_location
+        WHERE \(PalateSchema.availableForGrouping)
         """
       )
     }

@@ -92,18 +92,54 @@ enum JournalPagingTests {
         ('literal','Kiku %_ Café',0,0),('plain','Kiku Bar',0,0);
       """)
     for term in ["%_", "CAFÉ", "cafe\u{301}", "KIKU %"] {
-      let rows = try JournalRead.search(db, term)
+      let rows = try JournalRead.search(db, term, revision: 0).results
       precondition(rows.map(\.id) == ["literal"], "Incorrect literal search for \(term)")
     }
-    let rows = try JournalRead.search(db, "Kiku")
-    let page = JournalRead.GuideSearchPage(revision: 0, query: "Kiku", results: rows)
+    let page = try JournalRead.search(db, "Kiku", revision: 0)
     let narrowed = try JournalRead.search(db, "Kiku B", revision: 0, previous: page)
-    precondition(narrowed.map(\.id) == ["plain"])
+    precondition(narrowed.results.map(\.id) == ["plain"])
     try db.execute("DELETE FROM michelin_restaurants WHERE id='plain'")
     let fresh = try JournalRead.search(db, "Kiku", revision: 1, previous: page)
-    precondition(fresh.map(\.id) == ["literal"], "Reused guide results across revisions")
+    precondition(fresh.results.map(\.id) == ["literal"], "Reused guide results across revisions")
+    try checkBroadSearch(db)
     try checkHome(db)
     print("Passed page retries, stale reads, refresh depth and Review filtering")
+  }
+
+  private static func checkBroadSearch(_ db: SQLiteConnection) throws {
+    try db.script(
+      """
+      SAVEPOINT search;
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<8192)
+      INSERT INTO michelin_restaurants(id,name,latitude,longitude)
+        SELECT 'row-'||i,CASE WHEN i<100 THEN 'Broad prefix ' ELSE 'Broad ' END||i,0,0 FROM n;
+      """)
+    let broad = try JournalRead.search(db, "Broad", revision: 1)
+    let prefix = try JournalRead.search(db, "Broad prefix", revision: 1, previous: broad)
+    precondition(broad.results.count == 50 && prefix.results.count == 50)
+    let last = try JournalRead.search(db, "Broad prefix 99", revision: 1, previous: prefix)
+    precondition(last.results.map(\.id) == ["row-99"], "Lost matching row after a truncated guide page")
+    let shorter = try JournalRead.search(db, "Broad", revision: 1, previous: last)
+    precondition(shorter.results.map(\.id) == broad.results.map(\.id))
+    try db.script(
+      """
+      INSERT INTO restaurants(id,name,latitude,longitude)
+        SELECT id,name,0,0 FROM michelin_restaurants WHERE name LIKE 'Broad prefix %';
+      WITH sample(t,status) AS (VALUES(1000,'confirmed'),(2000,'confirmed'),(3000,'pending'),(4000,'rejected'))
+      INSERT INTO visits(id,restaurantId,status,startTime,endTime,centerLat,centerLon)
+        SELECT r.id||'-'||t,r.id,status,t,t,0,0 FROM restaurants r CROSS JOIN sample
+        WHERE r.name LIKE 'Broad prefix %' AND (r.id!='row-1' OR status!='confirmed');
+      """)
+    let first = try JournalRead.searchedVisits(db, name: "broad", offset: 0)
+    let second = try JournalRead.searchedVisits(db, name: "broad", offset: first.count)
+    let expected = (0..<100).filter { $0 != 1 }.map { "row-\($0)" }.sorted()
+    precondition(first.count == 64 && (first + second).map(\.id) == expected)
+    precondition((first + second).allSatisfy {
+      $0.visitCount == 2 && $0.lastVisit == Date(timeIntervalSince1970: 2)
+    })
+    let remaining = try JournalRead.search(db, "Broad prefix", revision: 2, previous: prefix)
+    precondition(remaining.results.map(\.id) == ["row-1"])
+    try db.script("ROLLBACK TO search; RELEASE search;")
   }
 
   private static func checkHome(_ db: SQLiteConnection) throws {

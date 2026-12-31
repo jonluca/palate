@@ -78,6 +78,7 @@ struct JournalVisitsTests {
     let b = try JournalRead.place(db, id: "B")!
     let c = try JournalRead.place(db, id: "C")!
     JournalSwipeTests.run(b, c)
+    try JournalSwipeTests.checkQueue(db)
     let pending = try JournalVisitDetails.load(db, id: "v001")!
     precondition(pending.choice(selectedID: nil)?.id == "A" && pending.award == "3 Stars")
     try JournalWrite.confirm(db, visitID: "v001", date: pending.visit.start, place: b)

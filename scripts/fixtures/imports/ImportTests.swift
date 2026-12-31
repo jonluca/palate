@@ -9,7 +9,9 @@ struct ImportTests {
     checkNavigation()
     try checkPages()
     try await providerReview(database)
+    try await checkReservationMatching(database)
     try await checkGrouping(database)
+    try await checkSpatialBounds(database)
     try await checkGuideReader(database)
     try await calendarTitleProgress()
     try await calendarImport(database)
@@ -96,6 +98,44 @@ struct ImportTests {
       precondition(abs(group!.double("centerLon")!) > 179.999)
     }
     print("Passed multi-page photo grouping, manual exclusions and date-line suggestions")
+  }
+
+  private static func checkSpatialBounds(_ database: PalateDatabase) async throws {
+    try await database.write { db in
+      // Exercise an upgraded journal with its original index and a tied page boundary.
+      try db.script("""
+        DROP INDEX idx_photos_unvisited_with_location;
+        CREATE INDEX idx_photos_unvisited_with_location ON photos(creationTime)
+          WHERE visitId IS NULL AND latitude IS NOT NULL AND longitude IS NOT NULL;
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+        INSERT INTO photos(id,uri,creationTime,latitude,longitude)
+          SELECT 'north-'||i,'file',20000000,84,10 FROM n;
+        INSERT INTO photos(id,uri,creationTime,latitude,longitude)
+          VALUES ('south','file',40000000,-84,-10);
+        INSERT INTO ignored_locations(id,latitude,longitude,radius,createdAt)
+          VALUES ('wide',84.003,10,340,0),('narrow',-84.003,-10,100,0);
+        WITH points(id,lon) AS (VALUES ('near',-9.99145),('far',-9.9829),('outside',-9.9827))
+        INSERT INTO michelin_restaurants(id,name,latitude,longitude,datasetVersion)
+          SELECT id,id,-84,lon,value FROM points,app_metadata WHERE key='michelin_dataset_version';
+        """)
+    }
+    let grouped = try await PhotoVisitGrouper.run(database: database)
+    precondition(grouped == 2)
+    for refresh in [false, true] {
+      if refresh { _ = try await database.recomputeSuggestions() }
+      try await database.read { db in
+        let north = try db.first("SELECT status,photoCount FROM visits WHERE centerLat=84")
+        precondition(north?.string("status") == "rejected" && north?.int("photoCount") == 1001)
+        let south = try db.first("SELECT status,suggestedRestaurantId FROM visits WHERE centerLat=-84")
+        precondition(south?.string("status") == "pending" && south?.string("suggestedRestaurantId") == "near")
+        let suggestions = try db.rows("""
+          SELECT s.restaurantId FROM visit_suggested_restaurants s JOIN visits v ON v.id=s.visitId
+          WHERE v.centerLat=-84 ORDER BY s.distance
+          """).compactMap { $0.string("restaurantId") }
+        precondition(suggestions == ["near", "far"])
+      }
+    }
+    print("Passed tied photo pages, variable ignore radii and high-latitude restaurant cutoffs")
   }
 
   private static func checkGuideReader(_ database: PalateDatabase) async throws {
@@ -220,6 +260,56 @@ struct ImportTests {
     }
     precondition(stale == [located.id] && action == "approved")
     print("Passed partial reservation approval, saved review and dismissal")
+  }
+
+  private static func checkReservationMatching(_ database: PalateDatabase) async throws {
+    try await database.write { db in
+      try db.script(
+        """
+        WITH venues(id,name,lat,lon) AS (VALUES
+          ('fixture-near','Rosa Metropolis Arcadia',0,179.9998),
+          ('fixture-exact','Rosa Metropolis',0,-179.994),
+          ('fixture-polar','寿司試験店',89.998,180))
+        INSERT INTO michelin_restaurants(id,name,latitude,longitude,datasetVersion)
+        SELECT id,name,lat,lon,value FROM venues,app_metadata WHERE key='michelin_dataset_version';
+        """)
+    }
+    let date = Date(timeIntervalSince1970: 1_500_000_000)
+    func booking(_ day: Int, _ name: String, polar: Bool = false) -> ProviderBooking {
+      ReservationFields.booking(
+        provider: .tock, name: name, sourceID: "test-\(day)", venueID: name,
+        date: date.addingTimeInterval(Double(day) * 86_400),
+        latitude: polar ? 89.998 : 0, longitude: polar ? 0 : 179.9999)
+    }
+    var first = booking(0, "Rosa Metropolis")
+    first.endTime = first.startTime + 4 * 86_400_000
+    let second = booking(3, "Rosa Metropolis")
+    let guide = ReservationGuideReader()
+    let review = try await ReservationHistory.review(
+      [first, second, booking(5, "寿司試験店", polar: true), booking(6, "Rosa")],
+      in: database, guide: guide)
+    let matches = review.rows.map { $0.match?.id ?? "-" }
+    precondition(
+      matches == ["fixture-near", "fixture-polar", "fixture-exact", "fixture-exact"],
+      "Unexpected matches: \(matches)")
+    // The first approval extends the searchable interval for the second booking.
+    let processed = try await ReservationImport.apply(
+      [first, second], provider: .tock, action: .approved, database: database)
+    precondition(processed == [first.id, second.id])
+    let after = try await ReservationHistory.review(
+      [second, booking(7, "Rosa Metropolis")], in: database, guide: guide)
+    precondition(after.confirmed == 1 && after.rows.count == 1)
+    try await database.write { db in
+      let links = try db.rows("SELECT sourceEventId FROM reservation_import_sources WHERE source='tock'")
+      precondition(links.map { $0.string("sourceEventId") } == ["tock:test-0"])
+      try db.script(
+        """
+        DELETE FROM visits WHERE calendarEventId='tock:test-0';
+        DELETE FROM reservation_import_review_exclusions WHERE source='tock';
+        DELETE FROM michelin_restaurants WHERE id LIKE 'fixture-%';
+        """)
+    }
+    print("Passed long reservation overlaps, repeated names, fuzzy fallback and geographic boundaries")
   }
 
   @MainActor

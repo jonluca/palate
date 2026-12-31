@@ -8,8 +8,40 @@ enum JournalStatsDetailsTests {
     try checkRestaurants(db)
     try db.execute("DELETE FROM visits")
     try checkLocalDates(db)
+    try db.execute("DELETE FROM visits")
+    try checkAvailableYears(db)
     print("Passed Stats photo rankings, map pins, geography, cuisines and venue-local dining times")
     try db.script("ROLLBACK TO stats_details; RELEASE stats_details;")
+  }
+
+  private static func checkAvailableYears(_ db: SQLiteConnection) throws {
+    let empty = try JournalStats.availableYears(db)
+    precondition(empty.isEmpty)
+    // Neither UTC year containing only a New Year's visit is a local visit year.
+    // The January SF visit belongs to 1969, the December Tokyo visit to 2026.
+    try db.script(
+      """
+      WITH meals(id,utc,lat,lon,status) AS (VALUES
+        ('west','1970-01-01 05:00',37.77,-122.42,'confirmed'),
+        ('earlier','1950-06-01',35.68,139.65,'confirmed'),
+        ('inside','2012-01-02',35.68,139.65,'confirmed'),
+        ('duplicate','2012-10-12',37.77,-122.42,'confirmed'),
+        ('east','2025-12-31 16:00',35.68,139.65,'confirmed'),
+        ('ignored','2027-01-01',35.68,139.65,'pending'))
+      INSERT INTO visits(id,status,startTime,endTime,centerLat,centerLon)
+        SELECT id,status,unixepoch(utc)*1000,(unixepoch(utc)+3600)*1000,lat,lon FROM meals;
+      """)
+    let years = try JournalStats.availableYears(db)
+    let all = try JournalStats.load(db, year: nil)
+    precondition(years == [2026, 2012, 1969, 1950] && years == all.years.keys.sorted(by: >))
+
+    // Out-of-range timestamps cannot advance the indexed year cursor.
+    try db.execute("UPDATE visits SET startTime=? WHERE id='east'", [.integer(.max)])
+    let legacyYears = try JournalStats.availableYears(db)
+    var calendar = JournalStats.VisitCalendar()
+    let reference = try db.rows("SELECT * FROM visits WHERE status='confirmed'")
+      .compactMap { calendar.components($0).year }
+    precondition(legacyYears == Set(reference).sorted(by: >))
   }
 
   private static func checkRestaurants(_ db: SQLiteConnection) throws {

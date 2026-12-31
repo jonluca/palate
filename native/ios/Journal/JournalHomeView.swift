@@ -222,8 +222,7 @@ struct JournalHomeView: View {
         try Task.checkCancellation()
         let matches = Result<JournalRead.GuideSearchPage?, Error> {
           guard !append, filter.searchGuide else { return nil }
-          let results = try JournalRead.search(db, filter.term, revision: key.revision, previous: previous)
-          return .init(revision: key.revision, query: filter.term, results: results)
+          return try JournalRead.search(db, filter.term, revision: key.revision, previous: previous)
         }
         return (rows, matches)
       }
