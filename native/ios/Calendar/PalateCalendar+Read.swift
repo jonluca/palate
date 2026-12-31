@@ -22,12 +22,18 @@ extension PalateCalendar {
     return Self.rawEvents(range, in: events, calendars: selectedCalendars).compactMap(Self.record)
   }
 
-  private static func record(_ event: EKEvent) -> CalendarMatchingEvent? {
+  private static func eligibleTitle(_ event: EKEvent) -> String? {
     // Asking for the actual rules can trigger a trip to the calendar daemon
     // for every single event. Check the flag before loading any details.
     guard !event.isAllDay, !event.hasRecurrenceRules,
       let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-      CalendarMatchingEventEvaluator.isEligibleTitle(title),
+      CalendarMatchingEventEvaluator.isEligibleTitle(title)
+    else { return nil }
+    return title
+  }
+
+  private static func record(_ event: EKEvent) -> CalendarMatchingEvent? {
+    guard let title = eligibleTitle(event),
       let start = event.startDate, let end = event.endDate, start <= end,
       let calendar = event.calendar
     else { return nil }
@@ -41,16 +47,11 @@ extension PalateCalendar {
       calendarTitle: calendar.title)
   }
 
-  private struct Page: Sendable {
-    let index: Int
-    let events: [CalendarMatchingEvent]
-  }
-
   // EventKit retains registered objects in each store. Limit that working set to
   // one range per reader. Only value snapshots may leave the reader's task.
   private static func read(
-    _ batch: CalendarEnrichmentPlan.Batch, index: Int, calendarIDs: Set<String>
-  ) throws -> Page {
+    _ batch: CalendarEnrichmentPlan.Batch, calendarIDs: Set<String>
+  ) throws -> [CalendarMatchingEvent] {
     try Task.checkCancellation()
     return try autoreleasepool {
       let reader = EKEventStore()
@@ -70,25 +71,26 @@ extension PalateCalendar {
       // Preserve the order of the original queries even if EventKit returns
       // an unsorted batch or a later task finishes first.
       eligible.sort { $0.window < $1.window }
-      return Page(index: index, events: eligible.map(\.event))
+      return eligible.map(\.event)
     }
   }
 
-  private func read(
-    _ batches: [CalendarEnrichmentPlan.Batch], key: String,
-    progress: @MainActor @Sendable (Int) -> Void
-  ) async throws -> [Page] {
-    let ids = Set(selectedCalendars.map(\.calendarIdentifier))
-    guard !ids.isEmpty else { return [] }
+  // Keep the number of simultaneous EventKit queries bounded. Restore range
+  // order after the reads, regardless of which worker finished first.
+  private func read<Value: Sendable>(
+    count: Int, key: String, progress: @MainActor @Sendable (Int) -> Void,
+    operation: @escaping @Sendable (Int) async throws -> Value
+  ) async throws -> [Value] {
     await progress(0)
-    return try await withThrowingTaskGroup(of: Page.self) { group in
-      var pages: [Page] = []
+    return try await withThrowingTaskGroup(of: (Int, Value).self) { group in
+      var pages: [(Int, Value)] = []
       var next = 0
-      while pages.count < batches.count {
+      while pages.count < count {
         try validateEnrichment(key)
-        while next < batches.count, next - pages.count < 4 {
+        while next < count, next - pages.count < 4 {
           group.addTask { [next] in
-            try Self.read(batches[next], index: next, calendarIDs: ids)
+            try Task.checkCancellation()
+            return (next, try await operation(next))
           }
           next += 1
         }
@@ -97,30 +99,88 @@ extension PalateCalendar {
         await progress(pages.count)
       }
       try validateEnrichment(key)
-      return pages.sorted { $0.index < $1.index }
+      return pages.sorted { $0.0 < $1.0 }.map(\.1)
     }
   }
 
   func matcher(
     for plan: CalendarEnrichmentPlan, key: String, progress: ReportProgress
   ) async throws -> CalendarMatcher? {
-    let pages = try await read(plan.batches, key: key) { progress(plan.reading($0)) }
-    guard !pages.isEmpty else { return nil }
+    let ids = Set(selectedCalendars.map(\.calendarIdentifier))
+    guard !ids.isEmpty else { return nil }
+    let pages = try await read(count: plan.batches.count, key: key) {
+      progress(plan.reading($0))
+    } operation: { index in
+      try Self.read(plan.batches[index], calendarIDs: ids)
+    }
     var seen = Set<String>()
-    let candidates = pages.flatMap { $0.events.filter { seen.insert($0.id).inserted } }
+    let candidates = pages.flatMap { $0.filter { seen.insert($0.id).inserted } }
     return CalendarMatcher(eligibleEvents: candidates, buffer: CalendarEnrichmentPlan.buffer)
   }
 
-  func recentEvents(start: Double, end: Double, progress: ReportImportProgress) async throws -> [CalendarMatchingEvent] {
-    let interval = 60 * 86_400_000.0
-    let batches = stride(from: start, to: end, by: interval).map { lower in
-      let range = CalendarEventQueryWindow(startDateMs: lower, endDateMs: min(lower + interval, end))
-      return CalendarEnrichmentPlan.Batch(range: range, windows: [range][...])
+  // A range owns its store and EventKit objects. Never share them between
+  // tasks, and load notes and locations only for possible guide matches.
+  private actor ImportPage {
+    private let store: EKEventStore
+    private let events: [(title: Data, event: EKEvent)]
+    nonisolated let titles: Set<Data>
+
+    init(_ range: CalendarEventQueryWindow, first: Bool, ids: Set<String>, excluded: Set<String>) throws {
+      let reader = EKEventStore()
+      let calendars = reader.calendars(for: .event).filter { ids.contains($0.calendarIdentifier) }
+      guard calendars.count == ids.count else { throw StaleEnrichment() }
+      var rows: [(Data, EKEvent)] = []
+      for event in PalateCalendar.rawEvents(range, in: reader, calendars: calendars) {
+        try Task.checkCancellation()
+        // Only the first range includes events already underway at its start.
+        guard let start = event.startDate,
+          first || start.timeIntervalSince1970 * 1000 >= range.startDateMs,
+          !excluded.contains(event.calendarItemIdentifier),
+          let title = PalateCalendar.eligibleTitle(event)
+        else { continue }
+        rows.append((Data(title.utf8), event))
+      }
+      store = reader
+      events = rows
+      titles = Set(rows.map(\.0))
     }
-    let pages = try await read(batches, key: context) { progress(.readingRanges($0, batches.count)) }
-    // A long event can be returned on both sides of a range boundary.
-    return pages.flatMap { page in
-      page.events.filter { page.index == 0 || $0.startDateMs >= batches[page.index].range.startDateMs }
+
+    func details(for selected: Set<Data>) throws -> [CalendarMatchingEvent] {
+      try events.compactMap { row in
+        try Task.checkCancellation()
+        return selected.contains(row.title) ? PalateCalendar.record(row.event) : nil
+      }
     }
+  }
+
+  func recentEvents(
+    start: Double, end: Double, excluding excluded: Set<String>, guide: [String: [String]],
+    progress: @escaping ReportImportProgress
+  ) async throws -> [(event: CalendarMatchingEvent, name: String)] {
+    let ids = Set(selectedCalendars.map(\.calendarIdentifier))
+    guard !ids.isEmpty else { return [] }
+    let key = context
+    // Keep at most four stores alive while the guide filters the title set.
+    let interval = (end - start) / 4
+    let ranges = (0..<4).map { index in
+      CalendarEventQueryWindow(
+        startDateMs: start + Double(index) * interval,
+        endDateMs: index == 3 ? end : start + Double(index + 1) * interval)
+    }
+    let pages = try await read(count: ranges.count, key: key) {
+      progress(.readingRanges($0, ranges.count))
+    } operation: { index in
+      try ImportPage(ranges[index], first: index == 0, ids: ids, excluded: excluded)
+    }
+    let titles = pages.reduce(into: Set<Data>()) { $0.formUnion($1.titles) }
+    let names = try await Self.titleNames(titles, progress: progress)
+    let selected = Self.relevantTitles(names, guide: guide)
+    guard !selected.isEmpty else { return [] }
+    let details = try await read(count: pages.count, key: key) {
+      progress(.readingDetails($0, pages.count))
+    } operation: { index in
+      try await pages[index].details(for: selected)
+    }
+    return try Self.deduplicate(details.flatMap { $0 }.filter { $0.startDateMs <= end }, names: names)
   }
 }

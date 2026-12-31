@@ -8,7 +8,9 @@ actor PalateCalendar {
   let events = EKEventStore()
   // Invalidation must also be visible synchronously inside the database transaction.
   private let revision = OSAllocatedUnfairLock(initialState: UUID())
-  struct StaleEnrichment: Error {}
+  struct StaleEnrichment: LocalizedError {
+    var errorDescription: String? { "The selected calendars changed or are unavailable. Try again." }
+  }
   var matchesCache: (key: String, date: Date, value: [CalendarCandidate])?
   var nameIndex: (key: Data, names: [String: [String]])?
   var mutationInProgress = false

@@ -24,6 +24,7 @@ struct CalendarEnrichmentPlan {
   init(visits: [CalendarMatchingVisit]) throws {
     visitCount = visits.count
     let day = 86_400_000.0
+    let maxSpan = 90 * day
     let windows = try CalendarVisitEventQueryWindowPlanner.windows(
       visits: visits, bufferMilliseconds: Self.buffer, coalescingGapMilliseconds: day)
     var result: [Batch] = []
@@ -34,13 +35,19 @@ struct CalendarEnrichmentPlan {
       // loading years of unrelated events for a small incremental refresh.
       while last + 1 < windows.endIndex,
         windows[last + 1].startDateMs - windows[last].endDateMs <= 30 * day,
-        windows[last + 1].endDateMs - windows[first].startDateMs <= 90 * day
+        windows[last + 1].endDateMs - windows[first].startDateMs <= maxSpan
       {
         last += 1
       }
-      let range = CalendarEventQueryWindow(
-        startDateMs: windows[first].startDateMs, endDateMs: windows[last].endDateMs)
-      result.append(Batch(range: range, windows: windows[first...last]))
+      // Daily visits can form a single multi-year window. Split its fetches
+      // too, retaining the original boundaries for events spanning a split.
+      var start = windows[first].startDateMs
+      repeat {
+        let end = min(start + maxSpan, windows[last].endDateMs)
+        let range = CalendarEventQueryWindow(startDateMs: start, endDateMs: end)
+        result.append(Batch(range: range, windows: windows[first...last]))
+        start = end
+      } while start < windows[last].endDateMs
       first = last + 1
     }
     batches = result

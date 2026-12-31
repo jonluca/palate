@@ -231,17 +231,21 @@ struct ImportTests {
         startDateMs: start, endDateMs: start + 3_600_000, isAllDay: false, calendarTitle: nil)
     }
     var counts: [Int] = []
-    let candidates = try await PalateCalendar.deduplicate(events.reversed()) { step in
+    let titles = Set(events.map { Data($0.title.utf8) })
+    let names = try await PalateCalendar.titleNames(titles) { step in
       guard case .checkingTitles(let done, let total) = step else { preconditionFailure() }
       precondition(total == 1_025 && done > (counts.last ?? -1) && done <= total)
       counts.append(done)
     }
     precondition(counts.first == 0 && counts.last == 1_025 && (3...9).contains(counts.count))
+    let candidates = try PalateCalendar.deduplicate(events.reversed(), names: names)
     precondition(candidates.map(\.event) == events)
     for (index, candidate) in candidates.enumerated() {
       precondition(candidate.name == "place \(index % 1_025)")
     }
-    let cancelled = Task { try await PalateCalendar.deduplicate(events) }
+    let relevant = PalateCalendar.relevantTitles(names, guide: ["place 1": ["id"]])
+    precondition(relevant == [Data(events[1].title.utf8)])
+    let cancelled = Task { try await PalateCalendar.titleNames(titles) { _ in } }
     cancelled.cancel()
     do {
       _ = try await cancelled.value
@@ -293,9 +297,15 @@ struct ImportTests {
     print("Passed bulk calendar import with same-name restaurant choices")
 
     let event = candidate("manual", days: 0)
-    let duplicates = try await PalateCalendar.deduplicate([
+    let names = [Data(event.event.title.utf8): CalendarMatchName(eventTitle: event.event.title)]
+    let duplicates = try PalateCalendar.deduplicate([
       event.event, candidate("better", days: 0, location: "east").event, batch[0].event,
-    ])
+    ], names: names)
+    let tied = [candidate("b", days: 0).event, candidate("a", days: 0).event]
+    for order in [tied, Array(tied.reversed())] {
+      let result = try PalateCalendar.deduplicate(order, names: names)
+      precondition(result.map(\.event.id) == ["a"])
+    }
     precondition(duplicates.map { $0.0.id } == ["better", "selected"])
     let revision = store.revision
     let duplicate = try await calendar.accept([event], selections: [:], store: store)

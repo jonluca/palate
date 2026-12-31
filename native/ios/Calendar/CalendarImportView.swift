@@ -118,6 +118,8 @@ struct CalendarImportView: View {
     case .readingEvents: ProgressView("Reading calendar events…")
     case .readingRanges(let done, let total):
       countedProgress("Reading calendar date ranges", done, total)
+    case .readingDetails(let done, let total):
+      countedProgress("Checking reservation details by date range", done, total)
     case .checkingTitles(let done, let total):
       countedProgress("Checking unique event titles", done, total)
     case .readingGuide: ProgressView("Opening the Michelin guide…")
@@ -213,6 +215,7 @@ struct CalendarImportView: View {
 
   @discardableResult
   private func load(refresh: Bool = false, debounce: Bool = false) -> Task<Void, Never> {
+    let previous = loadTask
     cancelLoad()
     progress = .readingEvents
     switch phase {
@@ -221,6 +224,9 @@ struct CalendarImportView: View {
     case .ready, .loading: break
     }
     let task = Task {
+      // An in-flight synchronous EventKit query can outlive cancellation.
+      // Let its readers close before starting another four.
+      await previous?.value
       if debounce { try? await Task.sleep(for: .milliseconds(150)) }
       guard !Task.isCancelled else { return }
       await readCandidates(refresh: refresh)

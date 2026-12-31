@@ -3,7 +3,8 @@ import Foundation
 
 extension PalateCalendar {
   enum ImportProgress: Sendable, Equatable {
-    case readingEvents, readingRanges(Int, Int), checkingTitles(Int, Int), readingGuide, indexingGuide(Int, Int), checkingVisits
+    case readingEvents, readingRanges(Int, Int), readingDetails(Int, Int)
+    case checkingTitles(Int, Int), readingGuide, indexingGuide(Int, Int), checkingVisits
   }
   typealias ReportImportProgress = @MainActor @Sendable (ImportProgress) -> Void
 
@@ -19,7 +20,15 @@ extension PalateCalendar {
       {
         return cache.value
       }
-      let result = try await readCandidates(store: store, progress: progress)
+      let result: [CalendarCandidate]
+      do {
+        result = try await readCandidates(store: store, progress: progress)
+      } catch is StaleEnrichment {
+        try Task.checkCancellation()
+        guard Self.authorized else { return [] }
+        if key != context + ":" + String(journalRevision) { continue }
+        throw StaleEnrichment()
+      }
       try Task.checkCancellation()
       let currentRevision = await store.revision
       guard key == context + ":" + String(currentRevision) else { continue }
@@ -36,9 +45,6 @@ extension PalateCalendar {
     await progress(.readingEvents)
     try Task.checkCancellation()
     let now = Date.now.timeIntervalSince1970 * 1000
-    let recent = try await recentEvents(start: now - 1000 * 86_400_000, end: now, progress: progress)
-    try Task.checkCancellation()
-    guard !recent.isEmpty else { return [] }
     let excluded = try await store.database.read { db in
       var ids = Set<String>()
       try db.forEach(
@@ -49,13 +55,12 @@ extension PalateCalendar {
       ) { if let id = $0.string("id") { ids.insert(id) } }
       return ids
     }
-    let prepared = try await Self.deduplicate(
-      recent.filter { $0.startDateMs <= now && !excluded.contains($0.id) }, progress: progress)
-    guard !prepared.isEmpty else { return [] }
-    let names = Set(prepared.map(\.name))
     await progress(.readingGuide)
     let version = try await store.database.catalogVersion()
     let index = try await guideNames(store: store, version: version, progress: progress)
+    let prepared = try await recentEvents(
+      start: now - 1000 * 86_400_000, end: now, excluding: excluded, guide: index, progress: progress)
+    let names = Set(prepared.map(\.name))
     let requested = names.flatMap { index[$0] ?? [] }
     guard !requested.isEmpty else { return [] }
     await progress(.checkingVisits)
@@ -217,23 +222,39 @@ extension PalateCalendar {
     return a.startDateMs <= b.endDateMs + buffer && a.endDateMs >= b.startDateMs - buffer
   }
 
+  static func titleNames(
+    _ titles: Set<Data>, progress: @escaping ReportImportProgress
+  ) async throws -> [Data: CalendarMatchName] {
+    let pairs = try await normalize(Array(titles), progress: { progress(.checkingTitles($0, $1)) }) {
+      ($0, CalendarMatchName(eventTitle: String(decoding: $0, as: UTF8.self)))
+    }
+    return Dictionary(uniqueKeysWithValues: pairs)
+  }
+
+  // A more complete duplicate can win even if it has different comparison
+  // affixes. Keep the whole family until the notes and location are available.
+  static func relevantTitles(_ names: [Data: CalendarMatchName], guide: [String: [String]]) -> Set<Data> {
+    let possible = Set(names.values.compactMap { name in
+      name.stripped.count >= 3 && !name.exact.isEmpty && guide[name.exact] != nil ? name.fuzzy : nil
+    })
+    return Set(names.compactMap { possible.contains($0.value.fuzzy) ? $0.key : nil })
+  }
+
   static func deduplicate(
-    _ events: [CalendarMatchingEvent], progress: @escaping ReportImportProgress = { _ in }
-  ) async throws -> [(event: CalendarMatchingEvent, name: String)] {
+    _ events: [CalendarMatchingEvent], names: [Data: CalendarMatchName]
+  ) throws -> [(event: CalendarMatchingEvent, name: String)] {
     typealias Candidate = (event: CalendarMatchingEvent, name: CalendarMatchName)
     var best: [String: Candidate] = [:]
     var distinct: [Candidate] = []
     func completeness(_ event: CalendarMatchingEvent) -> Int {
       (event.location?.isEmpty == false ? 1 : 0) + (event.notes?.isEmpty == false ? 1 : 0)
     }
-    // Normalize repeated titles once. The existing transliterations can distinguish
-    // Unicode-equivalent spellings, so only identical bytes may share a result.
-    let titles = Set(events.map { Data($0.title.utf8) })
-    let pairs = try await normalize(Array(titles), progress: { progress(.checkingTitles($0, $1)) }) {
-      ($0, CalendarMatchName(eventTitle: String(decoding: $0, as: UTF8.self)))
+    // EventKit returns simultaneous events in a different order for different
+    // ranges. Break ties consistently, still preferring a more complete entry.
+    let ordered = events.sorted {
+      ($0.startDateMs, $0.endDateMs, $0.id) < ($1.startDateMs, $1.endDateMs, $1.id)
     }
-    let names = Dictionary(uniqueKeysWithValues: pairs)
-    for event in events.sorted(by: { $0.startDateMs < $1.startDateMs }) {
+    for event in ordered {
       try Task.checkCancellation()
       guard let name = names[Data(event.title.utf8)] else { continue }
       guard name.fuzzy.count >= 3 else {
