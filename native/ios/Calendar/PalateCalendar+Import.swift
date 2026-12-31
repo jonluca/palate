@@ -8,6 +8,15 @@ extension PalateCalendar {
   }
   typealias ReportImportProgress = @MainActor @Sendable (ImportProgress) -> Void
 
+  // A merged visit can retain a provider ID or export receipt separately from its calendar link.
+  private static let excludedEvents = """
+    SELECT calendarEventId FROM dismissed_calendar_events
+    UNION ALL SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL
+    UNION ALL SELECT sourceEventId FROM reservation_import_sources
+    UNION ALL SELECT json_extract(value,'$.eventID') FROM app_metadata
+      WHERE key GLOB 'calendar_export_intent:*' AND json_valid(value)
+    """
+
   func candidates(
     store: PalateStore, refresh: Bool = false, progress: @escaping ReportImportProgress = { _ in }
   ) async throws -> [CalendarCandidate] {
@@ -48,12 +57,7 @@ extension PalateCalendar {
     let now = Date.now.timeIntervalSince1970 * 1000
     let excluded = try await store.database.read { db in
       var ids = Set<String>()
-      try db.forEach(
-        """
-        SELECT calendarEventId id FROM dismissed_calendar_events
-        UNION ALL SELECT calendarEventId FROM visits WHERE calendarEventId IS NOT NULL
-        """
-      ) { if let id = $0.string("id") { ids.insert(id) } }
+      try db.forEach(Self.excludedEvents) { if let id = $0.string("calendarEventId") { ids.insert(id) } }
       return ids
     }
     await progress(.readingGuide)
@@ -92,10 +96,11 @@ extension PalateCalendar {
       }
       var lastByRestaurant: [String: CalendarMatchingEvent] = [:]
       var results: [CalendarCandidate] = []
+      let span = try ReservationImport.longestVisit(db, pending: true)
       for (event, name) in prepared {
         try Task.checkCancellation()
         guard let matches = guide[name] else { continue }
-        let restaurants = try Self.matchingRestaurants(db, event: event, restaurants: matches)
+        let restaurants = try Self.matchingRestaurants(db, event: event, restaurants: matches, span: span)
         guard let best = restaurants.first,
           lastByRestaurant[best.id].map({ !Self.overlaps($0, event) }) ?? true
         else { continue }
@@ -280,7 +285,8 @@ extension PalateCalendar {
   }
 
   static func matchingRestaurants(
-    _ db: SQLiteConnection, event: CalendarMatchingEvent, restaurants: [CalendarCandidate.Restaurant]
+    _ db: SQLiteConnection, event: CalendarMatchingEvent, restaurants: [CalendarCandidate.Restaurant],
+    span: Double
   ) throws -> [CalendarCandidate.Restaurant] {
     let address = CalendarNameNormalizer.normalize(event.location ?? "")
     func score(_ restaurant: CalendarCandidate.Restaurant) -> Int {
@@ -294,7 +300,7 @@ extension PalateCalendar {
     let ranked = restaurants.map { (place: $0, score: score($0)) }.sorted { $0.score > $1.score }
     var choices = [CalendarCandidate.Restaurant]()
     for match in ranked {
-      if try hasVisit(db, restaurant: match.place.id, time: event.startDateMs) {
+      if try hasVisit(db, restaurant: match.place, event: event, span: span) {
         // A duplicate at the best address must not silently move to a weaker namesake.
         // A less likely namesake should not hide an event at a different address.
         if match.score == ranked.first?.score { return [] }
@@ -305,19 +311,41 @@ extension PalateCalendar {
     return choices
   }
 
-  private static func hasVisit(_ db: SQLiteConnection, restaurant: String, time: Double) throws
-    -> Bool
-  {
-    // Manual visits have no suggestion rows. A confirmed choice supersedes nearby alternatives.
-    try db.hasRow(
+  private static func hasVisit(
+    _ db: SQLiteConnection, restaurant: CalendarCandidate.Restaurant, event: CalendarMatchingEvent,
+    span: Double
+  ) throws -> Bool {
+    // Keep the existing one-day window and include longer visits that overlap the reservation.
+    // An assigned restaurant supersedes any suggestions left over from photo matching.
+    let start = event.startDateMs, day = 86_400_000.0
+    let visits = try db.rows(
       """
-      SELECT 1 FROM visits v WHERE v.status='confirmed' AND v.startTime BETWEEN ?1 AND ?2
-      AND (v.restaurantId=?3 OR (v.restaurantId IS NULL AND EXISTS (
-        SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?3
-      )))
+      SELECT v.calendarEventTitle,r.name,
+        (v.restaurantId=?1 OR (v.status='confirmed' AND v.restaurantId IS NULL AND (v.suggestedRestaurantId=?1 OR EXISTS (
+          SELECT 1 FROM visit_suggested_restaurants s WHERE s.visitId=v.id AND s.restaurantId=?1
+        )))) sameID,
+        palate_distance(m.latitude,m.longitude,coalesce(r.latitude,v.centerLat),coalesce(r.longitude,v.centerLon)) meters
+      FROM visits v JOIN michelin_restaurants m ON m.id=?1
+      LEFT JOIN restaurants r ON r.id=v.restaurantId
+      WHERE v.status IN ('confirmed','pending') AND v.startTime BETWEEN ?2 AND ?3
+        AND (v.startTime>=?4 OR v.endTime>=?5)
+        AND (v.status='confirmed' OR (v.calendarEventId IS NOT NULL AND v.endTime>=?5 AND v.startTime<=?6))
       """,
-      [.real(time - 86_400_000), .real(time + 86_400_000), .text(restaurant)]
-    )
+      [
+        .text(restaurant.id), .real((start - max(day, span)).nextDown), .real(max(start + day, event.endDateMs)),
+        .real(start - day), .real(start), .real(event.endDateMs),
+      ])
+    // Provider, Maps and older guide entries can have different IDs for the same venue.
+    // Use the provider matcher's exact-name radius so distant namesakes stay available.
+    return visits.contains { visit in
+      if visit.int("sameID") == 1 { return true }
+      guard (visit.double("meters") ?? .infinity) <= 1_000,
+        let key = ReservationHistory.placeKey(restaurant.name)
+      else { return false }
+      if let name = visit.string("name"), ReservationHistory.placeKey(name) == key { return true }
+      guard let title = visit.string("calendarEventTitle") else { return false }
+      return CalendarMatchName(eventTitle: title).exact == key
+    }
   }
 
   func accept(_ candidates: [CalendarCandidate], selections: [String: String], store: PalateStore)
@@ -325,17 +353,18 @@ extension PalateCalendar {
   {
     let count = try await store.database.write { db in
       var count = 0
+      var span = try ReservationImport.longestVisit(db, pending: true)
       for candidate in candidates {
         try Task.checkCancellation()
         let e = candidate.event
         guard CalendarMatchingTimestamp.isSupported(e.startDateMs),
           CalendarMatchingTimestamp.isSupported(e.endDateMs), e.endDateMs >= e.startDateMs,
           let selection = candidate.selectedRestaurantID(in: selections),
-          try !Self.hasVisit(db, restaurant: selection, time: e.startDateMs),
           try !db.hasRow(
-            "SELECT 1 FROM visits WHERE calendarEventId=?1 UNION ALL SELECT 1 FROM dismissed_calendar_events WHERE calendarEventId=?1",
-            [.text(e.id)]
-          ),
+            "SELECT 1 FROM (\(Self.excludedEvents)) WHERE calendarEventId=?", [.text(e.id)]),
+          // Recheck the original choice after earlier writes, including this batch's imports.
+          try Self.matchingRestaurants(db, event: e, restaurants: candidate.restaurants, span: span)
+            .contains(where: { $0.id == selection }),
           let row = try db.first("SELECT * FROM michelin_restaurants WHERE id=?", [.text(selection)])
         else { continue }
         let place = JournalPlace(row)
@@ -354,6 +383,7 @@ extension PalateCalendar {
             JournalWrite.now, JournalWrite.award(db, place: place, date: date),
           ])
         if db.changes == 1 {
+          span = max(span, (e.endDateMs - e.startDateMs).nextUp)
           try db.execute(
             "INSERT OR REPLACE INTO visit_suggested_restaurants(visitId,restaurantId,distance) VALUES (?,?,0)",
             [.text(id), .text(selection)])

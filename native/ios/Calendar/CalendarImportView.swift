@@ -11,7 +11,7 @@ struct CalendarImportView: View {
   @State private var phase: Phase = PalateCalendar.authorized ? .loading : .needsAccess
   @State private var selections: [String: String] = [:]
   @State private var loadTask: Task<Void, Never>?
-  @State private var progress = PalateCalendar.ImportProgress.preparing
+  @State private var progress: PalateCalendar.ImportProgress? = .preparing
   @State private var busy = false
   @State private var pendingImport: [CalendarCandidate]?
   @State private var message: String?
@@ -55,7 +55,13 @@ struct CalendarImportView: View {
               SettingsUI.Action(
                 title: "Import All (\(candidates.count.formatted()))", symbol: "plus.circle.fill",
                 prominent: true
-              ) { pendingImport = candidates }
+              ) {
+                if candidates.count == 1 {
+                  accept(candidates)
+                } else {
+                  pendingImport = candidates
+                }
+              }
             }
             let groups = Dictionary(grouping: candidates) { item in
               Calendar.current.dateInterval(
@@ -115,6 +121,7 @@ struct CalendarImportView: View {
 
   @ViewBuilder private var progressView: some View {
     switch progress {
+    case nil: EmptyView()
     case .preparing: ProgressView("Checking saved reservations…")
     case .readingRanges(let done, let total):
       countedProgress("Reading calendar date ranges", done, total)
@@ -197,8 +204,7 @@ struct CalendarImportView: View {
           perform {
             try await PalateCalendar.shared.dismiss(item.id, store: store)
             cancelLoad()
-            if case .ready(let items) = phase { phase = .ready(items.filter { $0.id != item.id }) }
-            selections[item.id] = nil
+            removeCandidate(item)
           }
         }
         SettingsUI.Action(title: "Import", symbol: "plus.circle.fill", prominent: true) {
@@ -208,16 +214,23 @@ struct CalendarImportView: View {
     }
   }
 
+  private func removeCandidate(_ item: CalendarCandidate) {
+    if case .ready(let items) = phase { phase = .ready(items.filter { $0.id != item.id }) }
+    selections[item.id] = nil
+  }
+
   private func cancelLoad() {
     loadTask?.cancel()
     loadTask = nil
   }
 
   @discardableResult
-  private func load(refresh: Bool = false, debounce: Bool = false) -> Task<Void, Never> {
+  private func load(
+    refresh: Bool = false, debounce: Bool = false, showProgress: Bool = true
+  ) -> Task<Void, Never> {
     let previous = loadTask
     cancelLoad()
-    progress = .preparing
+    progress = showProgress ? .preparing : nil
     switch phase {
     case .needsAccess, .failed:
       phase = PalateCalendar.authorized ? .loading : .needsAccess
@@ -239,7 +252,7 @@ struct CalendarImportView: View {
   private func readCandidates(refresh: Bool) async {
     do {
       let items = try await PalateCalendar.shared.candidates(store: store, refresh: refresh) { update in
-        if !Task.isCancelled { progress = update }
+        if !Task.isCancelled, progress != nil { progress = update }
       }
       guard !Task.isCancelled else { return }
       if PalateCalendar.authorized {
@@ -259,7 +272,13 @@ struct CalendarImportView: View {
     perform {
       let count = try await PalateCalendar.shared.accept(items, selections: choices, store: store)
       if count > 0 { PalateReporting.event(.calendarImported(count)) }
-      await load().value
+      if items.count == 1 {
+        if count > 0 { removeCandidate(items[0]) }
+        // A new visit can also rule out other matches at the same restaurant.
+        load(refresh: true, showProgress: false)
+        return
+      }
+      await load(refresh: true).value
       message = "\(count) visits imported."
     }
   }

@@ -362,15 +362,22 @@ struct ImportTests {
       let place = JournalPlace(try db.rows("SELECT * FROM michelin_restaurants WHERE id='east'")[0])
       try JournalWrite.manual(db, place: place, date: manual, notes: "")
     }
-    func candidate(_ id: String, days: Int, location: String? = nil) -> CalendarCandidate {
+    func candidate(_ id: String, days: Int, location: String? = nil, title: String = "Cafe") -> CalendarCandidate {
       let start = manual.timeIntervalSince1970 * 1000 + Double(days) * 86_400_000
       return CalendarCandidate(
         event: .init(
-          id: id, title: "Cafe", notes: nil, location: location, startDateMs: start,
+          id: id, title: title, notes: nil, location: location, startDateMs: start,
           endDateMs: start + 3_600_000, isAllDay: false, calendarTitle: nil),
         restaurants: ["east", "west"].map {
           .init(id: $0, name: "Cafe", location: $0, address: "", award: "", cuisine: "")
         })
+    }
+    func matches(_ item: CalendarCandidate) async throws -> [CalendarCandidate.Restaurant] {
+      try await database.read { db in
+        try PalateCalendar.matchingRestaurants(
+          db, event: item.event, restaurants: item.restaurants,
+          span: ReservationImport.longestVisit(db, pending: true))
+      }
     }
     let batch = [
       candidate("selected", days: 3), candidate("default", days: 6), candidate("stale", days: 9),
@@ -413,17 +420,71 @@ struct ImportTests {
     }
     let west = candidate("other", days: 0, location: "west")
     let east = candidate("existing", days: 0, location: "east")
-    let choices = try await database.read { db in
-      try [west, east, event].map { candidate in
-        try PalateCalendar.matchingRestaurants(
-          db, event: candidate.event, restaurants: candidate.restaurants)
-      }
-    }
+    let choices = try await [matches(west), matches(east), matches(event)]
     precondition(choices.map { $0.map(\.id) } == [["west"], [], []])
     let other = try await calendar.accept(
       [.init(event: west.event, restaurants: choices[0])], selections: [:], store: store)
     precondition(other == 1, "A rejected suggestion must not count as a confirmed restaurant")
     print("Passed calendar deduplication for confirmed visits and discarded suggestions")
+
+    let booked = candidate("booked", days: 15, location: "east", title: "Dinner at Cafe")
+    let ambiguous = candidate("ambiguous", days: 15)
+    let before = try await matches(ambiguous)
+    precondition(before.count == 2)
+    let booking = ReservationFields.booking(
+      provider: .resy, name: "Café", sourceID: "dinner", venueID: "cafe",
+      date: Date(timeIntervalSince1970: booked.event.startDateMs / 1000), latitude: 51, longitude: 1.0001)
+    let approved = try await ReservationImport.apply(
+      [booking], provider: .resy, action: .approved, database: database)
+    precondition(approved == [booking.id])
+    let bookedMatches = try await matches(booked)
+    let distant = try await matches(candidate("distant", days: 15, location: "west"))
+    precondition(bookedMatches.isEmpty && distant.map(\.id) == ["west"])
+    let stale = CalendarCandidate(event: ambiguous.event, restaurants: before)
+    let skipped = try await calendar.accept([booked, stale], selections: [stale.id: "west"], store: store)
+    precondition(skipped == 0, "A saved reservation must not be reimported under another ID or namesake")
+
+    let suggested = candidate("suggested", days: 18, location: "east")
+    try await database.write { db in
+      try db.execute(
+        """
+        INSERT INTO visits(id,suggestedRestaurantId,status,startTime,endTime,centerLat,centerLon)
+        VALUES ('unassigned','east','confirmed',?,?,51,1)
+        """, [.real(suggested.event.startDateMs), .real(suggested.event.endDateMs)])
+    }
+    let suggestedMatches = try await matches(suggested)
+    let blocked = try await calendar.accept([suggested], selections: [:], store: store)
+    precondition(suggestedMatches.isEmpty && blocked == 0, "A direct suggestion can identify an unassigned visit")
+    let later = candidate("return", days: 21, location: "east")
+    let copy = candidate("copy", days: 21, location: "east")
+    let added = try await calendar.accept([later, copy, later], selections: [:], store: store)
+    precondition(added == 1, "A later visit should import exactly once across duplicate calendar events")
+    let moved = candidate(later.id, days: 30, location: "west")
+    let replayed = try await calendar.accept([moved], selections: [moved.id: "west"], store: store)
+    precondition(replayed == 0, "A moved event must stay linked even if its venue and time change")
+    print("Passed calendar deduplication across providers, direct suggestions, stale choices and bulk imports")
+
+    let linked = candidate("calendar-copy", days: 24, location: "east")
+    try await database.write { db in
+      try db.execute(
+        """
+        INSERT INTO visits(id,suggestedRestaurantId,status,startTime,endTime,centerLat,centerLon)
+        VALUES ('photos','east','pending',?,?,51,1)
+        """, [.real(linked.event.startDateMs), .real(linked.event.endDateMs)])
+    }
+    let unlinked = try await matches(linked)
+    precondition(unlinked.first?.id == "east", "A pending photo suggestion alone is not a reservation")
+    try await database.write { db in
+      try db.execute(
+        """
+        UPDATE visits SET calendarEventId='original',calendarEventTitle='Dinner at Café',
+          startTime=startTime-172800000 WHERE id='photos'
+        """)
+    }
+    let linkedMatches = try await matches(linked)
+    let linkedCount = try await calendar.accept([linked], selections: [:], store: store)
+    precondition(linkedMatches.isEmpty && linkedCount == 0, "A linked reservation still counts after a long merge")
+    print("Passed calendar deduplication for overlapping linked events and unrelated pending photos")
 
     // Replace only this fixture connection's read-only guide with known award history.
     try await database.read { db in
