@@ -4,6 +4,7 @@ import Foundation
 actor PalateCalendar {
   struct StaleEnrichment: Error {}
   static let authorized = true
+  static let selectedIDs: Set<String>? = []
   let context = "fixture"
   var matchesCache: (key: String, date: Date, value: [CalendarCandidate])?
   var nameIndex: (key: Data, names: [String: [String]])?

@@ -3,7 +3,7 @@ import Foundation
 
 extension PalateCalendar {
   enum ImportProgress: Sendable, Equatable {
-    case readingEvents, readingRanges(Int, Int), readingDetails(Int, Int)
+    case preparing, readingRanges(Int, Int), readingDetails(Int, Int)
     case checkingTitles(Int, Int), readingGuide, indexingGuide(Int, Int), checkingVisits
   }
   typealias ReportImportProgress = @MainActor @Sendable (ImportProgress) -> Void
@@ -13,6 +13,7 @@ extension PalateCalendar {
   ) async throws -> [CalendarCandidate] {
     while Self.authorized {
       try Task.checkCancellation()
+      guard Self.selectedIDs?.isEmpty != true else { return [] }
       let journalRevision = await store.revision
       let key = context + ":" + String(journalRevision)
       if !refresh, let cache = matchesCache, cache.key == key,
@@ -42,7 +43,7 @@ extension PalateCalendar {
   private func readCandidates(
     store: PalateStore, progress: @escaping ReportImportProgress
   ) async throws -> [CalendarCandidate] {
-    await progress(.readingEvents)
+    await progress(.preparing)
     try Task.checkCancellation()
     let now = Date.now.timeIntervalSince1970 * 1000
     let excluded = try await store.database.read { db in

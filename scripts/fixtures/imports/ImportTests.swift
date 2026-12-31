@@ -258,6 +258,10 @@ struct ImportTests {
   private static func calendarImport(_ database: PalateDatabase) async throws {
     let calendar = PalateCalendar()
     let store = PalateStore(database: database)
+    let empty = try await calendar.candidates(store: store) { _ in
+      preconditionFailure("An empty calendar selection should skip reading the guide and events")
+    }
+    precondition(empty.isEmpty)
     let manual = Date(timeIntervalSince1970: 1_690_000_000)
     try await database.write { db in
       try db.script(

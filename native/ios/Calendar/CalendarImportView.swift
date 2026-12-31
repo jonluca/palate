@@ -11,7 +11,7 @@ struct CalendarImportView: View {
   @State private var phase: Phase = PalateCalendar.authorized ? .loading : .needsAccess
   @State private var selections: [String: String] = [:]
   @State private var loadTask: Task<Void, Never>?
-  @State private var progress = PalateCalendar.ImportProgress.readingEvents
+  @State private var progress = PalateCalendar.ImportProgress.preparing
   @State private var busy = false
   @State private var pendingImport: [CalendarCandidate]?
   @State private var message: String?
@@ -115,7 +115,7 @@ struct CalendarImportView: View {
 
   @ViewBuilder private var progressView: some View {
     switch progress {
-    case .readingEvents: ProgressView("Reading calendar events…")
+    case .preparing: ProgressView("Checking saved reservations…")
     case .readingRanges(let done, let total):
       countedProgress("Reading calendar date ranges", done, total)
     case .readingDetails(let done, let total):
@@ -217,7 +217,7 @@ struct CalendarImportView: View {
   private func load(refresh: Bool = false, debounce: Bool = false) -> Task<Void, Never> {
     let previous = loadTask
     cancelLoad()
-    progress = .readingEvents
+    progress = .preparing
     switch phase {
     case .needsAccess, .failed:
       phase = PalateCalendar.authorized ? .loading : .needsAccess
